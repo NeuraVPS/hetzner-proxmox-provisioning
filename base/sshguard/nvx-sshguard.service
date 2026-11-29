@@ -1,0 +1,18 @@
+[Unit]
+Description=NeuraVPS: limitar SSH de bots al sshd de la BASE (nuestras fuentes sin limite)
+# Mismo patrón que nvx-mss: /etc/nftables.conf empieza por `flush ruleset`, así
+# que va DESPUÉS de nftables y con PartOf= para reponerse si alguien lo
+# reinicia. NI Requires= NI Wants= sobre nftables (ver nvx-mss.service).
+After=nftables.service network-online.target
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nvx-sshguard.sh
+ExecStop=-/usr/sbin/nft delete table inet nvx_sshguard
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target
