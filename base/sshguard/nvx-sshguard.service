@@ -5,11 +5,15 @@ Description=NeuraVPS: limitar SSH de bots al sshd de la BASE (nuestras fuentes s
 # reinicia. NI Requires= NI Wants= sobre nftables (ver nvx-mss.service).
 After=nftables.service network-online.target
 PartOf=nftables.service
+# `systemctl reload nftables` también hace `flush ruleset`: propagarlo.
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/nvx-sshguard.sh
+# Recarga sin ventana: el script reemplaza la tabla en una sola transacción.
+ExecReload=/usr/local/sbin/nvx-sshguard.sh
 ExecStop=-/usr/sbin/nft delete table inet nvx_sshguard
 Restart=on-failure
 RestartSec=15s

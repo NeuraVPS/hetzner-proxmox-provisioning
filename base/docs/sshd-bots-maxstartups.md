@@ -73,8 +73,12 @@ Ficheros: `base/sshguard/nvx-sshguard.nft`, `base/sshguard/nvx-sshguard.sh` y
   lleva `After=nftables.service` y `PartOf=nftables.service`, sin `Requires=` ni
   `Wants=`. `/etc/nftables.conf` empieza con `flush ruleset`, así que la tabla
   **no** va en ese fichero: la carga la unidad después, y si alguien reinicia
-  nftables, la unidad se reinicia detrás. La carga es una sola transacción
-  (crear vacía + borrar + crear), sin ventana sin tabla.
+  nftables, la unidad se reinicia detrás. `ReloadPropagatedFrom=` cubre además
+  `systemctl reload nftables`, que también hace `flush ruleset`. La carga
+  (`ExecStart` y `ExecReload`) es una sola transacción (crear vacía + borrar +
+  crear), sin ventana sin tabla; para recargar a mano, `systemctl reload
+  nvx-sshguard` (un `restart` pasa por `ExecStop` y deja un instante sin tabla,
+  lo que falla abierto).
 
 ### 2. sshd: `base/snippets/50-neuravps-maxstartups.conf`
 
@@ -152,4 +156,4 @@ sshd -t && systemctl reload ssh
 
 Para quitar solo el límite global sin tocar el resto, comentar la línea
 `limit rate over 20/minute` en `/etc/nvx/sshguard.nft` y ejecutar
-`systemctl restart nvx-sshguard`.
+`systemctl reload nvx-sshguard`.

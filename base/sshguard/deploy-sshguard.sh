@@ -42,6 +42,11 @@ STAGE=/root/nvx-sshguard-stage
 TS=$(date -u +%Y%m%d-%H%M%S)
 BK=/root/nvx-sshguard-backup-$TS
 SNIPDST=/etc/ssh/sshd_config.d/50-neuravps-maxstartups.conf
+# Un segundo apply sin confirm tomaría como «previo» el estado ya cambiado y el
+# hombre muerto dejaría de restaurar el original: se rechaza.
+if systemctl is-active --quiet nvx-sshguard-deadman.timer; then
+  echo "ya hay un hombre muerto armado en $(hostname): confirm o rollback antes" >&2; exit 1
+fi
 mkdir -p "$BK"
 [ -f "$SNIPDST" ] && cp -a "$SNIPDST" "$BK/snippet.prev" || true
 systemctl is-enabled nvx-sshguard.service >/dev/null 2>&1 && touch "$BK/unit-was-enabled" || true
@@ -63,7 +68,6 @@ echo "rollback hecho ($BK)"
 RB
 chmod +x "$BK/rollback.sh"
 # Hombre muerto ANTES de cambiar nada.
-systemctl stop nvx-sshguard-deadman.timer 2>/dev/null || true
 systemctl reset-failed nvx-sshguard-deadman.service nvx-sshguard-deadman.timer 2>/dev/null || true
 systemd-run --quiet --unit=nvx-sshguard-deadman --on-active="${DEADMAN_MIN}min" "$BK/rollback.sh"
 echo "hombre muerto armado: $BK/rollback.sh en ${DEADMAN_MIN} min"
@@ -81,11 +85,11 @@ install -m 0755 "$STAGE/nvx-sshguard.sh" /usr/local/sbin/nvx-sshguard.sh
 install -m 0644 "$STAGE/nvx-sshguard.service" /etc/systemd/system/nvx-sshguard.service
 [ -f /etc/nvx/sshguard-trusted.local ] || printf '%s\n' \
   "# Fuentes SSH confiables propias de esta base, FUERA de git (una IP/CIDR por línea)." \
-  "# Las carga nvx-sshguard.sh en trusted4/trusted6. Recargar: systemctl restart nvx-sshguard" \
+  "# Las carga nvx-sshguard.sh en trusted4/trusted6. Recargar: systemctl reload nvx-sshguard" \
   > /etc/nvx/sshguard-trusted.local
 systemctl daemon-reload
 systemctl enable nvx-sshguard.service >/dev/null 2>&1
-systemctl restart nvx-sshguard.service
+systemctl reload-or-restart nvx-sshguard.service
 systemctl --no-pager --lines=3 status nvx-sshguard.service | sed -n 1,6p
 sshd -T | grep -i -E "^(maxstartups|logingracetime|maxsessions) "
 nft list chain inet nvx_sshguard ssh_new
@@ -94,7 +98,12 @@ REMOTE
   echo ">> verifica AHORA desde devel (v4 y v6) y desde la otra base; luego: $0 $BASE confirm"
   ;;
 confirm)
-  "${SSH[@]}" "$BASE" 'systemctl stop nvx-sshguard-deadman.timer && echo "hombre muerto desarmado en $(hostname)"; systemctl list-timers --all | grep -c nvx-sshguard-deadman || true'
+  "${SSH[@]}" "$BASE" 'set -e
+    systemctl is-active --quiet nvx-sshguard-deadman.timer || { echo "NO hay hombre muerto armado en $(hostname) (¿ya disparó?): revisa con status" >&2; exit 1; }
+    systemctl is-active --quiet nvx-sshguard.service || { echo "nvx-sshguard NO está activo en $(hostname): no desarmo" >&2; exit 1; }
+    nft list table inet nvx_sshguard >/dev/null
+    systemctl stop nvx-sshguard-deadman.timer
+    echo "hombre muerto desarmado en $(hostname)"'
   ;;
 rollback)
   "${SSH[@]}" "$BASE" 'BK=$(ls -1dt /root/nvx-sshguard-backup-* | head -1); systemctl stop nvx-sshguard-deadman.timer 2>/dev/null; "$BK/rollback.sh"'

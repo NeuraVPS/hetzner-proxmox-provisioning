@@ -39,7 +39,8 @@ table inet nvx_sshguard {
             2600:1900:0::/48,          # Cloud Functions / Cloud Run (salida IPv6 de Google)
         }
     }
-    # Ritmo por fuente no confiable (/32 en v4, /64 en v6).
+    # Ritmo por fuente no confiable (/32 en v4, /64 en v6). `update` refresca el
+    # timeout en cada paquete: una fuente insistente no recupera su ráfaga.
     set src4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 10m; }
     set src6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 10m; }
 
@@ -51,8 +52,8 @@ table inet nvx_sshguard {
     chain ssh_new {
         ip saddr @trusted4 counter accept comment "nuestras v4: sin limite"
         ip6 saddr @trusted6 counter accept comment "nuestras v6: sin limite"
-        add @src4 { ip saddr limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por IP"
-        add @src6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por /64"
+        update @src4 { ip saddr limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por IP"
+        update @src6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por /64"
         # Tope GLOBAL para lo no confiable. Con LoginGraceTime 30, como mucho
         # ~20 + 20/2 = 30 conexiones de bots a medio autenticar a la vez, por
         # debajo del primer umbral de MaxStartups (60): el sshd no llega a
