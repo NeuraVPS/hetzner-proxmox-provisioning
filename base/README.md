@@ -32,6 +32,14 @@ the BASE set changes (see the cutover runbook).
 
 ## Operational changes log
 
+- **2026-11-29 — sshd vs brute-force bots: `nvx-sshguard`** (`sshguard/`,
+  `docs/sshd-bots-maxstartups.md`, `base_setup.sh` step 1c). Bots filled the
+  global `MaxStartups` on b0 and reset OUR connections (Cloud Functions, devel,
+  peer base). The June snippet had been lost in the ECC swap. Now: nft table
+  `inet nvx_sshguard` (our sources unlimited; others 6/min per source + 20/min
+  global), snippet restored + `LoginGraceTime 30` + `PerSourcePenaltyExemptList`.
+  Deploy with `sshguard/deploy-sshguard.sh <base> apply|confirm|rollback` (dead-man).
+
 - **2026-09-19 — Outbound /26 pools active; bootstrap audited.** The deployed
   sync, boot, tunnel and pool persistence scripts match this repository. The
   bootstrap now supplies the guest identity prefixes, seeds the tunnel inventory

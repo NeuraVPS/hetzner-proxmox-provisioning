@@ -1,0 +1,66 @@
+# nvx-sshguard: que los bots de fuerza bruta no agoten el MaxStartups del sshd
+# de la BASE y nos corten a NOSOTROS (29/11/2026: b0 con 273 «drop connection
+# ... Maxstartups» en 24 h, 13 de ellos a conexiones nuestras, y falsas alarmas
+# de «Kademar inalcanzable» del vigía que corre en devel).
+#
+# Solo actúa sobre conexiones NUEVAS al sshd LOCAL (hook input, tcp/22). El SSH
+# de los clientes (base:30000+vmid → invitado:22) es DNAT y va por forward: no
+# pasa por aquí. Nunca acepta nada que el cortafuegos no aceptara ya: un
+# `accept` en esta cadena base solo termina ESTA cadena; `inet filter input`
+# sigue decidiendo después. Lo único que añade son `drop` a fuentes NO
+# confiables cuando superan el ritmo.
+#
+# Fuentes confiables = las que aparecen en «Accepted publickey» de 7 días en
+# las dos bases (medido 29/11): devel, la otra base y la salida IPv6 de las
+# Cloud Functions (2600:1900:0::/48, ~20.000 logins/semana por base). Ningún
+# nodo de la flota entra por SSH a las bases (0 logins en 7 días).
+# Entradas locales (p. ej. la IP de casa del operador) van en
+# /etc/nvx/sshguard-trusted.local, FUERA de git; ver nvx-sshguard.sh.
+#
+# Lo carga nvx-sshguard.sh en UNA transacción (crear-vacía + borrar + crear),
+# así que no hay ventana sin tabla ni duplicados al recargar.
+table inet nvx_sshguard {
+    set trusted4 {
+        type ipv4_addr; flags interval; auto-merge;
+        elements = {
+            127.0.0.0/8,
+            188.40.215.246,     # devel (vigía de Kademar, agentes, operador)
+            116.202.118.221,    # b0 0000000-BASE
+            95.216.102.179,     # b1 0000001-BASE
+        }
+    }
+    set trusted6 {
+        type ipv6_addr; flags interval; auto-merge;
+        elements = {
+            ::1,
+            2a01:4f8:2240:1d48::/64,   # devel
+            2a01:4f8:2b01:124::/64,    # b0
+            2a01:4f9:2a:2d56::/64,     # b1
+            2600:1900:0::/48,          # Cloud Functions / Cloud Run (salida IPv6 de Google)
+        }
+    }
+    # Ritmo por fuente no confiable (/32 en v4, /64 en v6). `update` refresca el
+    # timeout en cada paquete: una fuente insistente no recupera su ráfaga.
+    set src4 { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 10m; }
+    set src6 { type ipv6_addr; size 65535; flags dynamic,timeout; timeout 10m; }
+
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        tcp dport 22 ct state new jump ssh_new
+    }
+
+    chain ssh_new {
+        ip saddr @trusted4 counter accept comment "nuestras v4: sin limite"
+        ip6 saddr @trusted6 counter accept comment "nuestras v6: sin limite"
+        update @src4 { ip saddr limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por IP"
+        update @src6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 6/minute burst 6 packets } counter drop comment "no confiable: >6/min por /64"
+        # Tope GLOBAL para lo no confiable. Con LoginGraceTime 30, como mucho
+        # ~20 + 20/2 = 30 conexiones de bots a medio autenticar a la vez, por
+        # debajo del primer umbral de MaxStartups (60): el sshd no llega a
+        # tirar conexiones al azar por culpa de ellos. Un SYN descartado aquí
+        # se reintenta solo (1 s, 3 s, 7 s...): para un humano fuera de la
+        # lista es un retraso, no un corte.
+        limit rate over 20/minute burst 20 packets counter drop comment "no confiable: tope global"
+        counter comment "no confiable: pasa"
+    }
+}

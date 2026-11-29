@@ -135,6 +135,10 @@ por BASE; no promete una reconstrucción E2E por un único comando.
    (el valor por defecto es `master`).
 2. Instalar dependencias y el runtime Firebase según `base_setup.sh`. Instalar
    la credencial antes de habilitar `base-nat-boot.service`.
+   Incluye los pasos 1b/1c: snippet de sshd (`MaxStartups 60:30:200`,
+   `LoginGraceTime 30`) y `nvx-sshguard` ([sshd frente a bots](sshd-bots-maxstartups.md)).
+   Se perdieron en el cambio a las bases ECC del 05/09: comprobar con
+   `sshd -T | grep maxstartups` y `systemctl is-enabled nvx-sshguard`.
 3. Escribir `/etc/default/base-nat` con la matriz anterior, incluidos
    `IDENT_PREFIX`, `TRANSIT_PREFIX`, `VM_V4_PREFIX`, `TUNNEL_IFACE_PREFIX`,
    `EGRESS_POOL_CIDRS`, el estado local y `BASE_HOSTS`.

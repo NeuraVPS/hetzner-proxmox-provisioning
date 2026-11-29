@@ -95,6 +95,25 @@ curl -sSL "${PROVISIONING_RAW}/base/snippets/50-neuravps-maxstartups.conf" \
   -o /etc/ssh/sshd_config.d/50-neuravps-maxstartups.conf
 sshd -t && systemctl reload ssh
 
+# 1c) nvx-sshguard (2026-11-29): brute-force bots filled MaxStartups and reset
+# OUR connections (Cloud Functions, devel, the peer base). Our sources pass
+# without limit; the rest is rate-limited per source and globally. Keep the
+# trusted lists in base/sshguard/nvx-sshguard.nft in sync with the sshd
+# PerSourcePenaltyExemptList above. Host-local extra sources (e.g. the
+# operator's home IP) go in /etc/nvx/sshguard-trusted.local, outside git.
+# See base/docs/sshd-bots-maxstartups.md.
+mkdir -p /etc/nvx
+curl -fsSL "${PROVISIONING_RAW}/base/sshguard/nvx-sshguard.nft" -o /etc/nvx/sshguard.nft
+curl -fsSL "${PROVISIONING_RAW}/base/sshguard/nvx-sshguard.sh" -o /usr/local/sbin/nvx-sshguard.sh
+curl -fsSL "${PROVISIONING_RAW}/base/sshguard/nvx-sshguard.service" -o /etc/systemd/system/nvx-sshguard.service
+chmod 0755 /usr/local/sbin/nvx-sshguard.sh
+touch /etc/nvx/sshguard-trusted.local
+systemctl daemon-reload
+systemctl enable nvx-sshguard.service
+# Started after nftables is up (step 4 of the bootstrap); safe to start now too:
+# it only adds its own table and never accepts what inet filter would drop.
+systemctl start nvx-sshguard.service || true
+
 # 2) Runtime configuration for sync-base-nat.py.
 cat >/etc/default/base-nat <<'EOF'
 # Host addresses (used by boot checks only).
