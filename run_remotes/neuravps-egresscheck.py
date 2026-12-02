@@ -669,11 +669,11 @@ def activacion_vencida(slot, now, max_s: int = None) -> bool:
         return True
 
 
-def fusiona_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE) -> list:
-    """Lista de VMs de una incidencia de IP abierta + las afectadas NUEVAS de
-    esta pasada (por vmid, sin duplicar; las de siempre primero). Todas se
-    remiden hasta cerrarla: una B detectada con la incidencia de A abierta ya
-    no se pierde (Codex r2 #10 resto)."""
+def junta_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE):
+    """Como `fusiona_afectadas`, pero devuelve (lista, observadas, truncada):
+    `observadas` = VMs distintas vistas ANTES de cortar y `truncada` = hubo mas
+    que `tope` (las de mas alla del tope no quedan en la lista y no se remiden
+    por su vmid; ver `pendientes_de_cierre`)."""
     out, vistos = [], set()
     for x in list(viejas or []) + list(nuevas or []):
         try:
@@ -684,7 +684,50 @@ def fusiona_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE) -> list:
             continue
         vistos.add(v)
         out.append(x)
-    return out[:tope]
+    return out[:tope], len(out), len(out) > tope
+
+
+def fusiona_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE) -> list:
+    """Lista de VMs de una incidencia de IP abierta + las afectadas NUEVAS de
+    esta pasada (por vmid, sin duplicar; las de siempre primero). Todas se
+    remiden hasta cerrarla: una B detectada con la incidencia de A abierta ya
+    no se pierde (Codex r2 #10 resto)."""
+    return junta_afectadas(viejas, nuevas, tope)[0]
+
+
+def actualiza_existente(d: dict, payload: dict, now, ts, open_h: float, alert_h: float):
+    """Dedupe de `presenta` sobre un doc que ya existe. Devuelve None si hay
+    que recrearlo (y re-disparar el correo) o el dict de update si basta con
+    actualizarlo (sin correo nuevo).
+    - Una incidencia RESUELTA que reaparece dentro de la ventana anti-spam se
+      REABRE (resolvedAt=None, state=open, reopenedAt, reopenCount+1) y se le
+      fusionan las VMs afectadas nuevas; el correo sigue sujeto a alertedAt<24 h.
+    - `afectadasTruncadas`/`afectadasObservadas`: se superó AFECTADAS_TOPE; el
+      cierre exige entonces una pasada completa de la region (ver main)."""
+    created, alerted = d.get("createdAt"), d.get("alertedAt")
+    resuelto = bool(d.get("resolvedAt"))
+    fresco = (not resuelto and created and now - created < timedelta(hours=open_h))
+    avisado = alerted and now - alerted < timedelta(hours=alert_h)
+    if not (fresco or avisado):
+        return None
+    upd = {"lastSeenAt": ts}
+    if resuelto:
+        upd.update(state="open", resolvedAt=None, resolvedBy=None, resolution=None,
+                   reopenedAt=ts, reopenCount=int(d.get("reopenCount") or 0) + 1)
+    if "vmsFuera" in payload:
+        # Reabierta: las nuevas primero, para que el tope no las deje fuera.
+        a, b = ((payload["vmsFuera"], d.get("vmsFuera")) if resuelto
+                else (d.get("vmsFuera"), payload["vmsFuera"]))
+        junta, observadas, trunc = junta_afectadas(a, b)
+        observadas = max(observadas, int(d.get("afectadasObservadas") or 0),
+                         int(payload.get("afectadasObservadas") or 0))
+        trunc = trunc or bool(d.get("afectadasTruncadas")) or bool(payload.get("afectadasTruncadas"))
+        if resuelto or junta != (d.get("vmsFuera") or []):
+            upd["vmsFuera"] = junta
+        if trunc:
+            upd["afectadasTruncadas"] = True
+            upd["afectadasObservadas"] = observadas
+    return upd
 
 
 def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
@@ -700,10 +743,18 @@ def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
     return [vms[(off + i) % len(vms)] for i in range(n)]
 
 
-def pendientes_de_cierre(afectadas, candidatas, correctas) -> set:
+def pendientes_de_cierre(afectadas, candidatas, correctas, truncada: bool = False) -> set:
     """VMs de una incidencia de IP que impiden cerrarla: las afectadas que
     siguen siendo candidatas (encendidas en esta region) y que esta pasada NO
-    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A."""
+    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A.
+    Si la lista estaba TRUNCADA (mas de AFECTADAS_TOPE observadas), las de mas
+    alla del tope no estan en `afectadas` y no podemos saber cuales eran: se
+    exige que TODAS las candidatas de la region (lo unico que el codigo conoce
+    como «la region») se hayan medido correctas en esta pasada; en ese caso
+    main() sondea todas las candidatas mientras la incidencia siga abierta.
+    Una candidata sin agente/sin medir bloquea el cierre (lado seguro)."""
+    if truncada:
+        return set(candidatas) - set(correctas)
     return (set(afectadas) & set(candidatas)) - set(correctas)
 
 
@@ -937,10 +988,12 @@ def main() -> int:
     # VMs de una incidencia de IP abierta: se remiden SIEMPRE, porque solo una
     # medida nueva y correcta de ELLAS cierra la incidencia (Codex r2 #10).
     afectadas_ip = set()
+    ip_truncada = False
     try:
         abierta = db.collection("egress_distress").document(f"EGRESSIP-{region}").get()
         ad = abierta.to_dict() if abierta.exists else None
         if ad and not ad.get("resolvedAt"):
+            ip_truncada = bool(ad.get("afectadasTruncadas"))
             for x in ad.get("vmsFuera") or []:
                 try:
                     afectadas_ip.add(int((x or {}).get("vmid")))
@@ -955,6 +1008,8 @@ def main() -> int:
             continue
         elegidas = elige_vms(vms, por_nodo, hora)
         elegidas += [v for v in vms if v in afectadas_ip and v not in elegidas]
+        if ip_truncada:   # lista cortada en el tope: pasada completa para poder cerrar
+            elegidas += [v for v in vms if v not in elegidas]
         # Los canarios de los pools se miran SIEMPRE: son pocos y son justo
         # los que dicen si el cambio de IP de salida funciona.
         if pools and not pools["fleet"]:
@@ -1087,18 +1142,13 @@ def main() -> int:
         snap = ref.get()
         if snap.exists:
             d = snap.to_dict() or {}
-            created, alerted = d.get("createdAt"), d.get("alertedAt")
-            fresco = (not d.get("resolvedAt") and created
-                      and now - created < timedelta(hours=DEDUPE_OPEN_H))
-            avisado = alerted and now - alerted < timedelta(hours=DEDUPE_ALERT_H)
-            if fresco or avisado:
-                upd = {"lastSeenAt": firestore.SERVER_TIMESTAMP}
-                if "vmsFuera" in payload and not d.get("resolvedAt"):
-                    junta = fusiona_afectadas(d.get("vmsFuera"), payload["vmsFuera"])
-                    if len(junta) != len(d.get("vmsFuera") or []):
-                        upd["vmsFuera"] = junta
-                        log(f"{doc_id}: {len(junta) - len(d.get('vmsFuera') or [])} VM(s) afectada(s) "
-                            "nueva(s) añadida(s) a la incidencia abierta")
+            upd = actualiza_existente(d, payload, now, firestore.SERVER_TIMESTAMP,
+                                      DEDUPE_OPEN_H, DEDUPE_ALERT_H)
+            if upd is not None:
+                if d.get("resolvedAt"):
+                    log(f"{doc_id}: incidencia resuelta que reaparece: REABIERTA")
+                elif "vmsFuera" in upd:
+                    log(f"{doc_id}: afectadas nuevas añadidas a la incidencia abierta")
                 ref.update(upd)
                 log(f"ya en curso: {doc_id}")
                 return
@@ -1182,7 +1232,10 @@ def main() -> int:
             ip_fuera += vencidas
         if ip_fuera:
             presenta(f"EGRESSIP-{region}", {
-                "kind": "egress_ip", "vmsFuera": ip_fuera[:AFECTADAS_TOPE], "vmsConPool": ip_medidas,
+                "kind": "egress_ip", "vmsFuera": junta_afectadas(ip_fuera, [])[0], "vmsConPool": ip_medidas,
+                **({"afectadasTruncadas": True,
+                    "afectadasObservadas": junta_afectadas(ip_fuera, [])[1]}
+                   if junta_afectadas(ip_fuera, [])[2] else {}),
                 "correctas": cuenta["propia"] + cuenta_ded["propia"],
                 "delPar": cuenta["del_par"] + cuenta_ded["del_par"],
             })
@@ -1215,7 +1268,8 @@ def main() -> int:
                 candidatas = {v for vs in por_nodo_cands.values() for v in vs}
                 malas = {x["vmid"] for x in ip_fuera}
                 correctas = {v for v, ip in ips_vistas.items() if ip and v not in malas}
-                pend = pendientes_de_cierre(afect, candidatas, correctas)
+                pend = pendientes_de_cierre(afect, candidatas, correctas,
+                                            bool(d.get("afectadasTruncadas")))
                 if pend:
                     log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}")
                     continue

@@ -202,7 +202,7 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertIn('"deletionStatus"]).stream()', src)
         self.assertIn("not d.get(\"deletionStatus\")", src)
         self.assertIn('collection("egressDedicatedSlots")', src)
-        self.assertIn("pendientes_de_cierre(afect, candidatas, correctas)", src)
+        self.assertIn("pendientes_de_cierre(afect, candidatas, correctas,", src)
         self.assertIn("elige_vms(vms, por_nodo, hora)", src)
 
     def test_activation_has_an_age_limit(self):
@@ -224,7 +224,81 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertEqual(out[0]["vista"], "x")                                  # la primera medida se queda
         self.assertEqual(len(ec.fusiona_afectadas([], [{"vmid": i} for i in range(300)], 100)), 100)
         src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
-        self.assertIn('fusiona_afectadas(d.get("vmsFuera"), payload["vmsFuera"])', src)
+        self.assertIn("actualiza_existente(d, payload", src)
+
+
+class CicloDeVidaIncidenciaIp(unittest.TestCase):
+    from datetime import datetime, timedelta, timezone
+    NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    TS = "TS"
+
+    def _upd(self, d, payload):
+        return ec.actualiza_existente(d, payload, self.NOW, self.TS, ec.DEDUPE_OPEN_H, ec.DEDUPE_ALERT_H)
+
+    def _resuelto(self, horas_desde_alerta, vms=(201,)):
+        t = self.NOW - self.timedelta(hours=horas_desde_alerta)
+        return {"createdAt": t, "alertedAt": t, "resolvedAt": t,
+                "vmsFuera": [{"vmid": v} for v in vms]}
+
+    def test_resolved_incident_reopens_within_alert_window_and_merges(self):
+        d = self._resuelto(2)
+        upd = self._upd(d, {"vmsFuera": [{"vmid": 305}, {"vmid": 201}]})
+        self.assertIsNotNone(upd)                      # se actualiza: sin doc nuevo, sin correo nuevo
+        self.assertIsNone(upd["resolvedAt"])
+        self.assertEqual(upd["state"], "open")
+        self.assertEqual(upd["reopenCount"], 1)
+        self.assertEqual(upd["reopenedAt"], self.TS)
+        self.assertEqual(sorted(x["vmid"] for x in upd["vmsFuera"]), [201, 305])
+        self.assertNotIn("alertedAt", upd)
+        d["reopenCount"] = 4
+        self.assertEqual(self._upd(d, {"vmsFuera": []})["reopenCount"], 5)
+
+    def test_resolved_incident_after_alert_window_is_recreated_and_alerted(self):
+        self.assertIsNone(self._upd(self._resuelto(25), {"vmsFuera": [{"vmid": 9}]}))
+
+    def test_open_incident_unchanged_behaviour(self):
+        t = self.NOW - self.timedelta(hours=1)
+        d = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": 1}]}
+        self.assertEqual(self._upd(d, {"vmsFuera": [{"vmid": 1}]}), {"lastSeenAt": self.TS})
+        upd = self._upd(d, {"vmsFuera": [{"vmid": 2}]})
+        self.assertEqual([x["vmid"] for x in upd["vmsFuera"]], [1, 2])
+        self.assertNotIn("resolvedAt", upd)
+        self.assertNotIn("afectadasTruncadas", upd)
+
+    def test_truncation_is_recorded_and_sticky(self):
+        t = self.NOW - self.timedelta(hours=1)
+        d = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": i} for i in range(100)]}
+        upd = self._upd(d, {"vmsFuera": [{"vmid": i} for i in range(90, 160)]})
+        self.assertLessEqual(len(upd.get("vmsFuera", [])), ec.AFECTADAS_TOPE)
+        self.assertTrue(upd["afectadasTruncadas"])
+        self.assertEqual(upd["afectadasObservadas"], 160)
+        lista, obs, trunc = ec.junta_afectadas([], [{"vmid": i} for i in range(150)])
+        self.assertEqual((len(lista), obs, trunc), (100, 150, True))
+        self.assertFalse(ec.junta_afectadas([], [{"vmid": i} for i in range(100)])[2])
+        # una vez marcada, un update posterior no la pierde
+        d2 = dict(d, afectadasTruncadas=True, afectadasObservadas=160)
+        self.assertTrue(self._upd(d2, {"vmsFuera": [{"vmid": 1}]})["afectadasTruncadas"])
+
+    def test_truncated_incident_needs_a_full_clean_pass_to_close(self):
+        afect = set(range(100))                      # solo 100 guardadas
+        candidatas = set(range(150))                 # pero 150 afectadas/candidatas
+        # remedir bien solo las 100 guardadas NO cierra si estaba truncada
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, afect, True), set(range(100, 150)))
+        # pasada completa y limpia de la region: cierra
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, candidatas, True), set())
+        # una candidata sin medir bloquea
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, candidatas - {120}, True), {120})
+
+    def test_not_truncated_close_logic_unchanged(self):
+        afect, candidatas = {1, 2}, {1, 2, 3, 4}
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}), set())
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 3}), {2})
+        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}, False), set())
+
+    def test_main_wires_truncation(self):
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn('bool(d.get("afectadasTruncadas"))', src)
+        self.assertIn("if ip_truncada:", src)
 
 
 if __name__ == "__main__":
