@@ -315,13 +315,8 @@ def test_reconcile_never_raises_and_skips_without_structure(sbn, monkeypatch):
 class FakeFS:
     """Just enough of firebase_admin.firestore for _ded_ack_releases."""
     SERVER_TIMESTAMP = "TS"
-
-    class FieldPath:
-        def __init__(self, *parts):
-            self.parts = parts
-
-        def to_api_repr(self):
-            return ".".join(f"`{p}`" if "-" in p else p for p in self.parts)
+    # NO FieldPath here on purpose: firebase_admin.firestore does not export it
+    # on the bases (firebase_admin 7.5.0); a fake that had it hid the bug.
 
     def __init__(self, slots):
         self.slots = slots
@@ -930,3 +925,22 @@ def test_ledger_read_is_bounded_when_nobody_uses_the_dedicated_ip(sbn, monkeypat
     reads.clear()
     sbn.reconcile_egress_dedicated(nobody, sbn._FromCache(ded()), pools())
     assert reads == []                                  # cache: no ledger at all
+
+
+
+def test_ack_field_path_without_firebase_fieldpath(sbn, monkeypatch):
+    """Regression 02/12 (flujo D): the ack used firestore.FieldPath, absent on
+    the bases -> every ack failed and the slot stayed releasing."""
+    assert not hasattr(FakeFS, "FieldPath")
+    assert sbn._ack_field_path("95-216-102-179") == "baseAck.`95-216-102-179`"
+    import builtins
+    real_import = builtins.__import__
+
+    def no_field_path(name, *a, **k):
+        if name == "google.cloud.firestore_v1.field_path":
+            raise ImportError("simulated")
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_field_path)
+    assert sbn._ack_field_path("116-202-118-221") == "baseAck.`116-202-118-221`"
+    with pytest.raises(ValueError):
+        sbn._ack_field_path("x`y")
