@@ -98,10 +98,12 @@ def variant_store(fs: dict, variant: str) -> dict:
 
 
 def categories(fs: dict, state: dict) -> dict:
-    """VMs by the categories the coordinator asked to cover."""
+    """VMs by the categories the coordinator asked to cover (real fields:
+    servers.deletionStatus / proxmoxId / nodeId / firewall.*Enabled /
+    egressDedicatedIpv4, and the state.json flags)."""
     cats = {k: set() for k in ("deleting", "deletion_failed", "odd_proxmoxId", "kademar_266",
-                               "no_internet", "trusted_ips", "rdp_closed", "smb_closed",
-                               "dedicated", "several_docs", "state_only", "doc_only")}
+                               "no_internet", "rdp_closed", "smb_closed", "ssh_closed",
+                               "ipv6_enabled", "dedicated", "several_docs", "state_only", "doc_only")}
     by_vmid = {}
     for sid, d in fs.get("servers", {}).items():
         v = _int_vmid(d.get("proxmoxId"))
@@ -116,16 +118,13 @@ def categories(fs: dict, state: dict) -> dict:
             cats["odd_proxmoxId"].add(v)
         if "0000266" in str(d.get("nodeId") or ""):
             cats["kademar_266"].add(v)
-        if d.get("internetEnabled") is False or d.get("internet") is False:
-            cats["no_internet"].add(v)
-        if d.get("trustedIps") or d.get("trustedIpAddresses") or d.get("custTrust"):
-            cats["trusted_ips"].add(v)
         fw = d.get("firewall") if isinstance(d.get("firewall"), dict) else {}
-        if d.get("rdp") is False or d.get("rdpEnabled") is False or fw.get("rdp") is False:
-            cats["rdp_closed"].add(v)
-        if d.get("samba") is False or d.get("sambaEnabled") is False or fw.get("samba") is False \
-                or fw.get("smb") is False:
-            cats["smb_closed"].add(v)
+        for key, field in (("no_internet", "internetEnabled"), ("rdp_closed", "rdpEnabled"),
+                           ("smb_closed", "sambaEnabled"), ("ssh_closed", "sshEnabled")):
+            if fw.get(field) is False:
+                cats[key].add(v)
+        if fw.get("ipv6Enabled") is True:
+            cats["ipv6_enabled"].add(v)
         if d.get("egressDedicatedIpv4"):
             cats["dedicated"].add(v)
     for v, docs in by_vmid.items():
@@ -136,12 +135,12 @@ def categories(fs: dict, state: dict) -> dict:
     cats["doc_only"] = set(by_vmid) - st
     for v, e in state.items():
         if str(v).isdigit() and isinstance(e, dict):
-            if e.get("internetEnabled") is False:
-                cats["no_internet"].add(int(v))
-            if e.get("rdp") in (False, 0, None) and "rdp" in e:
-                cats["rdp_closed"].add(int(v))
-            if e.get("samba") in (False, 0, None) and "samba" in e:
-                cats["smb_closed"].add(int(v))
+            for key, field in (("no_internet", "internetEnabled"), ("rdp_closed", "rdpEnabled"),
+                               ("smb_closed", "sambaEnabled"), ("ssh_closed", "sshEnabled")):
+                if e.get(field) is False:
+                    cats[key].add(int(v))
+            if e.get("ipv6Enabled") is True:
+                cats["ipv6_enabled"].add(int(v))
     return {k: sorted(x) for k, x in cats.items()}
 
 
@@ -489,6 +488,22 @@ def _kernel_state():
     return {"ruleset": rs, "routes4": r4, "routes6": r6, "links": links}
 
 
+def _nft_lines(stdin: str) -> list:
+    lines = [re.sub(r"\s+", " ", l).strip() for l in (stdin or "").splitlines()]
+    return [l for l in lines if l and not l.startswith("#")]
+
+
+def _slim(c: dict) -> dict:
+    """Big stdins (whole-map nft transactions) are kept as the hash of their
+    NORMALIZED lines: exact for the comparison, ~1000x smaller on disk."""
+    st = c.get("stdin") or ""
+    if len(st) > 20000:
+        lines = _nft_lines(st) if c["cmd"] == "nft" else st.splitlines()
+        c = dict(c, stdin=None, stdin_norm_sha=hashlib.sha256("\n".join(lines).encode()).hexdigest(),
+                 stdin_lines=len(lines))
+    return c
+
+
 def _h(b):
     if isinstance(b, str):
         b = b.encode()
@@ -563,7 +578,7 @@ def inside(seq: Path):
         except subprocess.TimeoutExpired:
             rc, err, out = "timeout", "", ""
         killed = _wait_children(me)
-        cmds = [json.loads(l) for l in cmdlog.read_text().splitlines() if l.strip()]
+        cmds = [_slim(json.loads(l)) for l in cmdlog.read_text().splitlines() if l.strip()]
         writes = [json.loads(l) for l in fslog.read_text().splitlines() if l.strip()]
         files = _files_state()
         k = _kernel_state()
@@ -602,10 +617,9 @@ def norm_cmd(c: dict):
     if name == "nft":
         if any(a in ("list", "-c", "--check", "monitor") for a in args):
             return None
-        stdin = c.get("stdin") or ""
-        lines = [re.sub(r"\s+", " ", l).strip() for l in stdin.splitlines()]
-        lines = [l for l in lines if l and not l.startswith("#")]
-        return ["nft", args, lines, c["rc"]]
+        if c.get("stdin_norm_sha"):
+            return ["nft", args, ["sha256:" + c["stdin_norm_sha"]], c["rc"]]
+        return ["nft", args, _nft_lines(c.get("stdin") or ""), c["rc"]]
     if name == "ip":
         if any(a in READ_ONLY_IP for a in args) and not any(a in ("add", "del", "delete", "replace",
                                                                     "change", "flush", "set")
@@ -616,7 +630,7 @@ def norm_cmd(c: dict):
         if "-D" not in args and "--delete" not in args:
             return None
         return ["conntrack", args]
-    return [name, args, c.get("stdin") or ""]
+    return [name, args, c.get("stdin_norm_sha") or c.get("stdin") or ""]
 
 
 _TS = re.compile(r"20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(\+00:00|Z)?")
@@ -806,7 +820,10 @@ def main_run(a):
     print("PUERTA", "VERDE" if not bad_all else f"ROJA ({len(bad_all)} diferencias; {out}/differences.json)")
     if not a.keep:
         for seq, _c, _v in jobs:
-            shutil.rmtree(seq / "root", ignore_errors=True)
+            for junk in ("root", "pristine"):
+                shutil.rmtree(seq / junk, ignore_errors=True)
+            for f in ("fs.json", "fs.json.tmp", "scripts.txt", "ruleset-loaded.nft"):
+                (seq / f).unlink(missing_ok=True)
     return 0 if not bad_all else 1
 
 
