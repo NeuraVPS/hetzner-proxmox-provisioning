@@ -134,10 +134,83 @@ def test_state_roundtrip_and_take_over(sbn):
 
 
 def test_firestore_doc_parsing(sbn):
-    assert sbn._ded_pair({"egressDedicatedIpv4": {"hel": " 198.51.100.1", "fsn": "203.0.113.1"}}) == \
-        ("198.51.100.1", "203.0.113.1")
-    assert sbn._ded_pair({}) == ("", "")
-    assert sbn._ded_pair({"egressDedicatedIpv4": "x"}) == ("", "")
+    m = {"hel": " 198.51.100.1", "fsn": "203.0.113.1"}
+    assert sbn._ded_pair({"proxmoxId": 5, "egressDedicatedIpv4": m}) == ("198.51.100.1", "203.0.113.1")
+    assert sbn._ded_pair({"proxmoxId": 5}) == ("", "")
+    assert sbn._ded_pair({"proxmoxId": 5, "egressDedicatedIpv4": "x"}) == ("", "")
+    # a doc being deleted or without a vmid never carries a dedicated IP
+    assert sbn._ded_pair({"proxmoxId": 5, "deletionStatus": "queued", "egressDedicatedIpv4": m}) == ("", "")
+    assert sbn._ded_pair({"egressDedicatedIpv4": m}) == ("", "")
+
+
+MIRROR = {"hel": "198.51.100.1", "fsn": "203.0.113.1", "index": 1, "orderId": "o1"}
+SLOT = {"state": "assigned", "orderId": "o1", "serverId": "s0",
+        "hel": "198.51.100.1", "fsn": "203.0.113.1"}
+
+
+def test_validated_requires_ledger_agreement_and_a_single_live_owner(sbn):
+    doc = {"proxmoxId": 5, "egressDedicatedIpv4": MIRROR}
+    ok = ("198.51.100.1", "203.0.113.1")
+    assert sbn._ded_validated("s0", doc, 1, {"1": SLOT}) == ok
+    assert sbn._ded_validated("s0", doc, 1, lambda i: SLOT if i == 1 else None) == ok
+    assert sbn._ded_validated("s0", doc, 2, {"1": SLOT}) == ("", "")          # vmid claimed twice
+    assert sbn._ded_validated("s9", doc, 1, {"1": SLOT}) == ("", "")          # other server
+    assert sbn._ded_validated("s0", doc, 1, {"1": dict(SLOT, state="releasing")}) == ("", "")
+    assert sbn._ded_validated("s0", doc, 1, {"1": dict(SLOT, orderId="o2")}) == ("", "")
+    assert sbn._ded_validated("s0", doc, 1, {"1": dict(SLOT, hel="198.51.100.2")}) == ("", "")
+    assert sbn._ded_validated("s0", doc, 1, {}) == ("", "")                   # slot absent
+    assert sbn._ded_validated("s0", doc, 1, None) == ("", "")                 # ledger unreadable
+    assert sbn._ded_validated("s0", dict(doc, egressDedicatedIpv4=dict(MIRROR, index="x")), 1,
+                              {"1": SLOT}) == ("", "")
+
+
+class _FS:
+    """Firestore stand-in for the bulk loaders."""
+    def __init__(self, servers, slots):
+        self.servers, self.slots = servers, slots
+
+    def client(self):
+        return self
+
+    def collection(self, name):
+        self.name = name
+        return self
+
+    def select(self, _):
+        return self
+
+    def stream(self):
+        src = self.servers if self.name == "servers" else self.slots
+
+        class S:
+            def __init__(self, i, d):
+                self.id, self._d = i, d
+
+            def to_dict(self):
+                return dict(self._d)
+        return [S(i, d) for i, d in src.items()]
+
+
+def test_bulk_loader_applies_only_validated_mirrors(sbn, monkeypatch):
+    servers = {
+        "s0": {"proxmoxId": 5, "ipv6": "2a01::5", "ipv4": "10.64.0.5", "egressDedicatedIpv4": MIRROR},
+        "s1": {"proxmoxId": 6, "ipv6": "2a01::6", "ipv4": "10.64.0.6",
+               "egressDedicatedIpv4": dict(MIRROR, index=2, hel="198.51.100.2", fsn="203.0.113.2",
+                                           orderId="o2")},                       # no slot 2
+        "s2": {"proxmoxId": 7, "ipv6": "2a01::7", "ipv4": "10.64.0.7", "deletionStatus": "queued",
+               "egressDedicatedIpv4": dict(MIRROR, index=3, orderId="o3")},
+        "s3": {"proxmoxId": 8, "ipv6": "2a01::8", "ipv4": "10.64.0.8",
+               "egressDedicatedIpv4": dict(MIRROR, index=4, orderId="o4", hel="198.51.100.4",
+                                           fsn="203.0.113.4")},
+        "s3b": {"proxmoxId": 8, "ipv6": "2a01::8", "ipv4": "10.64.0.8"},         # vmid 8 claimed twice
+    }
+    slots = {"1": SLOT, "3": dict(SLOT, orderId="o3", serverId="s2"),
+             "4": dict(SLOT, orderId="o4", serverId="s3", hel="198.51.100.4", fsn="203.0.113.4")}
+    monkeypatch.setattr(sbn, "firestore", _FS(servers, slots), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    out = sbn.firestore_list_configured_servers()
+    assert (out[5]["egressDedHel"], out[5]["egressDedFsn"]) == ("198.51.100.1", "203.0.113.1")
+    assert out[6]["egressDedHel"] == "" and out[7]["egressDedHel"] == "" and out[8]["egressDedHel"] == ""
 
 
 class _Proc:

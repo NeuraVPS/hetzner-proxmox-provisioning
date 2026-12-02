@@ -372,12 +372,77 @@ def _server_entry(
     }
 
 
+def _ded_live(doc: dict) -> bool:
+    """Doc de servidor vivo: sin borrado en curso y con proxmoxId valido."""
+    if not isinstance(doc, dict) or doc.get("deletionStatus"):
+        return False
+    try:
+        int(doc.get("proxmoxId"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _ded_pair(doc: dict) -> tuple[str, str]:
-    """(hel, fsn) de `servers.egressDedicatedIpv4`, o ("", "")."""
+    """(hel, fsn) de `servers.egressDedicatedIpv4` SIN validar contra el
+    ledger, o ("", "") si no hay espejo o el doc no esta vivo."""
     a = doc.get("egressDedicatedIpv4") if isinstance(doc, dict) else None
-    if not isinstance(a, dict):
+    if not isinstance(a, dict) or not _ded_live(doc):
         return "", ""
     return str(a.get("hel") or "").strip(), str(a.get("fsn") or "").strip()
+
+
+def _ded_matches_slot(doc_id: str, doc: dict, slot) -> bool:
+    """El espejo solo vale si el ledger esta de acuerdo: ranura `assigned`,
+    mismo pedido, mismo servidor y mismas direcciones (functions:
+    egress_dedicated.mirror_matches_ledger)."""
+    m = doc.get("egressDedicatedIpv4") if isinstance(doc, dict) else None
+    if not isinstance(m, dict) or not isinstance(slot, dict):
+        return False
+    return (slot.get("state") == "assigned" and slot.get("orderId") == m.get("orderId")
+            and slot.get("serverId") == doc_id and slot.get("hel") == m.get("hel")
+            and slot.get("fsn") == m.get("fsn"))
+
+
+def _ded_slot(index) -> dict | None:
+    """Una ranura del ledger, o None (ausente o Firestore caido)."""
+    try:
+        snap = firestore.client().collection("egressDedicatedSlots").document(str(int(index))).get()
+        return (snap.to_dict() or {}) if snap.exists else None
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer la ranura %s: %s", index, e)
+        return None
+
+
+def _ded_ledger_all() -> dict[str, dict] | None:
+    """Todo el ledger {id: ranura}, o None si no se pudo leer."""
+    try:
+        return {snap.id: (snap.to_dict() or {})
+                for snap in firestore.client().collection("egressDedicatedSlots").stream()}
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer el ledger: %s", e)
+        return None
+
+
+def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
+    """Par dedicado aplicable de un doc: vivo, unico dueño de su vmid y
+    conforme al ledger. `ledger` es {id: ranura} o un callable(index)."""
+    hel, fsn = _ded_pair(doc)
+    if not (hel or fsn):
+        return "", ""
+    if claims != 1:
+        logger.warning("dedicada: vmid %s reclamado por %d docs vivos; no se aplica a ninguno",
+                       doc.get("proxmoxId"), claims)
+        return "", ""
+    index = (doc.get("egressDedicatedIpv4") or {}).get("index")
+    try:
+        slot = ledger(index) if callable(ledger) else (ledger or {}).get(str(int(index)))
+    except (TypeError, ValueError):
+        slot = None
+    if not _ded_matches_slot(doc_id, doc, slot):
+        logger.warning("dedicada: espejo de servers/%s no coincide con el ledger; ignorado", doc_id)
+        return "", ""
+    return hel, fsn
 
 
 def _egress_pair(doc: dict) -> tuple[str, str]:
@@ -639,7 +704,16 @@ def firestore_list_configured_servers() -> dict[int, dict]:
         sys.exit(1)
     db = firestore.client()
     out: dict[int, dict] = {}
-    for doc in db.collection("servers").stream():
+    docs = list(db.collection("servers").stream())
+    claims: dict[int, int] = {}
+    con_espejo = False
+    for doc in docs:
+        d = doc.to_dict() or {}
+        if _ded_live(d):
+            claims[int(d.get("proxmoxId"))] = claims.get(int(d.get("proxmoxId")), 0) + 1
+            con_espejo = con_espejo or isinstance(d.get("egressDedicatedIpv4"), dict)
+    ledger = _ded_ledger_all() if con_espejo else {}
+    for doc in docs:
         d = doc.to_dict() or {}
         pid = d.get("proxmoxId")
         ipv6 = d.get("ipv6")
@@ -665,7 +739,7 @@ def firestore_list_configured_servers() -> dict[int, dict]:
             continue
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
-        ded_hel, ded_fsn = _ded_pair(d)
+        ded_hel, ded_fsn = _ded_validated(doc.id, d, claims.get(vmid, 0), ledger)
         out[vmid] = _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -694,7 +768,9 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         )
     else:
         query = db.collection("servers").where("proxmoxId", "==", vmid)
-    for doc in query.limit(2).stream():
+    docs = list(query.limit(5).stream())
+    claims = sum(1 for x in docs if _ded_live(x.to_dict() or {}))
+    for doc in docs:
         d = doc.to_dict() or {}
         ipv6 = d.get("ipv6")
         if not ipv6:
@@ -706,7 +782,20 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
             return None
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
-        ded_hel, ded_fsn = _ded_pair(d)
+        ded_hel, ded_fsn = "", ""
+        if any(_ded_pair(d)):
+            # Solo con espejo: un vmid legado guardado como texto tambien
+            # cuenta como segundo dueño.
+            try:
+                if FIELD_FILTER_AVAILABLE:
+                    q2 = db.collection("servers").where(filter=FieldFilter("proxmoxId", "==", str(vmid)))
+                else:
+                    q2 = db.collection("servers").where("proxmoxId", "==", str(vmid))
+                claims += sum(1 for x in q2.limit(5).stream() if _ded_live(x.to_dict() or {}))
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning("dedicada: no pude comprobar dueños de vm %s: %s", vmid, e)
+                claims = 0
+            ded_hel, ded_fsn = _ded_validated(doc.id, d, claims, _ded_slot)
         return _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -1349,16 +1438,28 @@ def sync_egress() -> None:
             logger.error("egress: Firebase requerido para leer los pares")
             sys.exit(1)
         pares = {}
-        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4"]
-        for doc in firestore.client().collection("servers").select(cols).stream():
+        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4", "deletionStatus"]
+        docs = list(firestore.client().collection("servers").select(cols).stream())
+        claims: dict[int, int] = {}
+        for doc in docs:
+            d = doc.to_dict() or {}
+            if _ded_live(d):
+                claims[int(d.get("proxmoxId"))] = claims.get(int(d.get("proxmoxId")), 0) + 1
+        ledger = (_ded_ledger_all() if ded_on and any(
+            isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs) else {})
+        for doc in docs:
             d = doc.to_dict() or {}
             try:
                 vmid = int(d.get("proxmoxId"))
             except (TypeError, ValueError):
                 continue
             hel, fsn = _egress_pair(d)
-            dhel, dfsn = _ded_pair(d)
-            pares.setdefault(vmid, (str(d.get("ipv4") or ""), hel, fsn, dhel, dfsn))
+            dhel, dfsn = _ded_validated(doc.id, d, claims.get(vmid, 0), ledger) if ded_on else ("", "")
+            prev = pares.get(vmid)
+            if prev is None or (not (prev[3] or prev[4]) and (dhel or dfsn)):
+                pares[vmid] = (str(d.get("ipv4") or "") if prev is None else prev[0],
+                               hel if prev is None else prev[1],
+                               fsn if prev is None else prev[2], dhel, dfsn)
     with state_lock():
         desired = desired_from_state()
         if pares is not None:
