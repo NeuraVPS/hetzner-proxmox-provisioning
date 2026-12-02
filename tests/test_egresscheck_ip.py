@@ -202,7 +202,7 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertIn('"deletionStatus"]).stream()', src)
         self.assertIn("not d.get(\"deletionStatus\")", src)
         self.assertIn('collection("egressDedicatedSlots")', src)
-        self.assertIn("pendientes_de_cierre(afect, candidatas, correctas,", src)
+        self.assertIn("cierre_ip(afect, candidatas, correctas,", src)
         self.assertIn("elige_vms(vms, por_nodo, hora)", src)
 
     def test_activation_has_an_age_limit(self):
@@ -279,27 +279,40 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
         d2 = dict(d, afectadasTruncadas=True, afectadasObservadas=160)
         self.assertTrue(self._upd(d2, {"vmsFuera": [{"vmid": 1}]})["afectadasTruncadas"])
 
-    def test_truncated_incident_needs_a_full_clean_pass_to_close(self):
-        afect = set(range(100))                      # solo 100 guardadas
-        candidatas = set(range(150))                 # pero 150 afectadas/candidatas
-        # remedir bien solo las 100 guardadas NO cierra si estaba truncada
-        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, afect, True), set(range(100, 150)))
-        # pasada completa y limpia de la region: cierra
-        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, candidatas, True), set())
-        # una candidata sin medir bloquea
-        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, candidatas - {120}, True), {120})
+    def test_truncated_incident_closes_after_k_consecutive_clean_passes(self):
+        """Más de 100 afectadas: NO se sondea la región entera (barrido masivo
+        en invitados). Cobertura normal (muestreo + las 100 registradas) y
+        cierre tras K pasadas consecutivas sin ningún fallo: evidencia
+        estadística, no exhaustiva."""
+        k = ec.PASADAS_LIMPIAS_CIERRE
+        self.assertEqual(k, 3)
+        afect, candidatas = set(range(100)), set(range(150))
+        limpias = 0
+        for n in range(1, k):
+            cerrar, pend, limpias = ec.cierre_ip(afect, candidatas, afect, True, limpias)
+            self.assertEqual((cerrar, pend, limpias), (False, set(), n))
+        cerrar, pend, limpias = ec.cierre_ip(afect, candidatas, afect, True, limpias)
+        self.assertEqual((cerrar, limpias), (True, k))
+        # una registrada encendida sin remedir bien: ni cuenta ni cierra
+        self.assertEqual(ec.cierre_ip(afect, candidatas, afect - {7}, True, 2), (False, {7}, 2))
+        # un fallo en la región reinicia la cuenta (lo escribe actualiza_existente)
+        t = self.NOW - self.timedelta(hours=1)
+        d = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": i} for i in range(100)],
+             "afectadasTruncadas": True, "afectadasObservadas": 150, "pasadasLimpias": 2}
+        self.assertEqual(self._upd(d, {"vmsFuera": [{"vmid": 5}]})["pasadasLimpias"], 0)
 
     def test_not_truncated_close_logic_unchanged(self):
         afect, candidatas = {1, 2}, {1, 2, 3, 4}
         self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}), set())
         self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 3}), {2})
-        self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}, False), set())
+        self.assertEqual(ec.cierre_ip(afect, candidatas, {1, 2}, False, 0), (True, set(), 0))
+        self.assertEqual(ec.cierre_ip(afect, candidatas, {1, 3}, False, 0), (False, {2}, 0))
 
-    def test_main_wires_truncation(self):
+    def test_main_never_probes_the_whole_region(self):
         src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
         self.assertIn('bool(d.get("afectadasTruncadas"))', src)
-        self.assertIn("if ip_truncada:", src)
-
+        self.assertIn("cierre_ip(afect, candidatas, correctas", src)
+        self.assertNotIn("ip_truncada", src)          # no full-region probing
 
 if __name__ == "__main__":
     unittest.main()

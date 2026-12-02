@@ -703,7 +703,8 @@ def actualiza_existente(d: dict, payload: dict, now, ts, open_h: float, alert_h:
       REABRE (resolvedAt=None, state=open, reopenedAt, reopenCount+1) y se le
       fusionan las VMs afectadas nuevas; el correo sigue sujeto a alertedAt<24 h.
     - `afectadasTruncadas`/`afectadasObservadas`: se superó AFECTADAS_TOPE; el
-      cierre exige entonces una pasada completa de la region (ver main)."""
+      cierre exige entonces PASADAS_LIMPIAS_CIERRE pasadas consecutivas sin
+      fallos (`pasadasLimpias`, que este fallo pone a 0; ver cierre_ip)."""
     created, alerted = d.get("createdAt"), d.get("alertedAt")
     resuelto = bool(d.get("resolvedAt"))
     fresco = (not resuelto and created and now - created < timedelta(hours=open_h))
@@ -727,6 +728,7 @@ def actualiza_existente(d: dict, payload: dict, now, ts, open_h: float, alert_h:
         if trunc:
             upd["afectadasTruncadas"] = True
             upd["afectadasObservadas"] = observadas
+            upd["pasadasLimpias"] = 0          # un fallo en la region reinicia la cuenta
     return upd
 
 
@@ -743,19 +745,37 @@ def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
     return [vms[(off + i) % len(vms)] for i in range(n)]
 
 
-def pendientes_de_cierre(afectadas, candidatas, correctas, truncada: bool = False) -> set:
+def pendientes_de_cierre(afectadas, candidatas, correctas) -> set:
     """VMs de una incidencia de IP que impiden cerrarla: las afectadas que
     siguen siendo candidatas (encendidas en esta region) y que esta pasada NO
-    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A.
-    Si la lista estaba TRUNCADA (mas de AFECTADAS_TOPE observadas), las de mas
-    alla del tope no estan en `afectadas` y no podemos saber cuales eran: se
-    exige que TODAS las candidatas de la region (lo unico que el codigo conoce
-    como «la region») se hayan medido correctas en esta pasada; en ese caso
-    main() sondea todas las candidatas mientras la incidencia siga abierta.
-    Una candidata sin agente/sin medir bloquea el cierre (lado seguro)."""
-    if truncada:
-        return set(candidatas) - set(correctas)
+    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A."""
     return (set(afectadas) & set(candidatas)) - set(correctas)
+
+
+# Incidencia de IP con la lista de afectadas TRUNCADA (mas de AFECTADAS_TOPE):
+# las de mas alla del tope no se conocen y NO se sondea la region entera (seria
+# un barrido masivo en invitados de clientes, que el operador no quiere). Se
+# cierra solo tras K pasadas CONSECUTIVAS sin ningun fallo en la region con la
+# cobertura normal: muestreo rotatorio por nodo + re-medida de las afectadas
+# registradas (hasta 100). Es evidencia ESTADISTICA, no exhaustiva: con la
+# rotacion, K pasadas limpias miran K muestras distintas de cada nodo.
+PASADAS_LIMPIAS_CIERRE = int(os.environ.get("EGRESS_PASADAS_LIMPIAS_CIERRE") or 3)
+
+
+def cierre_ip(afectadas, candidatas, correctas, truncada: bool, limpias_previas: int,
+              k: int = PASADAS_LIMPIAS_CIERRE):
+    """(cerrar, pendientes, limpias) para una pasada SIN ningun fallo en la
+    region. Sin truncar: cierra si las afectadas registradas que siguen
+    encendidas se han remedido bien (como siempre). Truncada: ademas cuenta
+    esta pasada limpia y cierra al llegar a `k` consecutivas (un fallo en la
+    region pone el contador a 0, ver actualiza_existente)."""
+    pend = pendientes_de_cierre(afectadas, candidatas, correctas)
+    if pend:
+        return False, pend, int(limpias_previas or 0)
+    if not truncada:
+        return True, set(), int(limpias_previas or 0)
+    limpias = int(limpias_previas or 0) + 1
+    return limpias >= k, set(), limpias
 
 
 def bloques_dedicados(raw) -> list:
@@ -988,12 +1008,10 @@ def main() -> int:
     # VMs de una incidencia de IP abierta: se remiden SIEMPRE, porque solo una
     # medida nueva y correcta de ELLAS cierra la incidencia (Codex r2 #10).
     afectadas_ip = set()
-    ip_truncada = False
     try:
         abierta = db.collection("egress_distress").document(f"EGRESSIP-{region}").get()
         ad = abierta.to_dict() if abierta.exists else None
         if ad and not ad.get("resolvedAt"):
-            ip_truncada = bool(ad.get("afectadasTruncadas"))
             for x in ad.get("vmsFuera") or []:
                 try:
                     afectadas_ip.add(int((x or {}).get("vmid")))
@@ -1008,8 +1026,6 @@ def main() -> int:
             continue
         elegidas = elige_vms(vms, por_nodo, hora)
         elegidas += [v for v in vms if v in afectadas_ip and v not in elegidas]
-        if ip_truncada:   # lista cortada en el tope: pasada completa para poder cerrar
-            elegidas += [v for v in vms if v not in elegidas]
         # Los canarios de los pools se miran SIEMPRE: son pocos y son justo
         # los que dicen si el cambio de IP de salida funciona.
         if pools and not pools["fleet"]:
@@ -1268,10 +1284,16 @@ def main() -> int:
                 candidatas = {v for vs in por_nodo_cands.values() for v in vs}
                 malas = {x["vmid"] for x in ip_fuera}
                 correctas = {v for v, ip in ips_vistas.items() if ip and v not in malas}
-                pend = pendientes_de_cierre(afect, candidatas, correctas,
-                                            bool(d.get("afectadasTruncadas")))
+                cerrar, pend, limpias = cierre_ip(afect, candidatas, correctas,
+                                                  bool(d.get("afectadasTruncadas")),
+                                                  d.get("pasadasLimpias"))
                 if pend:
                     log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}")
+                    continue
+                if not cerrar:
+                    snap.reference.update({"pasadasLimpias": limpias})
+                    log(f"{snap.id} (afectadas truncadas) pasada limpia {limpias}/"
+                        f"{PASADAS_LIMPIAS_CIERRE}; sigue abierta")
                     continue
                 snap.reference.update({
                     "resolvedAt": firestore.SERVER_TIMESTAMP,

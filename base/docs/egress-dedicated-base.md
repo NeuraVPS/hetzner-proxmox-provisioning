@@ -15,7 +15,7 @@ Aquí solo va lo que toca a una base.
 | `snippets/persist-egress-dedicated-nft.py` | `/usr/local/sbin/` | Estructura (mapas, cadena `egress_dedicated` y salto **antes** de `egress_pools`), en vivo y en `/etc/nftables.conf` validado con `nft -c`. Requiere la estructura de los pools. |
 | `snippets/base-nat-boot.sh` | `/usr/local/sbin/` | Repone al arrancar las rutas nulas de `EGRESS_DEDICATED_CIDRS`. |
 | `snippets/persist-audit.sh` | se ejecuta por stdin | Líneas «dedicada: …». |
-| `run_remotes/neuravps-egresscheck.py` | `/usr/local/sbin/` | La sonda horaria entiende la dedicada (sin falsas alarmas `egress_ip`). |
+| `run_remotes/neuravps-egresscheck.py` | `/usr/local/sbin/` | La sonda horaria entiende la dedicada (sin falsas alarmas `egress_ip`). Reabre una incidencia que reaparece; con más de 100 afectadas no barre la región: cierra tras 3 pasadas limpias consecutivas (evidencia estadística; ver docs/EGRESS_IPV4_DEDICADA.md §5 de NeuraVPS). |
 
 ## Reglas que respeta
 
