@@ -19,7 +19,7 @@
   Password for the Storage Box SMB user (required).
 
 .PARAMETER Version
-  SQX build number: 142, 143, 144, or 145. Used for the zip name (SQX_<Version>.zip), install folder (C:\SQX_<Version>), and shortcut labels. Defaults to 143 — 143 remains the default while the newer builds are being validated; customers can opt into 144 or 145 from the panel's custom-install settings.
+  SQX build number: 142, 143, 144, or 145. Used for the zip name (SQX_<Version>.zip), install folder (C:\SQX_<Version>), and shortcut labels. Defaults to 145 — the standard build of every server since 2026-12-02 (Hobbiecode included). The backend always passes -Version explicitly; 142, 143 and 144 remain available from the panel's custom-install settings.
 
 .PARAMETER MaxRamGb
   When set, writes a line "option -Xmx<MaxRamGb>g" into the SQX heap-config file (replacing any existing option -Xmx...g line). The target file depends on the SQX version: for v142 / v143 it's C:\SQX_<Version>\StrategyQuantX_nocheck.config; for v144 and v145 it's C:\SQX_<Version>\StrategyQuantX.config (v144 moved the heap setting out of the _nocheck file; v145 keeps that layout). When omitted, no file is modified.
@@ -55,7 +55,7 @@ param(
     [string]$SmbPassword,
 
     [ValidateSet('142', '143', '144', '145')]
-    [string]$Version = '143',
+    [string]$Version = '145',
 
     [Parameter(Mandatory = $false)]
     [ValidateRange(1, 1024)]
