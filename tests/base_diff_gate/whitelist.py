@@ -30,7 +30,24 @@ pristine state:
   W3 fault:vieja_falla_nueva_conserva — the old one failed half-way (rc not 0
      / 75, after touching the kernel) and the new one succeeded without
      touching anything. Seen only with inconsistent docs (identity address
-     not matching the vmid); kept because it is strictly safer.
+     not matching the vmid); kept because it is strictly safer. NEVER on a
+     path that CONFIRMS a requested change (coordinator, 02/12): there the
+     new one must answer 75, never 0 without touching anything — that would
+     be "confirmed without applying" again.
+
+Paths that confirm a requested change (confirms_change): `sync <vmid>
+--require-ipv6-policy` (Cloud Function firewall trigger: RDP / SMB / SSH /
+IPv6 / Internet; rc 0 = confirmed to the customer, otherwise rollback),
+`sync policy [--require-smb-policy]` (SMB policy), any other `--require-*`,
+and the override form with explicit flags (`sync <vmid> <ipv6> rdp=0 ...`).
+On those paths:
+  - W3 is never applied;
+  - W2 (the new one did LESS than the old one) with new rc 0 is accepted
+    only when the new one ends in the SAME kernel and file state as the
+    REFERENCE: the deployed version run on the clean store (real data,
+    without the injected fault / synthetic doc) from the same pristine
+    state. That is, rc 0 without touching anything is valid only because
+    the right state was already applied; with no reference, never.
 
 Categories with UNCHANGED behaviour (RDP / SMB / SSH closed, Internet off)
 are compared EXACTLY even inside the synthetic variant: no rule applies.
@@ -38,6 +55,7 @@ are compared EXACTLY even inside the synthetic variant: no rule applies.
 from __future__ import annotations
 
 import json
+import re
 
 EXIT_PENDING = 75
 
@@ -46,10 +64,30 @@ EXIT_PENDING = 75
 RULES: list = []
 
 
+_FLAG_ARG = re.compile(r"^(rdp|samba|ssh|internet|ipv6)=", re.I)
+
+
+def confirms_change(step: dict) -> bool:
+    """True when the step's success CONFIRMS a requested change to the caller
+    (firewall / Internet / SMB policy): rc 0 there must mean "applied"."""
+    argv = [str(a) for a in (step or {}).get("argv") or []]
+    if any(a.startswith("--require-") for a in argv):
+        return True
+    if len(argv) >= 2 and argv[1] == "policy":
+        return True
+    return any(_FLAG_ARG.match(a) for a in argv[3:])
+
+
+def _same_as_reference(n, r) -> bool:
+    return (r is not None and r.get("rc") == 0
+            and n.get("kernel_hash") == r.get("kernel_hash")
+            and n.get("files_hash") == r.get("files_hash"))
+
+
 class Exact:
     """Normal variants: identical effects, except RULES."""
 
-    def match(self, d, o, n):
+    def match(self, d, o, n, r=None):
         for rid, _why, pred in RULES:
             try:
                 if pred(d, o, n):
@@ -88,19 +126,26 @@ class FaultPolicy(Exact):
     def __init__(self, fault):
         self.fault = fault
 
-    def match(self, d, o, n):
-        rid = super().match(d, o, n)
+    def match(self, d, o, n, r=None):
+        rid = super().match(d, o, n, r)
         if rid:
             return rid
         what = d["what"]
+        confirm = confirms_change(d.get("step"))
         no_effect = not n["kernel_changed"] and not n["files_changed"] and not n["writes"]
         if what == "rc":
             if n["rc"] in (o["rc"], EXIT_PENDING):
                 return "fault:pendiente"
             # the old one failed half-way (rc != 0 after touching things); the new
-            # one succeeded WITHOUT touching anything (kept the network)
-            if n["rc"] == 0 and o["rc"] not in (0, EXIT_PENDING) and no_effect:
+            # one succeeded WITHOUT touching anything (kept the network). Never on a
+            # confirming path: there it must be 75, not "confirmed without applying".
+            if (not confirm and n["rc"] == 0 and o["rc"] not in (0, EXIT_PENDING)
+                    and no_effect):
                 return "fault:vieja_falla_nueva_conserva"
+            return None
+        if confirm and n["rc"] == 0 and not _same_as_reference(n, r):
+            # rc 0 on a confirming path while doing less than the old one: only
+            # valid if the right state was already there (== reference run)
             return None
         if what == "kernel":
             ro, ao = _removed_added(o["kernel_changed"])
@@ -126,7 +171,7 @@ class FaultPolicy(Exact):
                 return "fault:conserva_red"
             return None
         if what == "writes":
-            return "fault:menos_escrituras" if all(w in o["writes"] for w in n["writes"]) else None
+            return "fault:conserva_red" if all(w in o["writes"] for w in n["writes"]) else None
         if what == "state_hash":
             return "fault:conserva_red"      # each step is judged by its own deltas above
         return None

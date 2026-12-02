@@ -679,13 +679,23 @@ def load_results(seq: Path) -> list:
     return [json.loads(l) for l in (seq / "results.jsonl").read_text().splitlines() if l.strip()]
 
 
-def compare(old: list, new: list, ctx: dict, wl) -> tuple[list, list]:
-    """(unexplained differences, whitelisted differences)."""
+def compare(old: list, new: list, ctx: dict, wl, ref: list | None = None) -> tuple[list, list]:
+    """(unexplained differences, whitelisted differences). `ref`: the deployed
+    version on the CLEAN store (no injected fault / synthetic doc), same steps
+    from the same pristine state — the whitelist uses it on confirming paths."""
     bad, ok = [], []
     if len(old) != len(new):
         bad.append({"ctx": ctx, "what": "step_count", "old": len(old), "new": len(new)})
+    if ref is not None and len(ref) != len(old):
+        bad.append({"ctx": ctx, "what": "ref_step_count", "old": len(old), "ref": len(ref)})
+        ref = None
     diverged = False
-    for o, n in zip(old, new):
+    for i, (o, n) in enumerate(zip(old, new)):
+        r = ref[i] if ref is not None else None
+        if r is not None and r["step"]["argv"] != o["step"]["argv"]:
+            bad.append({"ctx": ctx, "n": o["n"], "what": "ref_step_mismatch", "step": o["step"],
+                        "ref": r["step"]})
+            r = None
         vo, vn = step_view(o), step_view(n)
         same_state = (o["kernel_hash"] == n["kernel_hash"] and o["files_hash"] == n["files_hash"]
                       and o["fs_hash"] == n["fs_hash"])
@@ -694,8 +704,10 @@ def compare(old: list, new: list, ctx: dict, wl) -> tuple[list, list]:
                 continue
             d = {"ctx": ctx, "n": o["n"], "step": o["step"], "what": field,
                  "old": vo[field], "new": vn[field], "diverged_before": diverged}
+            if r is not None:
+                d["ref_rc"] = r["rc"]
             pol = wl.exact if o["step"].get("policy") == "exact" else wl
-            rule = pol.match(d, o, n)
+            rule = pol.match(d, o, n, r)
             if rule:
                 d["rule"] = rule
                 ok.append(d)
@@ -708,7 +720,7 @@ def compare(old: list, new: list, ctx: dict, wl) -> tuple[list, list]:
                 d = {"ctx": ctx, "n": o["n"], "step": o["step"], "what": "state_hash",
                      "old": [o["kernel_hash"], o["files_hash"], o["fs_hash"]],
                      "new": [n["kernel_hash"], n["files_hash"], n["fs_hash"]]}
-                rule = wl.match(d, o, n)
+                rule = wl.match(d, o, n, r)
                 if rule:
                     d["rule"] = rule
                     ok.append(d)
@@ -735,7 +747,7 @@ def main_run(a):
         steps, cats, vm = plan_steps(fs, state, a.vmids)
         meta["sequences"][base] = {"vmids": len(vm), "steps": len(steps),
                                    "categories": {k: len(set(v) & set(vm)) for k, v in cats.items()}}
-        for variant in a.variants.split(","):
+        for variant in [v for v in a.variants.split(",") if v]:   # --variants "" = only synthetic/faults
             store = variant_store(fs, variant)
             for ver, script in (("old", a.old), ("new", a.new)):
                 seq = out / f"{base}-{variant}-{ver}"
@@ -765,6 +777,10 @@ def main_run(a):
                 seq = out / f"{base}-synthetic-{ver}"
                 prepare_seq(seq, snap, base, Path(script), sstore, ssteps)
                 jobs.append((seq, {"base": base, "variant": "real", "fault": "synthetic"}, ver))
+            # reference: the deployed version on the CLEAN store, same steps
+            seq = out / f"{base}-synthetic-ref"
+            prepare_seq(seq, snap, base, Path(a.old), variant_store(fs, "real"), ssteps)
+            jobs.append((seq, {"base": base, "variant": "real", "fault": "synthetic"}, "ref"))
         if a.faults:
             for fault, fsteps, sample in fault_steps(fs, state, cats, vm):
                 store = variant_store(fs, "real")
@@ -775,6 +791,11 @@ def main_run(a):
                     seq = out / f"{base}-fault_{fault}-{ver}"
                     prepare_seq(seq, snap, base, Path(script), store, fsteps)
                     jobs.append((seq, {"base": base, "variant": "real", "fault": fault}, ver))
+                # reference: deployed version, clean store, the same steps without the fault
+                rsteps = [dict(x, fault="") for x in fsteps]
+                seq = out / f"{base}-fault_{fault}-ref"
+                prepare_seq(seq, snap, base, Path(a.old), variant_store(fs, "real"), rsteps)
+                jobs.append((seq, {"base": base, "variant": "real", "fault": fault}, "ref"))
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     t0 = time.time()
     with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
@@ -797,9 +818,10 @@ def main_run(a):
     for key, p in sorted(pairs.items()):
         ctx = json.loads(key)
         old, new = load_results(p["old"]), load_results(p["new"])
+        ref = load_results(p["ref"]) if "ref" in p else None
         policy = wl.FaultPolicy(ctx["fault"]) if ctx["fault"] else wl.Exact()
         policy.exact = wl.Exact()
-        bad, ok = compare(old, new, ctx, policy)
+        bad, ok = compare(old, new, ctx, policy, ref)
         bad_all += bad
         ok_all += ok
         rcs = {}
@@ -807,7 +829,17 @@ def main_run(a):
             rcs[str(r["rc"])] = rcs.get(str(r["rc"]), 0) + 1
         summary.append({"ctx": ctx, "steps": len(new), "unexplained": len(bad), "whitelisted": len(ok),
                         "new_rc": rcs})
-    (out / "differences.json").write_text(json.dumps({"unexplained": bad_all, "whitelisted": ok_all},
+    def _brief(d):
+        # whitelisted entries: big old/new payloads as hash + size (the full
+        # records stay in results.jsonl); unexplained ones are kept whole
+        d = dict(d)
+        for k in ("old", "new"):
+            j = json.dumps(d.get(k), sort_keys=True, default=str)
+            if len(j) > 4000:
+                d[k] = {"sha256": _h(j), "json_len": len(j)}
+        return d
+    (out / "differences.json").write_text(json.dumps({"unexplained": bad_all,
+                                                      "whitelisted": [_brief(d) for d in ok_all]},
                                                      indent=1, default=str))
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     for s in summary:

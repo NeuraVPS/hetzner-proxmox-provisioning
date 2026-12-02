@@ -51,6 +51,40 @@ Cada paso parte del mismo estado prístino.
 - un doc en borrado antes que el vivo;
 - el tipo de proxmoxId cambia entre consultas.
 
+## Lista blanca (aprobada por el coordinador, 02/12)
+
+- **Variantes normales:** ninguna excepción (`RULES` vacía).
+- **Fallos y categorías sintéticas que cambian por diseño:** tres reglas, y cada
+  paso se juzga por sus propios cambios desde el mismo estado:
+  - **W1 «pendiente»:** la nueva devuelve 75.
+  - **W2 «conserva la red»:** la nueva no quita ni añade nada que la vieja no
+    quitara o añadiera.
+  - **W3 «la vieja falla a medias, la nueva conserva»:** vieja rc ≠ 0 tras tocar
+    el kernel; nueva rc 0 sin tocar nada.
+
+Hay caminos que **confirman un cambio pedido** (`confirms_change`):
+
+- `sync <vmid> --require-ipv6-policy`, que es el disparador de firewall e
+  Internet;
+- `sync policy [--require-smb-policy]`;
+- cualquier otro `--require-*`;
+- la forma con flags explícitos (`internet=0`…).
+
+En ellos rc 0 tiene que significar «aplicado», así que se aplican dos reglas
+más:
+
+- **W3 nunca se admite.** La nueva debe devolver 75.
+- **W2 con rc 0 nueva solo se admite si la nueva acaba en el mismo estado de
+  kernel y de ficheros que la REFERENCIA.** La referencia es la versión
+  desplegada ejecutada sobre el almacén limpio (sin el fallo inyectado ni el
+  doc sintético), con los mismos pasos y desde el mismo estado prístino. Así,
+  «0 sin tocar nada» solo vale cuando el estado correcto ya estaba aplicado. Si
+  no hay referencia, nunca vale.
+
+Por eso, `--synthetic` y `--faults` ejecutan también una secuencia `-ref` por
+base y por fallo. El test que lo prueba es
+[`tests/test_base_diff_gate_whitelist.py`](../test_base_diff_gate_whitelist.py).
+
 ## Sandbox (no toca nada real)
 
 `unshare -rnmpf --mount-proc` crea varios namespaces:
@@ -97,6 +131,8 @@ Además:
 
    Sale con 0 si está VERDE, 1 si está ROJA (`differences.json` lista cada
    diferencia y `summary.json` el resumen) y 2 si falla el arnés.
+   Si el script nuevo no ha cambiado y solo cambia la lista blanca, basta
+   `--variants "" --synthetic --faults` (~10 min).
 3. Prueba de sensibilidad (una vez por cambio del arnés): con
    `--new` = la r4 (`969d73a`), que tenía la regresión r5 #1, la puerta debe
    salir ROJA en `sync egress` sintético.

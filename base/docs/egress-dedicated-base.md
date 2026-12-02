@@ -203,7 +203,10 @@ Marcha atrás, probada en `test-egress-dedicated-netns.py` §12:
 Ejecuta la versión desplegada (el `md5sum` de b0 y b1) y la nueva sobre un snapshot real, en un
 sandbox sin red, y exige efectos idénticos en nft, rutas, `state.json`, ficheros, escrituras de
 Firestore y códigos de retorno. Las únicas excepciones son las de su lista blanca (`whitelist.py`,
-aprobada por el coordinador). Sin la puerta en verde no se instala nada.
+aprobada por el coordinador). En los caminos que confirman un cambio pedido (firewall, Internet,
+política SMB), la nueva nunca puede confirmar con rc 0 sin aplicar: o devuelve 75, o acaba en el
+mismo estado que la referencia (la desplegada sobre el almacén limpio). Sin la puerta en verde no
+se instala nada.
 
 ```bash
 # copias previas
