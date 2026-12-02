@@ -806,10 +806,28 @@ def firestore_list_configured_servers() -> dict[int, dict]:
     return out
 
 
+class LecturaIncompleta(Exception):
+    """`sync <vmid>`: no se pudo saber con certeza quien es el dueño del vmid
+    (Firebase sin iniciar, una de las dos consultas fallo, o dos docs VIVOS
+    lo reclaman). No es una ausencia: el que llama conserva el ultimo DNAT y
+    pool validos y no publica la dedicada (Codex r3 #3)."""
+
+
 def firestore_server_for_vmid(vmid: int) -> dict | None:
-    """Return {ipv6, rdp, samba} for a single Firestore server, or None."""
+    """{ipv6, rdp, samba, ...} del dueño del vmid, None si su AUSENCIA esta
+    confirmada (las dos consultas, entero y texto, correctas y sin un doc con
+    IPv6), o LecturaIncompleta si no se puede saber (Codex r3 #3):
+
+    - el dueño es el doc VIVO (sin deletionStatus); un doc en borrado nunca
+      gana a uno vivo. Si solo quedan docs en borrado, se usa el primero con
+      IPv6 (como el sync completo, que tampoco los descarta), sin dedicada;
+    - dos docs vivos con el mismo vmid -> LecturaIncompleta (no hay dueño
+      unico: ni se borra su red ni se publica una dedicada);
+    - un error en cualquiera de las dos consultas -> LecturaIncompleta, nunca
+      None (el que llama haria `desired.pop(vmid)` y quitaria la red de una VM
+      sin add-on)."""
     if not ensure_firebase():
-        return None
+        raise LecturaIncompleta("Firebase no disponible")
     db = firestore.client()
     if FIELD_FILTER_AVAILABLE:
         query = db.collection("servers").where(
@@ -817,7 +835,10 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         )
     else:
         query = db.collection("servers").where("proxmoxId", "==", vmid)
-    docs = list(query.limit(5).stream())
+    try:
+        docs = list(query.limit(5).stream())
+    except Exception as e:  # pylint: disable=broad-except
+        raise LecturaIncompleta(f"consulta del vmid {vmid} como entero: {e}") from e
     # El sync completo acepta proxmoxId como texto (int(pid)); esta via solo
     # lo buscaba como entero, y un `sync <vmid>` convergente (el que lanza el
     # disparador con el vmid VIEJO tras un restore) habria quitado de las bases
@@ -831,9 +852,13 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         vistos = {x.id for x in docs}
         docs += [x for x in q_txt.limit(5).stream() if x.id not in vistos]
     except Exception as e:  # pylint: disable=broad-except
-        logger.warning("sync %s: no pude buscar el vmid como texto: %s", vmid, e)
-    claims = sum(1 for x in docs if _ded_live(x.to_dict() or {}))
-    for doc in docs:
+        raise LecturaIncompleta(f"consulta del vmid {vmid} como texto: {e}") from e
+    vivos = [x for x in docs if _ded_live(x.to_dict() or {})]
+    if len(vivos) > 1:
+        raise LecturaIncompleta(f"vmid {vmid} reclamado por {len(vivos)} docs vivos "
+                                f"{sorted(x.id for x in vivos)}")
+    claims = len(vivos)
+    for doc in vivos or docs:
         d = doc.to_dict() or {}
         ipv6 = d.get("ipv6")
         if not ipv6:
@@ -2040,9 +2065,19 @@ def _ded_write_applied(items, deadline: float) -> int:
     """Escribe `applied.<esta base>` SOLO donde cambia: = bindingId si esta
     aplicado y no lo pone ya; se borra si pone este bindingId y ya no esta
     aplicado (apagado, FORCE_OFF, fuera del canario, revocado). Transaccion
-    que comprueba state `assigned` y el MISMO bindingId."""
+    que comprueba state `assigned` y el MISMO bindingId.
+
+    Las INVALIDACIONES van primero y no dependen del tope de tiempo (Codex r3
+    #4): con el tope agotado al sacar una VM del canario, el mapa quedaba
+    vacio y `applied` seguia afirmando el binding con Firestore disponible.
+    Son pocas (solo los elementos que salen) y cada una es una transaccion.
+    Solo los acuses AFIRMATIVOS respetan el tope: dejarlos para la siguiente
+    pasada retrasa «activa», nunca la falsea. Una invalidacion que falla
+    (Firestore) se reintenta antes de aplicar en la siguiente pasada (paso
+    `solo_retirar`): es la unica excepcion a I3."""
     cambios = [(sid, bid, ok) for sid, bid, ok, cur in items
                if (ok and cur != bid) or (not ok and cur == bid)]
+    cambios.sort(key=lambda c: c[2])          # False (invalidar) antes que True
     if not cambios or not ensure_firebase():
         return 0
     try:
@@ -2054,7 +2089,7 @@ def _ded_write_applied(items, deadline: float) -> int:
     db = firestore.client()
     hechos = 0
     for sid, bid, ok in cambios:
-        if time.monotonic() > deadline:
+        if ok and time.monotonic() > deadline:
             logger.warning("dedicada: tope de tiempo agotado; acuses de aplicacion para la siguiente pasada")
             break
         ref = db.collection(EGRESS_DED_SLOTS).document(str(sid))
@@ -2689,6 +2724,17 @@ def sync_single_vmid(
         if server_loader is not None:
             try:
                 server = server_loader()
+            except LecturaIncompleta as e:
+                # Ni ausencia ni dueño: se conserva el ultimo DNAT/pool valido
+                # del estado y se retira solo la dedicada de este vmid (no se
+                # publica una dedicada dudosa; `applied` se invalida antes de
+                # quitar el elemento, como en cualquier retirada).
+                prev_ent = desired_from_state().get(vmid)
+                logger.warning("sync %s: lectura incompleta (%s); conservo su DNAT/pool%s",
+                               vmid, e, " y retiro su dedicada" if prev_ent else " (no estaba)")
+                if prev_ent is None:
+                    return
+                server = dict(prev_ent, egressDedHel="", egressDedFsn="")
             except (Exception, SystemExit):
                 ded_fail_closed(f"sync {vmid}: lectura de Firestore fallida")
                 raise
@@ -2776,7 +2822,15 @@ def sync_single_vmid(
                 # El camino de override salta Firestore a proposito (es el
                 # rapido), pero sin el nodo no hay ruta que calcular. Se lee
                 # SOLO para las VMs del rango de identidad: las unicas con ruta.
-                fresco = firestore_server_for_vmid(vmid)
+                try:
+                    fresco = firestore_server_for_vmid(vmid)
+                except LecturaIncompleta as e:
+                    # Sin dueño cierto no se toca nada salvo la dedicada, que
+                    # no se publica si es dudosa.
+                    logger.warning("sync %s: lectura incompleta (%s); retiro su dedicada", vmid, e)
+                    fresco = None
+                    ent["egressDedHel"] = ""
+                    ent["egressDedFsn"] = ""
                 if fresco:
                     if fresco.get("nodeId"):
                         ent["nodeId"] = fresco["nodeId"]

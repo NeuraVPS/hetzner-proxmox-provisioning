@@ -1055,11 +1055,15 @@ def test_applied_ack_written_only_on_change_and_rechecks_the_binding(sbn, monkey
              ("4", "b4", False, "b4")]       # no longer applied -> delete
     assert sbn._ded_write_applied(items, FAR) == 2
     path = f"applied.`{key}`"
-    assert fs.updates[0] == ("1", {path: "b1"})
-    assert fs.updates[1][0] == "4" and fs.updates[1][1][path] is sbn._delete_field()
+    # invalidations first (Codex r3 #4), then the affirmative acks
+    assert fs.updates[0][0] == "4" and fs.updates[0][1][path] is sbn._delete_field()
+    assert fs.updates[1] == ("1", {path: "b1"})
     fs.updates.clear()
     assert sbn._ded_write_applied([("1", "b1", True, "b1")], FAR) == 0 and fs.updates == []
     assert sbn._ded_write_applied([("1", "b1", True, None)], 0.0) == 0 and fs.updates == []   # budget
+    # an invalidation is NEVER skipped by the budget
+    assert sbn._ded_write_applied([("4", "b4", False, "b4"), ("1", "b1", True, None)], 0.0) == 1
+    assert fs.updates[0][0] == "4" and len(fs.updates) == 1
 
 
 def _applied_world(sbn, monkeypatch, ledger, events):
@@ -1126,6 +1130,33 @@ def test_applied_written_under_the_lock_and_withdrawn_before_the_element_leaves(
     events.clear()
     sbn.reconcile_egress_dedicated(d, sbn._FromCache(ded()), pools())
     assert not [e for e in events if e[0].startswith("applied")]
+
+
+def test_budget_exhausted_still_withdraws_applied_before_emptying(sbn, monkeypatch):
+    """Codex r3 #4: applied=bX with the element live; the VM leaves the canary
+    while the write budget is exhausted -> the map emptied and applied stayed
+    `bX` with Firestore available (I3 broken). Now the withdrawal ignores the
+    budget and still comes BEFORE the element leaves."""
+    key = MAIN.replace(".", "-")
+    events = []
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = {k: dict(v, bindingId="bX") for k, v in L(d).items()}
+    live = _applied_world(sbn, monkeypatch, ledger, events)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {key: "bX"}
+    events.clear()
+    monkeypatch.setattr(sbn, "DED_APPLIED_BUDGET_S", -1.0)          # exhausted from the start
+    sbn.reconcile_egress_dedicated(d, ded(fleetWide=False, canaryVmids=[]), pools())
+    assert events[0] == ("applied-del", "1") and events[1] == ("nft", [])
+    assert ledger["1"]["applied"] == {} and live["egress_ded_hel4"] == {}
+    # and back in the canary with the budget exhausted: no affirmative ack yet
+    # (late «activa», never a false one); the next pass with budget writes it
+    events.clear()
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {} and not [e for e in events if e[0] == "applied-set"]
+    monkeypatch.setattr(sbn, "DED_APPLIED_BUDGET_S", 10.0)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {key: "bX"}
 
 
 def test_reconcile_error_withdraws_applied_before_flushing(sbn, monkeypatch):
@@ -1427,3 +1458,124 @@ def test_bloqueante2_late_old_vmid_sync_keeps_the_new_owner(sbn, monkeypatch):
                   "ipv4": "10.64.1.244"}
     sbn.main()
     assert 500 in sbn.desired_from_state()
+
+
+def _vmid_fs(sbn, monkeypatch, docs, fail=()):
+    """Fake Firestore for `sync <vmid>`: `fail` holds "int" and/or "str" to make
+    that query (proxmoxId as integer / as text) raise."""
+    class S:
+        def __init__(self, i, d):
+            self.id, self._d = i, d
+
+        def to_dict(self):
+            return dict(self._d)
+
+    class Q:
+        def __init__(self, v=None):
+            self.v = v
+
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            return Q(f.value if f is not None else a[2])
+
+        def limit(self, n):
+            return self
+
+        def stream(self):
+            if ("str" if isinstance(self.v, str) else "int") in fail:
+                raise RuntimeError("deadline exceeded")
+            return [S(i, d) for i, d in docs.items() if d["proxmoxId"] == self.v]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, name):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+
+
+def _drive_sync(sbn, monkeypatch, vmid):
+    seen = {}
+    for name in ("reconcile_dynamic_dnat_rules", "reconcile_vm_routes", "reconcile_sin_internet",
+                 "reconcile_base_ipv6_policy"):
+        monkeypatch.setattr(sbn, name, lambda desired, _n=name: seen.setdefault(_n, dict(desired)))
+    monkeypatch.setattr(sbn, "reconcile_egress_pools", lambda desired, cfg: None)
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated",
+                        lambda desired, raw, p: seen.setdefault("ded", dict(desired)))
+    monkeypatch.setattr(sbn, "validate_config", lambda: None)
+    monkeypatch.setattr(sbn.sys, "argv", ["sync-base-nat.py", "sync", str(vmid)])
+    sbn.main()
+    return seen
+
+
+def test_owner_lookup_prefers_the_live_doc_over_one_being_deleted(sbn, monkeypatch):
+    """Codex r3 #3a: a doc being deleted listed BEFORE the live owner won."""
+    docs = {"sDel": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::dead", "nodeId": NODE,
+                     "deletionStatus": "queued"},
+            "sLive": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                      "ipv4": "10.64.1.244"}}
+    _vmid_fs(sbn, monkeypatch, docs)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: False)
+    got = sbn.firestore_server_for_vmid(500)
+    assert got["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::c500")
+    # only the doc being deleted left: it keeps its network (as the full sync), no dedicated
+    docs.pop("sLive")
+    assert sbn.firestore_server_for_vmid(500)["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::dead")
+    # two LIVE owners: no single owner -> incomplete, never one of them at random
+    docs["sLive"] = {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE}
+    docs["sOther"] = {"proxmoxId": "500", "ipv6": "2a01:4f9:c01f:e::c501", "nodeId": NODE}
+    with pytest.raises(sbn.LecturaIncompleta):
+        sbn.firestore_server_for_vmid(500)
+    # confirmed absence: both queries OK and empty
+    docs.clear()
+    assert sbn.firestore_server_for_vmid(500) is None
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    with pytest.raises(sbn.LecturaIncompleta):
+        sbn.firestore_server_for_vmid(500)
+
+
+def test_partial_read_never_removes_the_network_of_a_vm(sbn, monkeypatch):
+    """Codex r3 #3b: numeric query empty + text query failing returned None
+    and the caller did desired.pop(vmid): a VM WITHOUT add-on lost its DNAT
+    and pool. Now its last valid entry is kept."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                            egress_hel="192.0.2.5", egress_fsn="192.0.2.69")
+    sbn.write_state(sbn._state_payload({500: ent}))
+    _vmid_fs(sbn, monkeypatch, {}, fail=("str",))
+    _drive_sync(sbn, monkeypatch, 500)
+    assert sbn.desired_from_state()[500] == ent
+    # the integer query failing: same
+    _vmid_fs(sbn, monkeypatch, {}, fail=("int",))
+    _drive_sync(sbn, monkeypatch, 500)
+    assert sbn.desired_from_state()[500] == ent
+    # both OK and empty: confirmed absence -> it leaves
+    _vmid_fs(sbn, monkeypatch, {})
+    _drive_sync(sbn, monkeypatch, 500)
+    assert 500 not in sbn.desired_from_state()
+
+
+def test_partial_read_does_not_publish_a_doubtful_dedicated_ip(sbn, monkeypatch):
+    """Codex r3 #3c: a numeric owner with a valid mirror and the text query
+    failing published the dedicated IP although a second owner could not be
+    ruled out. Now DNAT/pool stay and the dedicated pair is withdrawn."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                            egress_hel="192.0.2.5", egress_fsn="192.0.2.69",
+                            ded_hel="198.51.100.1", ded_fsn="203.0.113.1")
+    sbn.write_state(sbn._state_payload({500: ent}))
+    docs = {"s0": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                   "ipv4": "10.64.1.244", "egressIpv4": {"hel": "192.0.2.5", "fsn": "192.0.2.69"},
+                   "egressDedicatedIpv4": MIRROR}}
+    _vmid_fs(sbn, monkeypatch, docs, fail=("str",))
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_slot", lambda idx: dict(SLOT, serverId="s0", vmid=500))
+    seen = _drive_sync(sbn, monkeypatch, 500)
+    after = sbn.desired_from_state()[500]
+    assert (after["egressDedHel"], after["egressDedFsn"]) == ("", "")
+    assert dict(after, egressDedHel="198.51.100.1", egressDedFsn="203.0.113.1") == ent
+    assert seen["ded"][500]["egressDedHel"] == ""
+    # with both queries OK the validated dedicated pair is published again
+    _vmid_fs(sbn, monkeypatch, docs)
+    _drive_sync(sbn, monkeypatch, 500)
+    assert sbn.desired_from_state()[500]["egressDedHel"] == "198.51.100.1"
