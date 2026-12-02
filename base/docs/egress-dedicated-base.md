@@ -199,6 +199,12 @@ Marcha atrás, probada en `test-egress-dedicated-netns.py` §12:
 
 ## Instalar en una base (activa o nueva)
 
+**Antes de instalar, la puerta diferencial en verde** ([`tests/base_diff_gate/README.md`](../../tests/base_diff_gate/README.md)).
+Ejecuta la versión desplegada (el `md5sum` de b0 y b1) y la nueva sobre un snapshot real, en un
+sandbox sin red, y exige efectos idénticos en nft, rutas, `state.json`, ficheros, escrituras de
+Firestore y códigos de retorno. Las únicas excepciones son las de su lista blanca (`whitelist.py`,
+aprobada por el coordinador). Sin la puerta en verde no se instala nada.
+
 ```bash
 # copias previas
 for f in sync-base-nat.py base-nat-boot.sh neuravps-egresscheck.py; do cp -p /usr/local/sbin/$f /usr/local/sbin/$f.bak-$(date +%Y%m%d)-ipded; done
