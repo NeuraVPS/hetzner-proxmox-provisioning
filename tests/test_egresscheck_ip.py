@@ -49,7 +49,11 @@ class IpDeSalida(unittest.TestCase):
         d = ec.dedicada_activa({"enabled": True, "canaryVmids": [7],
                                 "pools": {"hel": {"activeServerIp": "95.216.102.179"},
                                           "fsn": {"activeServerIp": "116.202.118.221"}}})
-        self.assertEqual((d["fleet"], d["canary"], d["concedidos"]), (False, {7}, True))
+        self.assertEqual((d["fleet"], d["canary"], d["concedidos"]),
+                         (False, {7}, {"hel": True, "fsn": True}))
+        one = ec.dedicada_activa({"enabled": True, "pools": {"hel": {"activeServerIp": "95.216.102.179"},
+                                                             "fsn": {}}})
+        self.assertEqual(one["concedidos"], {"hel": True, "fsn": False})
 
     def test_dedicated_verdicts_never_call_the_own_ip_foreign(self):
         ded = {"hel": "198.18.0.5", "fsn": "198.18.0.133"}
@@ -68,17 +72,33 @@ class IpDeSalida(unittest.TestCase):
         self.assertEqual(ec.veredicto_ip("198.18.0.5", PAR, "helsinki", pools), "ajena")
 
     def test_dedicated_alerts(self):
-        on = {"concedidos": True}
-        off = {"concedidos": False}
+        on = {"concedidos": {"hel": True, "fsn": True}}
+        off = {"concedidos": {"hel": False, "fsn": False}}
+        hel_only = {"concedidos": {"hel": True, "fsn": False}}
         pools_on = {"concedidos": True}
-        self.assertFalse(ec.alerta_ded("propia", on, None))
-        self.assertFalse(ec.alerta_ded("del_par", on, None))
-        self.assertTrue(ec.alerta_ded("compartida", on, None))
-        self.assertFalse(ec.alerta_ded("compartida", off, None))   # block revoked: fallback is legit
-        self.assertTrue(ec.alerta_ded("general", off, pools_on))
-        self.assertFalse(ec.alerta_ded("general", off, None))
-        self.assertTrue(ec.alerta_ded("ajena", off, None))
-        self.assertFalse(ec.alerta_ded("sin_dato", on, pools_on))
+        H, F = "helsinki", "falkenstein"
+        self.assertFalse(ec.alerta_ded("propia", on, None, H))
+        self.assertFalse(ec.alerta_ded("del_par", on, None, H))
+        self.assertTrue(ec.alerta_ded("compartida", on, None, H))
+        self.assertFalse(ec.alerta_ded("compartida", off, None, H))   # block revoked: fallback is legit
+        # only one block granted: the granted region is still watched
+        self.assertTrue(ec.alerta_ded("compartida", hel_only, None, H))
+        self.assertFalse(ec.alerta_ded("compartida", hel_only, None, F))
+        self.assertTrue(ec.alerta_ded("general", off, pools_on, H))
+        self.assertFalse(ec.alerta_ded("general", off, None, H))
+        self.assertTrue(ec.alerta_ded("general", hel_only, None, H))
+        self.assertTrue(ec.alerta_ded("ajena", off, None, F))
+        self.assertFalse(ec.alerta_ded("sin_dato", on, pools_on, H))
+
+    def test_dedicated_blocks_even_when_disabled(self):
+        raw = {"enabled": False, "pools": {"hel": {"cidrs": ["65.21.169.128/25"]},
+                                           "fsn": {"cidrs": ["188.40.245.0/25", "bad"]}}}
+        b = ec.bloques_dedicados(raw)
+        self.assertEqual([str(n) for n in b], ["65.21.169.128/25", "188.40.245.0/25"])
+        self.assertTrue(ec.en_bloques("65.21.169.200", b))
+        self.assertFalse(ec.en_bloques("65.21.169.100", b))
+        self.assertFalse(ec.en_bloques(None, b))
+        self.assertEqual(ec.bloques_dedicados(None), [])
 
 
 if __name__ == "__main__":

@@ -64,6 +64,20 @@ def desired(mod, a=A_DED, b=B_DED):
     return d
 
 
+def L(d):
+    """Ledger that backs every dedicated pair of `d` (what Firestore would say)."""
+    return {str(i + 1): {"state": "assigned", "hel": e["egressDedHel"], "fsn": e["egressDedFsn"],
+                         "vmid": v, "orderId": f"o{v}"}
+            for i, (v, e) in enumerate(sorted(d.items())) if e.get("egressDedHel") or e.get("egressDedFsn")}
+
+
+def ded_rec(mod, d, cfg, ledger=None):
+    """reconcile + the out-of-lock part, with the ledger Firestore would return."""
+    mod._ded_ledger_all = lambda: (L(d) if ledger is None else ledger)
+    mod.reconcile_egress_dedicated(d, cfg, P.config())
+    mod.ded_after_lock()
+
+
 def probe_counts() -> tuple[int, int]:
     out = sh("nft", "list", "table", "ip", "probe").stdout
     pre = re.search(r"chain cnt_pre \{.*?packets (\d+)", out, re.S)
@@ -115,6 +129,7 @@ def run_inside():
         mod = P.load_sync_module(tmp, inc)
         mod.MAIN_IPV4 = MAIN
         mod.EGRESS_DED_CONFIG_CACHE = tmp / "egress-dedicated.json"
+        mod.EGRESS_DED_BLACKHOLES_FILE = tmp / "egress-dedicated-blackholes.json"
         d = desired(mod)
         mod.reconcile_egress_pools(d, P.config())           # pools: canary 1096, HEL owned
         persist = [sys.executable, str(HERE / "persist-egress-dedicated-nft.py")]
@@ -147,9 +162,9 @@ def run_inside():
         check("persisted file validates", sh("nft", "-c", "-f", str(conf), check=False).returncode, 0)
         check("file has no dedicated elements include", "egress-dedicated" in conf.read_text()
               and "include" not in "".join(l for l in conf.read_text().splitlines() if "dedicated" in l), True)
-        mod.reconcile_egress_dedicated(d, None, P.config())
+        ded_rec(mod, d, None)
         check("config absent: vm1096", seen(topo, VM_A), POOL_A[0])
-        mod.reconcile_egress_dedicated(d, ded_config(enabled=False), P.config())
+        ded_rec(mod, d, ded_config(enabled=False))
         check("enabled=false: vm1096", seen(topo, VM_A), POOL_A[0])
 
         print("7a) inbound to a dedicated IP BEFORE the blackhole loops back out (the test discriminates)")
@@ -166,7 +181,7 @@ def run_inside():
         check("without blackhole the base forwards it", fwd1 > fwd0, True)
 
         print("2) canary, then fleet-wide; dedicated wins over the pool")
-        mod.reconcile_egress_dedicated(d, ded_config(), P.config())
+        ded_rec(mod, d, ded_config())
         check("blackhole installed for the HEL /25",
               "blackhole" in sh("ip", "route", "show", "type", "blackhole", DED_HEL).stdout, True)
         check("blackhole installed for the FSN /25 too",
@@ -176,7 +191,7 @@ def run_inside():
         check("established pool session kept its address", long_pool.ask(), POOL_A[0])
         long_ded = Long(topo, VM_A)
         check("new long session", long_ded.ask(), A_DED[0])
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         check("vm1097 fleet-wide", seen(topo, VM_B), B_DED[0])
 
         print("7b) inbound closed with the blackhole")
@@ -192,30 +207,28 @@ def run_inside():
               long_ded.ask(), A_DED[0])
 
         print("3) cross-region reserve (this base owns only the FSN dedicated block)")
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True, hel_owner=OTHER_BASE, fsn_owner=MAIN),
-                                       P.config())
+        ded_rec(mod, d, ded_config(fleet=True, hel_owner=OTHER_BASE, fsn_owner=MAIN))
         check("HEL tunnel -> FSN dedicated IP of the pair", seen(topo, VM_A), A_DED[1])
         topo.region("fsn")
         check("FSN tunnel -> FSN dedicated IP", seen(topo, VM_A), A_DED[1])
         topo.region("hel")
 
         print("4) no dedicated block owned -> back to the pool")
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True, hel_owner=OTHER_BASE, fsn_owner="192.0.2.251"),
-                                       P.config())
+        ded_rec(mod, d, ded_config(fleet=True, hel_owner=OTHER_BASE, fsn_owner="192.0.2.251"))
         check("vm1096", seen(topo, VM_A), POOL_A[0])
 
         print("5) same dedicated IP on two VMs -> neither")
         dup = desired(mod, a=A_DED, b=A_DED)
-        mod.reconcile_egress_dedicated(dup, ded_config(fleet=True), P.config())
+        ded_rec(mod, dup, ded_config(fleet=True))
         check("vm1096", seen(topo, VM_A), POOL_A[0])
         check("vm1097", seen(topo, VM_B), MAIN)
         check("map empty", mod._nft_map_elements("egress_ded_hel4"), {})
 
         print("6) release and move flush conntrack of the old pair")
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         ctlog.write_text("")
         moved = desired(mod, a=("", ""), b=A_DED)   # vm1096's IP now belongs to vm1097
-        mod.reconcile_egress_dedicated(moved, ded_config(fleet=True), P.config())
+        ded_rec(mod, moved, ded_config(fleet=True))
         calls = ctlog.read_text().split("\n")
         check("old pair flushed", f"-D -s {VM_A} -q {A_DED[0]}" in calls, True)
         check("vm1097's old pair flushed", f"-D -s {VM_B} -q {B_DED[0]}" in calls, True)
@@ -225,7 +238,7 @@ def run_inside():
               mod._nft_map_elements("egress_ded_hel4"), {VM_B: A_DED[0]})
 
         print("8) reboot: dedicated maps come back EMPTY, pools keep theirs")
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         check("before reboot", seen(topo, VM_A), A_DED[0])
         sh("nft", "-f", str(conf))
         check("dedicated map empty after `nft -f`", mod._nft_map_elements("egress_ded_hel4"), {})
@@ -239,6 +252,8 @@ def run_inside():
         (tmp / "egress-pools.json").write_text(json.dumps({"config": P.config()}))
         (tmp / "egress-dedicated.json").write_text(json.dumps({"config": ded_config(fleet=True)}))
         mod.write_state(mod._state_payload(d))
+        mod.load_dedicated_config = lambda: ded_config(fleet=True)     # Firestore answered
+        mod._ded_ledger_all = lambda: L(d)
         mod.sync_single_vmid(1096, mod._server_entry("2a01:4f9:c01f:e::448", rdp=True, samba=True),
                              delete_only=False, ipv6_override=True)
         st = json.loads((tmp / "state.json").read_text())
@@ -253,9 +268,20 @@ def run_inside():
             def client(self):
                 raise RuntimeError("no Firestore in the test")
         mod.firestore = NoFS()
+        mod._ded_ledger_all = lambda: L({1097: fresh})                # slot now assigned to vm1097
         mod.ensure_firebase = lambda: True      # the Firestore path (configs come from the cache)
         mod.sync_single_vmid(1097, None, delete_only=False, server_loader=lambda: fresh)
         mod.ensure_firebase = lambda: False
+        print("9b) a cached config gives EMPTY dedicated maps")
+        mod.load_dedicated_config = lambda: mod._FromCache(ded_config(fleet=True))
+        mod.sync_single_vmid(1097, mod._server_entry("2a01:4f9:c01f:e::449", rdp=True, samba=True),
+                             delete_only=False, ipv6_override=True)
+        check("cache config: map empty", mod._nft_map_elements("egress_ded_hel4"), {})
+        mod.load_dedicated_config = lambda: ded_config(fleet=True)
+        mod._ded_ledger_all = lambda: L({1097: fresh})
+        mod.sync_single_vmid(1097, mod._server_entry("2a01:4f9:c01f:e::449", rdp=True, samba=True),
+                             delete_only=False, ipv6_override=True)
+        check("fresh config again: vm1097", seen(topo, VM_B), A_DED[0])
         st = json.loads((tmp / "state.json").read_text())
         check("stale owner lost the IP in state", (st["1096"]["egressDedHel"], st["1096"]["egressDedFsn"]), ("", ""))
         check("vm1097 has it", seen(topo, VM_B), A_DED[0])
@@ -265,13 +291,13 @@ def run_inside():
 
         print("10) FORCE_OFF and rollback")
         mod.write_state(mod._state_payload(d))
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         check("on", seen(topo, VM_A), A_DED[0])
         mod.EGRESS_DEDICATED_FORCE_OFF = True
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         check("FORCE_OFF -> pool", seen(topo, VM_A), POOL_A[0])
         mod.EGRESS_DEDICATED_FORCE_OFF = False
-        mod.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())
+        ded_rec(mod, d, ded_config(fleet=True))
         sh(*persist, "--rollback", "--apply", env=env)
         check("after rollback -> pool", seen(topo, VM_A), POOL_A[0])
         check("pools jump intact", "jump egress_pools" in sh("nft", "list", "chain", "ip", "nat",

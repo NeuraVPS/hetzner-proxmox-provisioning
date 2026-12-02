@@ -565,8 +565,34 @@ def dedicada_activa(raw) -> dict | None:
     return {
         "fleet": raw.get("fleetWide") is True,
         "canary": canary,
-        "concedidos": all((pools.get(r) or {}).get("activeServerIp") for r in ("hel", "fsn")),
+        # Por region: con un solo bloque concedido tambien se vigila esa region.
+        "concedidos": {r: bool((pools.get(r) or {}).get("activeServerIp")) for r in ("hel", "fsn")},
     }
+
+
+def bloques_dedicados(raw) -> list:
+    """Redes de config/egressDedicated (este o no encendida): ninguna VM sin
+    dedicada propia puede salir con una IP de aqui."""
+    import ipaddress
+    out = []
+    pools = (raw or {}).get("pools") if isinstance(raw, dict) else None
+    for r in ("hel", "fsn"):
+        p = (pools or {}).get(r) if isinstance(pools, dict) else None
+        for c in (p.get("cidrs") or []) if isinstance(p, dict) else []:
+            try:
+                out.append(ipaddress.IPv4Network(str(c).strip(), strict=False))
+            except ValueError:
+                continue
+    return out
+
+
+def en_bloques(ip, bloques) -> bool:
+    import ipaddress
+    try:
+        a = ipaddress.IPv4Address(str(ip))
+    except ValueError:
+        return False
+    return any(a in n for n in bloques)
 
 
 def veredicto_ip_ded(vista, ded: dict, par: dict, region: str) -> str:
@@ -586,13 +612,15 @@ def veredicto_ip_ded(vista, ded: dict, par: dict, region: str) -> str:
     return "ajena"
 
 
-def alerta_ded(v: str, ded_cfg: dict, pools: dict | None) -> bool:
+def alerta_ded(v: str, ded_cfg: dict, pools: dict | None, region: str = "") -> bool:
+    """Alerta para una VM CON dedicada medida desde la base de `region`."""
     if v == "ajena":
         return True
+    concedida = bool((ded_cfg.get("concedidos") or {}).get(REGION_POOL.get(region, "")))
     if v == "compartida":
-        return bool(ded_cfg["concedidos"])
+        return concedida
     if v == "general":
-        return bool(ded_cfg["concedidos"] or (pools and pools["concedidos"]))
+        return concedida or bool(pools and pools["concedidos"])
     return False
 
 
@@ -685,11 +713,14 @@ def main() -> int:
         q = db.collection("servers").where("status", "==", "running")
     pools = None
     ded_cfg = None
+    bloques_ded = []
     if cfg.get("verificarIpSalida", True) is not False:
         snap_pools = db.collection("config").document("egressPools").get()
         pools = pools_activos(snap_pools.to_dict() if snap_pools.exists else None)
         snap_ded = db.collection("config").document("egressDedicated").get()
-        ded_cfg = dedicada_activa(snap_ded.to_dict() if snap_ded.exists else None)
+        ded_raw = snap_ded.to_dict() if snap_ded.exists else None
+        ded_cfg = dedicada_activa(ded_raw)
+        bloques_ded = bloques_dedicados(ded_raw)
     pares = {}
     dedicadas = {}
     pares_todos = {}
@@ -907,7 +938,7 @@ def main() -> int:
     ip_fuera = []
     ip_medidas = 0
     cuenta = {"propia": 0, "del_par": 0, "general": 0, "ajena": 0, "sin_dato": 0}
-    if pools or ded_cfg:
+    if pools or ded_cfg or bloques_ded:
         cuenta_ded = {"propia": 0, "del_par": 0, "compartida": 0, "general": 0, "ajena": 0,
                       "sin_dato": 0}
         nodo_de = {v: n for n, v in trabajos}
@@ -919,7 +950,7 @@ def main() -> int:
             par = pares_todos.get(vmid) or {}
             v = veredicto_ip_ded(ips_vistas[vmid], dpar, par, region)
             cuenta_ded[v] += 1
-            if alerta_ded(v, ded_cfg, pools):
+            if alerta_ded(v, ded_cfg, pools, region):
                 ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
                                  "veredicto": f"dedicada:{v}", "hel": par.get("hel"),
                                  "fsn": par.get("fsn"), "dedHel": dpar["hel"], "dedFsn": dpar["fsn"]})
@@ -931,6 +962,15 @@ def main() -> int:
             if v == "ajena" or (v == "general" and pools["concedidos"]):
                 ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
                                  "veredicto": v, "hel": par["hel"], "fsn": par["fsn"]})
+        # Garantia dura: una VM SIN dedicada propia (con o sin pools) jamas
+        # debe salir con una IP de los bloques dedicados (seria la de otro).
+        for vmid, vista in ips_vistas.items():
+            if vmid in dedicadas or vmid in pares or not en_bloques(vista, bloques_ded):
+                continue
+            cuenta_ded["ajena"] += 1
+            par = pares_todos.get(vmid) or {}
+            ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": vista,
+                             "veredicto": "dedicada_ajena", "hel": par.get("hel"), "fsn": par.get("fsn")})
         ip_medidas = (sum(cuenta[k] for k in ("propia", "del_par", "general", "ajena"))
                       + sum(v for k, v in cuenta_ded.items() if k != "sin_dato"))
         log(f"ip de salida: {cuenta} dedicada: {cuenta_ded} (medidas: {ip_medidas})")
