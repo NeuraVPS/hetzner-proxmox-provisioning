@@ -12,8 +12,9 @@ def test_validate_set_lists_every_supported_version():
     assert m, "Version parameter not found"
     versions = re.findall(r"'(\d+)'", m.group(1))
     assert versions == ["142", "143", "144", "145"]
-    # The default install is still 143; 144/145 are opt-in from the panel.
-    assert m.group(2) == "143"
+    # Since 2026-12-02 the default install is 145 for everyone (the backend
+    # always passes -Version; this is the fallback for a bare invocation).
+    assert m.group(2) == "145"
 
 
 def test_145_reads_its_heap_from_strategyquantx_config_like_144():
