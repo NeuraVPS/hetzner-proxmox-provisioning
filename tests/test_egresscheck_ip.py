@@ -202,7 +202,7 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertIn('"deletionStatus"]).stream()', src)
         self.assertIn("not d.get(\"deletionStatus\")", src)
         self.assertIn('collection("egressDedicatedSlots")', src)
-        self.assertIn("cierre_ip(afect, candidatas, correctas,", src)
+        self.assertIn("decide_incidencia_ip(d, bool(ip_fuera), bool(ip_medidas),", src)
         self.assertIn("elige_vms(vms, por_nodo, hora)", src)
 
     def test_activation_has_an_age_limit(self):
@@ -311,8 +311,12 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
             cerrar, _, limpias = ec.cierre_ip(afect, candidatas, correctas, True, limpias)
             cerradas.append(cerrar)
         self.assertEqual(cerradas, [False, False, False, False, False, True])
-        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
-        self.assertIn('snap.reference.update({"pasadasLimpias": 0})', src)
+        # the real decision of the close loop: a pass with a registered VM not
+        # re-measured writes pasadasLimpias=0
+        d = {"vmsFuera": [{"vmid": i} for i in range(100)], "afectadasTruncadas": True,
+             "pasadasLimpias": 2}
+        upd, _ = ec.decide_incidencia_ip(d, False, True, candidatas, afect - {42})
+        self.assertEqual(upd, {"pasadasLimpias": 0})
 
     def test_renewed_alert_after_24h_keeps_the_history(self):
         """Codex r4 #7a: abierta, truncada y avisada hace 25 h -> se recreaba
@@ -341,6 +345,101 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
         src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
         self.assertIn("payload = renueva_payload(d, payload)", src)
 
+    def test_pass_without_measurements_breaks_the_sequence(self):
+        """Codex r5 #4a: pasadasLimpias=2, a pass with ZERO measurements kept
+        it (the `continue` came before the reset) and the next good pass closed."""
+        afect, candidatas = set(range(100)), set(range(150))
+        d = {"vmsFuera": [{"vmid": i} for i in range(100)], "afectadasTruncadas": True,
+             "pasadasLimpias": 2}
+        upd, nota = ec.decide_incidencia_ip(d, False, False, candidatas, set())
+        self.assertEqual(upd, {"pasadasLimpias": 0})
+        self.assertIn("sin mediciones", nota)
+        d.update(upd)
+        upd, _ = ec.decide_incidencia_ip(d, False, True, candidatas, afect)
+        self.assertEqual(upd, {"pasadasLimpias": 1})              # no close
+        # a failure in the region: nothing here (actualiza_existente resets)
+        self.assertEqual(ec.decide_incidencia_ip(d, True, True, candidatas, afect), (None, None))
+        # three consecutive clean passes close it
+        d["pasadasLimpias"] = 0
+        for n in (1, 2):
+            upd, _ = ec.decide_incidencia_ip(d, False, True, candidatas, afect)
+            self.assertEqual(upd, {"pasadasLimpias": n})
+            d.update(upd)
+        self.assertEqual(ec.decide_incidencia_ip(d, False, True, candidatas, afect)[0],
+                         {"resolution": "recovered"})
+        # not truncated: closes as soon as every registered one is re-measured
+        self.assertEqual(ec.decide_incidencia_ip({"vmsFuera": [{"vmid": 1}]}, False, True,
+                                                 {1, 2}, {1})[0], {"resolution": "recovered"})
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn("decide_incidencia_ip(d, bool(ip_fuera), bool(ip_medidas),", src)
+
+    def test_renewal_survives_a_set_failure_after_the_delete(self):
+        """Codex r5 #4b: the renewal deletes and re-creates the doc (the alert
+        is a create trigger). A failing `set` after the `delete` left the
+        incident ABSENT and its history lost. Now the renewed payload is saved
+        BEFORE the delete and the next pass re-creates it with its history."""
+        import tempfile
+        from pathlib import Path
+        t = self.NOW - self.timedelta(hours=25)
+        store = {"EGRESSIP-hel": {"createdAt": t, "alertedAt": t, "kind": "egress_ip",
+                                  "vmsFuera": [{"vmid": i} for i in range(100)],
+                                  "afectadasTruncadas": True, "afectadasObservadas": 180}}
+        fail = {"set": True}
+
+        class Ref:
+            def __init__(self, i):
+                self.i = i
+
+            def get(self):
+                class S:
+                    exists = self.i in store
+                    def to_dict(s2):
+                        return dict(store[self.i])
+                return S()
+
+            def update(self, upd):
+                store[self.i].update(upd)
+
+            def delete(self):
+                store.pop(self.i, None)
+
+            def set(self, doc):
+                if fail["set"]:
+                    raise RuntimeError("deadline exceeded")
+                store[self.i] = doc
+
+        class Coll:
+            def document(self, i):
+                return Ref(i)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = ec.RENOV_DIR
+            ec.RENOV_DIR = Path(tmp)
+            try:
+                payload = {"kind": "egress_ip", "vmsFuera": [{"vmid": 500}]}
+                with self.assertRaises(RuntimeError):
+                    ec.presenta_incidencia(Coll(), "EGRESSIP-hel", payload, self.NOW, "TS", "b1", "hel")
+                self.assertNotIn("EGRESSIP-hel", store)            # deleted, set failed...
+                self.assertTrue((Path(tmp) / "EGRESSIP-hel.json").exists())   # ...but saved
+                fail["set"] = False
+                ec.presenta_incidencia(Coll(), "EGRESSIP-hel", {"kind": "egress_ip",
+                                       "vmsFuera": [{"vmid": 501}]}, self.NOW, "TS", "b1", "hel")
+                doc = store["EGRESSIP-hel"]
+                self.assertTrue(doc["afectadasTruncadas"])
+                self.assertEqual(doc["afectadasObservadas"], 180)
+                self.assertEqual(len(doc["vmsFuera"]), ec.AFECTADAS_TOPE)
+                self.assertEqual(doc["state"], "open")
+                self.assertFalse((Path(tmp) / "EGRESSIP-hel.json").exists())
+                # a spool that cannot be written: no renewal this pass, nothing deleted
+                store["EGRESSIP-hel"].update(createdAt=t, alertedAt=t)
+                ec.RENOV_DIR = Path(tmp) / "f"
+                (Path(tmp) / "f").write_text("not a dir")
+                ec.presenta_incidencia(Coll(), "EGRESSIP-hel", payload, self.NOW, "TS", "b1", "hel")
+                self.assertIn("EGRESSIP-hel", store)
+                self.assertEqual(store["EGRESSIP-hel"]["lastSeenAt"], "TS")
+            finally:
+                ec.RENOV_DIR = old_dir
+
     def test_not_truncated_close_logic_unchanged(self):
         afect, candidatas = {1, 2}, {1, 2, 3, 4}
         self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}), set())
@@ -351,7 +450,7 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
     def test_main_never_probes_the_whole_region(self):
         src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
         self.assertIn('bool(d.get("afectadasTruncadas"))', src)
-        self.assertIn("cierre_ip(afect, candidatas, correctas", src)
+        self.assertIn("cierre_ip(afect, candidatas, correctas", src)          # in decide_incidencia_ip
         self.assertNotIn("ip_truncada", src)          # no full-region probing
 
 if __name__ == "__main__":

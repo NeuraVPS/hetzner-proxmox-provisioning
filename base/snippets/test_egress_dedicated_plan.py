@@ -9,6 +9,8 @@ import logging
 import subprocess
 from pathlib import Path
 
+import time
+
 import pytest
 
 MAIN = "95.216.102.179"     # b1 (owns HEL)
@@ -203,6 +205,20 @@ def test_validated_requires_ledger_agreement_and_a_single_live_owner(sbn):
                               {"1": SLOT}) == ("", "")
 
 
+def _project(d, fields):
+    """What Firestore returns for a `select(fields)`: only those top-level
+    fields (all of them without a projection)."""
+    return dict(d) if fields is None else {k: v for k, v in d.items() if k in fields}
+
+
+class _SnapP:
+    def __init__(self, i, d):
+        self.id, self._d = i, d
+
+    def to_dict(self):
+        return dict(self._d)
+
+
 class _FS:
     """Firestore stand-in for the bulk loaders."""
     def __init__(self, servers, slots):
@@ -212,22 +228,16 @@ class _FS:
         return self
 
     def collection(self, name):
-        self.name = name
+        self.name, self.fields = name, None
         return self
 
-    def select(self, _):
+    def select(self, fields):
+        self.fields = list(fields)          # Firestore returns ONLY these (Codex r5 #1)
         return self
 
     def stream(self):
         src = self.servers if self.name == "servers" else self.slots
-
-        class S:
-            def __init__(self, i, d):
-                self.id, self._d = i, d
-
-            def to_dict(self):
-                return dict(self._d)
-        return [S(i, d) for i, d in src.items()]
+        return [_SnapP(i, _project(d, self.fields)) for i, d in src.items()]
 
 
 def test_bulk_loader_applies_only_validated_mirrors(sbn, monkeypatch):
@@ -650,7 +660,7 @@ class _ServersFS:
         return self
 
     def collection(self, name):
-        self.name = name
+        self.name, self.fields = name, None
         return self
 
     def document(self, _):
@@ -664,21 +674,16 @@ class _ServersFS:
                 return None
         return S()
 
-    def select(self, _):
+    def select(self, fields):
+        self.fields = list(fields)          # Firestore returns ONLY these (Codex r5 #1)
+        self.selected = getattr(self, "selected", []) + [list(fields)]
         return self
 
     def stream(self):
         if self.name == "egressDedicatedSlots" and self.fail_slots:
             raise RuntimeError("ledger down")
         src = self.servers if self.name == "servers" else self.slots
-
-        class D:
-            def __init__(self, i, d):
-                self.id, self._d = i, d
-
-            def to_dict(self):
-                return dict(self._d)
-        return [D(i, d) for i, d in src.items()]
+        return [_SnapP(i, _project(d, self.fields)) for i, d in src.items()]
 
 
 def _sync_egress_world(sbn, monkeypatch, fs, pools_raw, ded_raw):
@@ -1743,5 +1748,79 @@ def test_many_invalidations_under_the_lock_cost_two_rpcs(sbn, monkeypatch):
         slots["7"] = {"state": "assigned", "bindingId": "b7-new"}
         return out
     monkeypatch.setattr(fs, "get_all", racing_get_all)
-    assert sbn._ded_write_applied(items[:10], 0.0) == 9       # 1..10 minus slot 7 (rebound)
-    assert "7" not in [u[0] for u in fs.updates] and fs.rpcs > 4   # fell back to per-slot
+    fs.rpcs = 0
+    # 1..10 minus slot 7 (rebound) and slot 5 (already withdrawn: the re-read skips it)
+    assert sbn._ded_write_applied(items[:10], 0.0) == 8
+    assert "7" not in [u[0] for u in fs.updates]
+    # Codex r5 #3: the conflict does NOT send the whole batch to per-slot
+    # transactions: the batch is re-read and split; the re-read drops slot 7
+    assert fs.rpcs <= 6                         # 2 reads + 2 commits, no per-slot transactions
+
+
+def test_sync_egress_keeps_the_pair_of_a_vm_queued_for_deletion(sbn, monkeypatch):
+    """Codex r5 #1 (regression of r4, customers WITHOUT add-on): `sync egress`
+    projected no `ipv6`; _owner_pick needs it when only a doc being deleted
+    is left -> no owner -> its shared pair emptied while the VM still runs.
+    The fake now honours the `select` projection, so this is caught."""
+    servers = {"s0": {"proxmoxId": 5, "ipv4": "10.64.0.5", "ipv6": "2a01::5",
+                      "deletionStatus": "queued", "nodeId": NODE,
+                      "egressIpv4": {"hel": "192.0.2.9", "fsn": "192.0.2.73"}}}
+    fs = _ServersFS(servers)
+    for ded_raw in (None, ded()):                          # dedicated absent / configured
+        seen = _sync_egress_world(sbn, monkeypatch, fs, dict(pools(), enabled=True), ded_raw)
+        if ded_raw is None:
+            monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: False)
+        sbn.sync_egress()
+        assert seen["pools"][5] == ("192.0.2.9", "192.0.2.73")
+        assert sbn.desired_from_state()[5]["egressHel"] == "192.0.2.9"
+    # the projection carries every field the owner rule reads
+    assert set(sbn.OWNER_FIELDS) <= set(fs.selected[-1])
+
+
+def test_every_select_in_the_base_projects_the_owner_fields(sbn):
+    """Static guard: each `.select(` of sync-base-nat.py goes through a list
+    that contains OWNER_FIELDS (today only sync egress)."""
+    import inspect
+    src = inspect.getsource(sbn)
+    assert src.count(".select(") == 1
+    assert "cols = sorted(set(OWNER_FIELDS) |" in src
+
+
+def test_a_slot_in_persistent_conflict_is_the_only_one_done_alone(sbn, monkeypatch):
+    """Codex r5 #3: the other base's ack changing ONE slot between read and
+    commit sent the 126 withdrawals to 126 per-slot transactions. Now the
+    batch is split and re-read; only the slot that keeps conflicting goes to
+    its own transaction (bounded by its own budget)."""
+    key = MAIN.replace(".", "-")
+    slots = {str(i): {"state": "assigned", "bindingId": f"b{i}", "applied": {key: f"b{i}"}}
+             for i in range(1, 127)}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    singles = []
+
+    def transactional(fn):
+        def run(txn):
+            singles.append(1)
+            return fn(txn)
+        return run
+    monkeypatch.setattr(fs, "transactional", transactional)
+    real_get_all = fs.get_all
+
+    def churning_get_all(refs):
+        out = real_get_all(refs)
+        slots["42"] = dict(slots["42"], n=slots["42"].get("n", 0) + 1)   # touched on every read
+        return out
+    monkeypatch.setattr(fs, "get_all", churning_get_all)
+    items = [(str(i), f"b{i}", False, f"b{i}") for i in range(1, 127)]
+    fs.rpcs = 0
+    assert sbn._ded_write_applied(items, 0.0) == 126
+    assert len(singles) == 1                                  # only slot 42, alone
+    assert sorted(u[0] for u in fs.updates) == sorted(str(i) for i in range(1, 127))
+    assert fs.rpcs <= 40                                      # ~2*log2(126) reads + commits
+    # a Firestore failure is not a conflict: no splitting; the per-slot path
+    # has its OWN budget (here exhausted): nothing more under the lock
+    fs.updates.clear()
+    singles.clear()
+    monkeypatch.setattr(fs, "get_all", lambda refs: (_ for _ in ()).throw(RuntimeError("unavailable")))
+    monkeypatch.setattr(sbn, "DED_INVALIDATE_SINGLE_BUDGET_S", -1.0)
+    assert sbn._ded_write_applied(items[:5], time.monotonic() + 10.0) == 0
+    assert singles == [] and fs.updates == []

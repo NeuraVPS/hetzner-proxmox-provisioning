@@ -279,9 +279,12 @@ Environment:
   STORAGE_BOX_BACKUP_PATH  (default /home/backups)
   ZFS_PARENT               (default rpool/data)
   VM_NAME                  override guest name (default: keep backed-up name)
-  ALLOW_UNCHECKED_VMID=N   new-vm/relocate only: proceed with VMID N when the node
-                           cannot read the dedicated-IP ledger, AFTER checking it
-                           with `egress_dedicated_admin.py vmid-check N`
+  ALLOW_UNCHECKED_VMID=N   when the restore creates/re-creates VM N (new-vm, relocate,
+                           in-place with the VM gone) and the node cannot read the
+                           dedicated-IP ledger: proceed AFTER checking it with
+                           `egress_dedicated_admin.py vmid-check N`
+  ALLOW_SAME_INSTANCE_VMID=N  VMID N is bound to a dedicated-IP slot: proceed only if
+                           this restore re-creates THAT slot's server VM
   KEEP_UUIDS=1             when restoring to a DIFFERENT VMID, keep the VM's
                            identity (MAC, vmgenid, smbios1 uuid) instead of
                            regenerating. Only run one of the original / restored
@@ -457,17 +460,26 @@ if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
   fi
 fi
 
-# IP dedicada MT (Codex r4 #3): a vmid whose dedicated-IP retirement is not
-# acked by BOTH bases (or that a slot still binds) must not go to a new VM: a
-# base that still maps `10.64.<vmid> . tun-<node>` would let the new VM leave
-# with another customer's dedicated IPv4. Same rule as egress_dedicated.
-# vmids_held(); the create allocator already skips them. Read from Firestore
-# with the node's /etc/firebase-credentials.json. If it cannot be read, the
-# operator must check from the workstation
-#   functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check <vmid>
-# and confirm with ALLOW_UNCHECKED_VMID=<that same vmid>.
+# IP dedicada MT (Codex r4 #3, r5 #2): whenever this restore CREATES or
+# RE-CREATES an instance (no config for the target VMID: new-vm, relocate,
+# and in-place to the original VMID whose VM is gone), the VMID is checked
+# against the dedicated-IP ledger first, with the same rule as
+# egress_dedicated.vmids_held():
+#  - held by a retirement not yet acked by BOTH bases -> refused, always: a base
+#    may still map `10.64.<vmid> . tun-<node>` to an address being retired, and
+#    the restored VM would leave with it;
+#  - bound to an `assigned` slot -> refused unless the operator confirms it is
+#    the SAME instance (that slot's server doc, still with this proxmoxId)
+#    with ALLOW_SAME_INSTANCE_VMID=<vmid>;
+#  - cannot be read (no credentials, Firestore down, a slot without vmid that
+#    the preflight would block) -> refused unless the operator checked it with
+#      functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check <vmid>
+#    and confirms with ALLOW_UNCHECKED_VMID=<that same vmid>.
+# Restoring INTO an existing VM (in-place with its config, data-restore) does
+# not create an instance and is not checked.
 vmid_held_status() {
-  # exit 0 = free, 3 = held, anything else = could not check
+  # exit 0 = free, 3 = held by a retirement, 4 = bound to an assigned slot,
+  # anything else = could not check
   python3 - "$1" <<'PY'
 import os, sys
 try:
@@ -482,7 +494,7 @@ try:
     except ValueError:
         firebase_admin.initialize_app(credentials.Certificate(cred))
     vmid = int(sys.argv[1])
-    held = set()
+    retiring, bound = set(), {}
     for snap in firestore.client().collection("egressDedicatedSlots").stream():
         d = snap.to_dict() or {}
         st = d.get("state")
@@ -501,8 +513,16 @@ try:
         except (TypeError, ValueError):
             print(f"slot {snap.id}: {st} without vmid (run the preflight)", file=sys.stderr)
             sys.exit(2)
-        held.add(v)
-    sys.exit(3 if vmid in held else 0)
+        if st == "releasing":
+            retiring.add(v)
+        else:
+            bound[v] = f"slot {snap.id}: servers/{d.get('serverId')} order {d.get('orderId')}"
+    if vmid in retiring:
+        sys.exit(3)
+    if vmid in bound:
+        print(bound[vmid], file=sys.stderr)
+        sys.exit(4)
+    sys.exit(0)
 except SystemExit:
     raise
 except Exception as e:  # noqa: BLE001
@@ -511,11 +531,18 @@ except Exception as e:  # noqa: BLE001
 PY
 }
 
-if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
+if [[ "${#EXISTING_CONFS[@]}" -eq 0 && "$MODE" != "data-restore" ]]; then
   HELD_RC=0
   vmid_held_status "$TARGET_VMID" || HELD_RC=$?
   if [[ "$HELD_RC" -eq 3 ]]; then
     die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is HELD by a dedicated-IP retirement not yet acked by both bases (egressDedicatedSlots). Choose another VMID (see: egress_dedicated_admin.py status)."
+  elif [[ "$HELD_RC" -eq 4 ]]; then
+    if [[ "${ALLOW_SAME_INSTANCE_VMID:-}" == "$TARGET_VMID" ]]; then
+      echo "WARNING: VMID ${TARGET_VMID} is bound to a dedicated-IP slot; proceeding because" >&2
+      echo "         ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID} (operator: it is that slot's server)." >&2
+    else
+      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is bound to a dedicated-IP slot (see above). Only if this restore re-creates THAT server's VM, re-run with ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID}; otherwise choose another VMID."
+    fi
   elif [[ "$HELD_RC" -ne 0 ]]; then
     if [[ "${ALLOW_UNCHECKED_VMID:-}" == "$TARGET_VMID" ]]; then
       echo "WARNING: could NOT check VMID ${TARGET_VMID} against the dedicated-IP ledger;" >&2

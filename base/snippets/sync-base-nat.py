@@ -479,6 +479,9 @@ def _ded_claims(docs) -> dict[int, int]:
 
 
 DUENO_AMBIGUO = object()
+# Campos que lee _owner_pick (y _ded_live): toda consulta con `select` que
+# elija dueño tiene que proyectarlos (Codex r5 #1).
+OWNER_FIELDS = ("proxmoxId", "deletionStatus", "ipv6")
 
 
 def _vmid_of(doc: dict):
@@ -1600,7 +1603,10 @@ def sync_egress() -> None:
             ded_fail_closed("sync egress sin Firebase")
             sys.exit(1)
         pares = {}
-        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4", "deletionStatus"]
+        # Todo campo que lean _owner_pick (dueño) y el reparto: sin `ipv6`, un
+        # vmid con solo un doc en borrado se quedaba sin dueño y su par
+        # compartido se vaciaba (Codex r5 #1). Ver OWNER_FIELDS.
+        cols = sorted(set(OWNER_FIELDS) | {"ipv4", "egressIpv4", "egressDedicatedIpv4"})
         t_leer = time.monotonic()
         try:
             docs = list(firestore.client().collection("servers").select(cols).stream())
@@ -2042,6 +2048,12 @@ _DED_PENDING: dict = {"flush": [], "acks": None}
 # Tope de tiempo de las escrituras de `applied` dentro del lock (solo hay
 # escrituras cuando algo cambia: una vez por binding nuevo o retirado).
 DED_APPLIED_BUDGET_S = float(os.environ.get("DED_APPLIED_BUDGET_S", "10"))
+# Tope PROPIO de las retiradas que van por transaccion individual (las que
+# siguen en conflicto tras partir el bloque, o todas si Firestore falla):
+# acota el tiempo bajo state_lock (Codex r5 #3). Una retirada que no cabe se
+# queda para la pasada siguiente, que las intenta ANTES de aplicar el mapa
+# (`solo_retirar`); es la misma excepcion a I3 que un fallo de Firestore.
+DED_INVALIDATE_SINGLE_BUDGET_S = float(os.environ.get("DED_INVALIDATE_SINGLE_BUDGET_S", "10"))
 DED_LOCK_FILE_NAME = ".ded.lock"
 
 
@@ -2117,18 +2129,33 @@ def ded_applied_plan(ledger, vivos: dict, raw, main_ipv4: str) -> list[tuple[str
 DED_INVALIDATE_CHUNK = 400      # < 500 escrituras por commit de Firestore
 
 
+def _ded_conflicto(e: Exception) -> bool:
+    """Un commit rechazado porque una ranura cambio entre la lectura y el
+    commit (precondicion `last_update_time`), no un fallo de Firestore."""
+    txt = f"{type(e).__name__} {e}"
+    return any(x in txt for x in ("FailedPrecondition", "FAILED_PRECONDITION", "Aborted", "ABORTED"))
+
+
 def _ded_invalidate_batched(db, path: str, invalidar, main: str):
     """Retira `applied.<esta base>` de muchas ranuras con coste acotado:
-    una lectura get_all y un commit por bloque de DED_INVALIDATE_CHUNK, cada
+    lectura get_all + un commit por bloque de DED_INVALIDATE_CHUNK, cada
     escritura con precondicion `last_update_time` de lo leido (equivale a la
-    transaccion por ranura: si la ranura cambio entre la lectura y el commit,
-    el commit entero falla y ese bloque pasa al camino de una transaccion por
-    ranura). Devuelve (hechas, pendientes para el camino por ranura).
+    transaccion por ranura). Devuelve (hechas, pendientes para el camino por
+    ranura).
 
-    Medido el 02/12 (Codex r4 #5): 126 invalidaciones = 126 transacciones
-    (~3 RPC cada una) bajo el lock que comparten DNAT y migraciones; con esto
-    son 2 RPC. Las ranuras que ya no tienen `applied` = este binding no se
-    escriben (nada que retirar)."""
+    Conflicto (una ranura cambio entre la lectura y el commit; Codex r5 #3):
+    el bloque se RELEE y se reintenta partido en dos mitades. La relectura
+    descarta las ranuras que ya no llevan este binding y renueva la
+    precondicion de las demas; una ranura que sigue en conflicto acaba sola
+    en un bloque de 1 y solo ELLA pasa a la transaccion por ranura. Coste con
+    una ranura en conflicto entre 126: ~2*log2(126) lecturas+commits, no 126
+    transacciones. Un fallo que NO es un conflicto (Firestore caido) no se
+    parte: todo lo que queda pasa al camino por ranura, que tiene su propio
+    tope (DED_INVALIDATE_SINGLE_BUDGET_S).
+
+    Medido el 02/12 (Codex r4 #5): 126 invalidaciones = 2 RPC en vez de 126
+    transacciones (~3 RPC cada una). Las ranuras que ya no tienen `applied` =
+    este binding no se escriben (nada que retirar)."""
     get_all = getattr(db, "get_all", None)
     batch_fn = getattr(db, "batch", None)
     write_option = getattr(db, "write_option", None)
@@ -2136,8 +2163,10 @@ def _ded_invalidate_batched(db, path: str, invalidar, main: str):
         return 0, list(invalidar)
     hechas, resto = 0, []
     key = main.replace(".", "-")
-    for i in range(0, len(invalidar), DED_INVALIDATE_CHUNK):
-        bloque = invalidar[i:i + DED_INVALIDATE_CHUNK]
+    pila = [invalidar[i:i + DED_INVALIDATE_CHUNK]
+            for i in range(0, len(invalidar), DED_INVALIDATE_CHUNK)][::-1]
+    while pila:
+        bloque = pila.pop()
         try:
             refs = {str(sid): db.collection(EGRESS_DED_SLOTS).document(str(sid)) for sid, _ in bloque}
             snaps = {x.id: x for x in get_all(list(refs.values()))}
@@ -2157,8 +2186,17 @@ def _ded_invalidate_batched(db, path: str, invalidar, main: str):
                 hechas += n
                 logger.info("dedicada: %d ranuras ya no aplicadas por %s (un commit)", n, main)
         except Exception as e:  # pylint: disable=broad-except
-            logger.warning("dedicada: invalidacion en bloque fallida (%s); una a una", e)
-            resto += bloque
+            if not _ded_conflicto(e):
+                logger.warning("dedicada: invalidacion en bloque fallida (%s); el resto una a una", e)
+                resto += bloque + [x for b in pila[::-1] for x in b]
+                break
+            if len(bloque) == 1:
+                logger.info("dedicada: ranura %s en conflicto; transaccion propia", bloque[0][0])
+                resto += bloque
+                continue
+            mitad = len(bloque) // 2
+            logger.info("dedicada: conflicto en un bloque de %d; relectura en dos mitades", len(bloque))
+            pila += [bloque[mitad:], bloque[:mitad]]
     return hechas, resto
 
 
@@ -2172,8 +2210,10 @@ def _ded_write_applied(items, deadline: float) -> int:
     #4): con el tope agotado al sacar una VM del canario, el mapa quedaba
     vacio y `applied` seguia afirmando el binding con Firestore disponible.
     Con mas de una, van en bloque (`_ded_invalidate_batched`, coste acotado
-    bajo el lock); la transaccion por ranura queda para una sola o para un
-    bloque cuyo commit falle. Solo los acuses AFIRMATIVOS respetan el tope: dejarlos para la siguiente
+    bajo el lock; un conflicto parte el bloque en mitades releidas); la
+    transaccion por ranura queda para una sola, para la ranura que siga en
+    conflicto y para todo si Firestore falla, con su PROPIO tope
+    (DED_INVALIDATE_SINGLE_BUDGET_S), nunca el de los afirmativos. Solo los acuses AFIRMATIVOS respetan el tope: dejarlos para la siguiente
     pasada retrasa «activa», nunca la falsea. Una invalidacion que falla
     (Firestore) se reintenta antes de aplicar en la siguiente pasada (paso
     `solo_retirar`): es la unica excepcion a I3."""
@@ -2197,7 +2237,12 @@ def _ded_write_applied(items, deadline: float) -> int:
         n, resto = _ded_invalidate_batched(db, path, invalidar, main)
         hechos += n
         cambios = [(sid, bid, False) for sid, bid in resto] + [c for c in cambios if c[2]]
+    inval_deadline = time.monotonic() + DED_INVALIDATE_SINGLE_BUDGET_S
     for sid, bid, ok in cambios:
+        if not ok and time.monotonic() > inval_deadline:
+            logger.warning("dedicada: tope de las retiradas individuales agotado; ranura %s "
+                           "binding %s queda para la siguiente pasada", sid, bid)
+            continue
         if ok and time.monotonic() > deadline:
             logger.warning("dedicada: tope de tiempo agotado; acuses de aplicacion para la siguiente pasada")
             break

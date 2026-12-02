@@ -133,6 +133,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 CREDS = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
 NODES_FILE = os.environ.get("PVE_NODES_FILE", "/var/lib/base-nat/pve_nodes.json")
@@ -758,6 +759,93 @@ def renueva_payload(d: dict, payload: dict) -> dict:
     return out
 
 
+# Renovacion del aviso a prueba de cortes (Codex r5 #4b): el doc de una
+# incidencia se BORRA y se vuelve a CREAR (el aviso es un trigger de
+# creacion). Antes de borrar, el payload renovado (con su historial) se
+# guarda aqui; si el `set` falla despues del `delete`, la pasada siguiente lo
+# encuentra y recrea la incidencia CON el historial. Se borra tras el `set`.
+RENOV_DIR = Path(os.environ.get("EGRESS_RENOV_DIR", "/var/lib/base-nat/egresscheck-renov"))
+RENOV_MAX_AGE_S = 48 * 3600
+
+
+def _json_default(o):
+    return o.isoformat() if hasattr(o, "isoformat") else str(o)
+
+
+def guarda_renovacion(doc_id: str, payload: dict) -> bool:
+    """Escribe (atomico: tmp + rename) el payload renovado ANTES del delete.
+    False si no se pudo: entonces NO se renueva en esta pasada."""
+    try:
+        RENOV_DIR.mkdir(parents=True, exist_ok=True)
+        dst = RENOV_DIR / f"{doc_id}.json"
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, default=_json_default))
+        os.replace(tmp, dst)
+        return True
+    except OSError as e:
+        log(f"{doc_id}: no pude guardar la renovacion ({e}); no renuevo en esta pasada")
+        return False
+
+
+def lee_renovacion(doc_id: str):
+    """Payload de una renovacion que no llego a crear el doc, o None. Una de
+    mas de RENOV_MAX_AGE_S se descarta (no resucita incidencias viejas)."""
+    p = RENOV_DIR / f"{doc_id}.json"
+    try:
+        if time.time() - p.stat().st_mtime > RENOV_MAX_AGE_S:
+            p.unlink()
+            return None
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def borra_renovacion(doc_id: str) -> None:
+    try:
+        (RENOV_DIR / f"{doc_id}.json").unlink()
+    except OSError:
+        pass
+
+
+def presenta_incidencia(coll, doc_id: str, payload: dict, now, ts, hostname: str, region: str):
+    """Presenta (dedupe, reabre, renueva o crea) una incidencia de
+    egress_distress. `ts` = firestore.SERVER_TIMESTAMP."""
+    ref = coll.document(doc_id)
+    snap = ref.get()
+    if snap.exists:
+        d = snap.to_dict() or {}
+        upd = actualiza_existente(d, payload, now, ts,
+                                  DEDUPE_OPEN_H, DEDUPE_ALERT_H)
+        if upd is not None:
+            if d.get("resolvedAt"):
+                log(f"{doc_id}: incidencia resuelta que reaparece: REABIERTA")
+            elif "vmsFuera" in upd:
+                log(f"{doc_id}: afectadas nuevas añadidas a la incidencia abierta")
+            ref.update(upd)
+            log(f"ya en curso: {doc_id}")
+            return
+        # recrear para re-disparar el trigger, CON su historial si sigue
+        # abierta (Codex r4 #7a). El payload renovado se guarda ANTES de
+        # borrar (r5 #4b): si el `set` falla, la pasada siguiente lo recupera.
+        payload = renueva_payload(d, payload)
+        if not guarda_renovacion(doc_id, payload):
+            ref.update({"lastSeenAt": ts})
+            return
+        ref.delete()
+    else:
+        previa = lee_renovacion(doc_id)
+        if previa is not None:
+            log(f"{doc_id}: renovacion anterior sin crear: la recreo con su historial")
+            payload = dict(renueva_payload(previa, payload),
+                           renovaciones=previa.get("renovaciones") or 1)
+    ref.set(dict(payload,
+                 state="open", reportedBy=hostname, region=region,
+                 createdAt=ts,
+                 lastSeenAt=ts, resolvedAt=None))
+    borra_renovacion(doc_id)
+    log(f"presentado: {doc_id}")
+
+
 def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
     """Muestreo rotatorio por nodo: cada hora avanza `por_nodo` posiciones, asi
     que en ceil(len/por_nodo) horas se mide TODO el nodo, y el giro sigue de un
@@ -805,6 +893,42 @@ def cierre_ip(afectadas, candidatas, correctas, truncada: bool, limpias_previas:
         return True, set(), int(limpias_previas or 0)
     limpias = int(limpias_previas or 0) + 1
     return limpias >= k, set(), limpias
+
+
+def decide_incidencia_ip(d: dict, hubo_fuera: bool, hubo_medidas: bool,
+                         candidatas, correctas):
+    """(update del doc o None, nota) para una incidencia `egress_ip` abierta
+    tras una pasada. `update` con `resolution` = cerrarla.
+    - Un fallo en la region (hubo_fuera): nada aqui (actualiza_existente ya
+      puso pasadasLimpias=0).
+    - Ninguna medicion: sin cobertura, NO cuenta como limpia y reinicia la
+      secuencia (Codex r5 #4a; antes el `continue` iba antes del reinicio).
+    - Registradas encendidas sin remedir bien: sigue abierta y reinicia.
+    - Truncada: cuenta la pasada limpia y cierra a las 3 consecutivas.
+    - Sin truncar y todo remedido: cierra."""
+    limpias_previas = int(d.get("pasadasLimpias") or 0)
+    if hubo_fuera:
+        return None, None
+    if not hubo_medidas:
+        if limpias_previas:
+            return {"pasadasLimpias": 0}, "pasada sin mediciones; secuencia de pasadas limpias reiniciada"
+        return None, None
+    afect = set()
+    for x in d.get("vmsFuera") or []:
+        try:
+            afect.add(int((x or {}).get("vmid")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    cerrar, pend, limpias = cierre_ip(afect, candidatas, correctas,
+                                      bool(d.get("afectadasTruncadas")), limpias_previas)
+    if pend:
+        nota = (f"sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}"
+                + (" (secuencia de pasadas limpias reiniciada)" if d.get("afectadasTruncadas") else ""))
+        return ({"pasadasLimpias": 0} if limpias_previas else None), nota
+    if not cerrar:
+        return ({"pasadasLimpias": limpias},
+                f"(afectadas truncadas) pasada limpia {limpias}/{PASADAS_LIMPIAS_CIERRE}; sigue abierta")
+    return {"resolution": "recovered"}, "resuelto"
 
 
 def bloques_dedicados(raw) -> list:
@@ -1183,29 +1307,8 @@ def main() -> int:
         if dry:
             log(f"DRY-RUN presentaria: {doc_id} {json.dumps(payload, default=str)[:200]}")
             return
-        ref = coll.document(doc_id)
-        snap = ref.get()
-        if snap.exists:
-            d = snap.to_dict() or {}
-            upd = actualiza_existente(d, payload, now, firestore.SERVER_TIMESTAMP,
-                                      DEDUPE_OPEN_H, DEDUPE_ALERT_H)
-            if upd is not None:
-                if d.get("resolvedAt"):
-                    log(f"{doc_id}: incidencia resuelta que reaparece: REABIERTA")
-                elif "vmsFuera" in upd:
-                    log(f"{doc_id}: afectadas nuevas añadidas a la incidencia abierta")
-                ref.update(upd)
-                log(f"ya en curso: {doc_id}")
-                return
-            # recrear para re-disparar el trigger, CON su historial si sigue
-            # abierta (Codex r4 #7a)
-            payload = renueva_payload(d, payload)
-            ref.delete()
-        ref.set(dict(payload,
-                     state="open", reportedBy=hostname, region=region,
-                     createdAt=firestore.SERVER_TIMESTAMP,
-                     lastSeenAt=firestore.SERVER_TIMESTAMP, resolvedAt=None))
-        log(f"presentado: {doc_id}")
+        presenta_incidencia(coll, doc_id, payload, now, firestore.SERVER_TIMESTAMP,
+                            hostname, region)
 
     if culpables and pct > GLOBAL_PCT:
         # Averia ancha: un solo doc. Presentar 227 seria enterrar la señal.
@@ -1305,38 +1408,19 @@ def main() -> int:
                 # Solo lo cierra una pasada que SI midio VMs con pool, no vio
                 # ninguna fuera de su par y REMIDIO bien a cada VM afectada que
                 # sigue encendida en esta region.
-                if ip_fuera or not ip_medidas:
-                    continue
-                afect = set()
-                for x in d.get("vmsFuera") or []:
-                    try:
-                        afect.add(int((x or {}).get("vmid")))
-                    except (TypeError, ValueError, AttributeError):
-                        continue
                 candidatas = {v for vs in por_nodo_cands.values() for v in vs}
                 malas = {x["vmid"] for x in ip_fuera}
                 correctas = {v for v, ip in ips_vistas.items() if ip and v not in malas}
-                cerrar, pend, limpias = cierre_ip(afect, candidatas, correctas,
-                                                  bool(d.get("afectadasTruncadas")),
-                                                  d.get("pasadasLimpias"))
-                if pend:
-                    if int(d.get("pasadasLimpias") or 0):
-                        snap.reference.update({"pasadasLimpias": 0})
-                    log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}"
-                        + (" (secuencia de pasadas limpias reiniciada)"
-                           if d.get("afectadasTruncadas") else ""))
-                    continue
-                if not cerrar:
-                    snap.reference.update({"pasadasLimpias": limpias})
-                    log(f"{snap.id} (afectadas truncadas) pasada limpia {limpias}/"
-                        f"{PASADAS_LIMPIAS_CIERRE}; sigue abierta")
-                    continue
-                snap.reference.update({
-                    "resolvedAt": firestore.SERVER_TIMESTAMP,
-                    "resolvedBy": hostname, "resolution": "recovered",
-                })
-                resueltos += 1
-                log(f"resuelto: {snap.id}")
+                upd, nota = decide_incidencia_ip(d, bool(ip_fuera), bool(ip_medidas),
+                                                 candidatas, correctas)
+                if upd:
+                    if upd.get("resolution"):
+                        upd = dict(upd, resolvedAt=firestore.SERVER_TIMESTAMP,
+                                   resolvedBy=hostname)
+                        resueltos += 1
+                    snap.reference.update(upd)
+                if nota:
+                    log(f"{snap.id}: {nota}")
                 continue
             if nid in culpables or (d.get("kind") == "egress_region" and culpables):
                 continue
