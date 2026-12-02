@@ -46,6 +46,14 @@ else
   ok "IPv6 bandera" "$(grep '^BASE_IPV6_POLICY_ENABLED=' /etc/default/base-nat)"
   ok "SMB bandera" "$(grep '^BASE_SMB_POLICY_ENABLED=' /etc/default/base-nat)"
   ok "pools salida: elementos vivo/fichero" "$( (nft list map ip nat egress_hel4; nft list map ip nat egress_fsn4) 2>/dev/null | grep -oE '[0-9.]+ : [0-9.]+' | wc -l)/$(grep -c '^add element' /etc/nftables.d/base-nat-egress-pools.nft 2>/dev/null || true)"
+  # IP dedicada MT: salto vivo Y en fichero (si no, un reinicio la apaga);
+  # los elementos NO se persisten a proposito (arrancan vacios hasta el sync).
+  ok "dedicada: salto vivo/fichero" "$(nft list chain ip nat postrouting 2>/dev/null | grep -c 'jump egress_dedicated')/$(grep -c 'jump egress_dedicated' /etc/nftables.conf)"
+  ok "dedicada: elementos vivos" "$( (nft list map ip nat egress_ded_hel4; nft list map ip nat egress_ded_fsn4) 2>/dev/null | grep -oE '[0-9.]+ : [0-9.]+' | wc -l)"
+  ded_cidrs="$(. /etc/default/base-nat 2>/dev/null; echo "${EGRESS_DEDICATED_CIDRS:-}")"; ded_bh=0; ded_n=0
+  for c in $ded_cidrs; do ded_n=$((ded_n+1)); ip -4 route show type blackhole "$c" | grep -q . && ded_bh=$((ded_bh+1)); done
+  ok "dedicada: rutas nulas (EGRESS_DEDICATED_CIDRS)" "$ded_bh/$ded_n"
+  ok "dedicada: FORCE_OFF" "$(grep -c '^EGRESS_DEDICATED_FORCE_OFF=1' /etc/default/base-nat)"
   ok "gre_peers en conf" "$(grep -c 'set gre_peers' /etc/nftables.conf)/1"
   ok "forward de tuneles en conf" "$(grep -c 'tun-\*' /etc/nftables.conf)/3"
   ok "tuneles arriba" "$(ip -br link show type ip6gre | grep -c 'tun-[fh]p.*UP')/4"

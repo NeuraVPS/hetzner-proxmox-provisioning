@@ -30,6 +30,9 @@ Commands:
       server's `egressIpv4` pair from Firestore and re-render the two pool maps
       (`ip nat egress_hel4` / `egress_fsn4`) in one atomic transaction. Touches
       nothing else. See egress_* below and NeuraVPS docs/EGRESS_IPV4_POOLS_ROLLOUT.md.
+      Also re-renders the dedicated maps (`egress_ded_hel4` / `egress_ded_fsn4`,
+      config/egressDedicated + `servers.egressDedicatedIpv4`) and acks pending
+      releases. See docs/EGRESS_IPV4_DEDICADA.md.
 
   sync-base-nat.py sync nodes
       PVE proxy: full sync from Firestore "proxmox_nodes" (doc id -> field ip),
@@ -339,6 +342,8 @@ def _server_entry(
     egress_hel: str = "",
     egress_fsn: str = "",
     ipv6_enabled: bool = False,
+    ded_hel: str = "",
+    ded_fsn: str = "",
 ) -> dict:
     return {
         "ipv6": ipv6,
@@ -360,7 +365,19 @@ def _server_entry(
         # Vacío = sin par: la VM sale por la IP principal de la base, como hoy.
         "egressHel": str(egress_hel or ""),
         "egressFsn": str(egress_fsn or ""),
+        # IP dedicada MT (`servers.egressDedicatedIpv4`): manda sobre el par
+        # compartido. Vacío = sin dedicada.
+        "egressDedHel": str(ded_hel or ""),
+        "egressDedFsn": str(ded_fsn or ""),
     }
+
+
+def _ded_pair(doc: dict) -> tuple[str, str]:
+    """(hel, fsn) de `servers.egressDedicatedIpv4`, o ("", "")."""
+    a = doc.get("egressDedicatedIpv4") if isinstance(doc, dict) else None
+    if not isinstance(a, dict):
+        return "", ""
+    return str(a.get("hel") or "").strip(), str(a.get("fsn") or "").strip()
 
 
 def _egress_pair(doc: dict) -> tuple[str, str]:
@@ -604,6 +621,8 @@ def desired_from_state() -> dict[int, dict]:
             egress_hel=d.get("egressHel") or "",
             egress_fsn=d.get("egressFsn") or "",
             ipv6_enabled=d.get("ipv6Enabled") is True,
+            ded_hel=d.get("egressDedHel") or "",
+            ded_fsn=d.get("egressDedFsn") or "",
         )
     return out
 
@@ -646,6 +665,7 @@ def firestore_list_configured_servers() -> dict[int, dict]:
             continue
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
+        ded_hel, ded_fsn = _ded_pair(d)
         out[vmid] = _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -657,6 +677,8 @@ def firestore_list_configured_servers() -> dict[int, dict]:
             ipv4=d.get("ipv4") or "",
             egress_hel=egress_hel,
             egress_fsn=egress_fsn,
+            ded_hel=ded_hel,
+            ded_fsn=ded_fsn,
         )
     return out
 
@@ -684,6 +706,7 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
             return None
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
+        ded_hel, ded_fsn = _ded_pair(d)
         return _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -698,6 +721,8 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
             ipv4=d.get("ipv4") or "",
             egress_hel=egress_hel,
             egress_fsn=egress_fsn,
+            ded_hel=ded_hel,
+            ded_fsn=ded_fsn,
         )
     return None
 
@@ -1117,30 +1142,35 @@ def _egress_maps_exist() -> bool:
     return True
 
 
-def load_egress_config() -> dict | None:
-    """`config/egressPools` crudo. Firestore primero (y se cachea en disco);
+def _load_config_doc(doc_id: str, cache: Path) -> dict | None:
+    """`config/<doc_id>` crudo. Firestore primero (y se cachea en disco);
     si Firestore no contesta, la ultima copia buena. None = ausente."""
     try:
         if not ensure_firebase():
             raise RuntimeError("firebase no disponible")
-        snap = firestore.client().collection("config").document("egressPools").get()
+        snap = firestore.client().collection("config").document(doc_id).get()
         raw = (snap.to_dict() or {}) if snap.exists else None
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = EGRESS_CONFIG_CACHE.with_suffix(".tmp")
+            tmp = cache.with_suffix(".tmp")
             tmp.write_text(json.dumps({"config": raw}, default=str, sort_keys=True))
-            os.replace(tmp, EGRESS_CONFIG_CACHE)
+            os.replace(tmp, cache)
         except OSError as e:
-            logger.warning("egress: no pude cachear la config: %s", e)
+            logger.warning("egress: no pude cachear config/%s: %s", doc_id, e)
         return raw
     except Exception as e:  # pylint: disable=broad-except
         try:
-            cached = json.loads(EGRESS_CONFIG_CACHE.read_text()).get("config")
-            logger.warning("egress: Firestore no disponible (%s); uso la cache", e)
+            cached = json.loads(cache.read_text()).get("config")
+            logger.warning("egress: Firestore no disponible (%s); uso la cache de %s", e, doc_id)
             return cached
         except (OSError, ValueError):
-            logger.warning("egress: sin Firestore ni cache (%s); pools APAGADOS", e)
+            logger.warning("egress: sin Firestore ni cache (%s); config/%s APAGADA", e, doc_id)
             return None
+
+
+def load_egress_config() -> dict | None:
+    """`config/egressPools` crudo (ver _load_config_doc)."""
+    return _load_config_doc("egressPools", EGRESS_CONFIG_CACHE)
 
 
 def _egress_usable(raw_pool: dict) -> tuple[list, set] | None:
@@ -1305,15 +1335,21 @@ def reconcile_egress_pools(desired: dict[int, dict], raw) -> None:
 
 
 def sync_egress() -> None:
-    """Solo los pools: config + pares desde Firestore, sin tocar DNAT ni rutas."""
+    """Solo la salida IPv4 (pools compartidos + IP dedicada MT): config y pares
+    desde Firestore, sin tocar DNAT ni rutas."""
     raw = load_egress_config()
-    pares: dict[int, tuple[str, str, str]] | None = None
-    if isinstance(raw, dict) and raw.get("enabled") is True and not EGRESS_POOLS_FORCE_OFF:
+    ded_raw = load_dedicated_config() if _ded_maps_exist() else None
+    pools_on = isinstance(raw, dict) and raw.get("enabled") is True and not EGRESS_POOLS_FORCE_OFF
+    # La dedicada lee los espejos SIEMPRE que su config exista (aunque este
+    # apagada): una retirada tiene que verse para poder confirmarla (ack).
+    ded_on = isinstance(ded_raw, dict)
+    pares: dict[int, tuple[str, str, str, str, str]] | None = None
+    if pools_on or ded_on:
         if not ensure_firebase():
             logger.error("egress: Firebase requerido para leer los pares")
             sys.exit(1)
         pares = {}
-        cols = ["proxmoxId", "ipv4", "egressIpv4"]
+        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4"]
         for doc in firestore.client().collection("servers").select(cols).stream():
             d = doc.to_dict() or {}
             try:
@@ -1321,19 +1357,349 @@ def sync_egress() -> None:
             except (TypeError, ValueError):
                 continue
             hel, fsn = _egress_pair(d)
-            pares.setdefault(vmid, (str(d.get("ipv4") or ""), hel, fsn))
+            dhel, dfsn = _ded_pair(d)
+            pares.setdefault(vmid, (str(d.get("ipv4") or ""), hel, fsn, dhel, dfsn))
     with state_lock():
         desired = desired_from_state()
         if pares is not None:
             for vmid, ent in desired.items():
-                ipv4, hel, fsn = pares.get(vmid, (ent.get("ipv4", ""), "", ""))
-                ent["egressHel"], ent["egressFsn"] = hel, fsn
+                ipv4, hel, fsn, dhel, dfsn = pares.get(vmid, (ent.get("ipv4", ""), "", "", "", ""))
+                if pools_on:
+                    ent["egressHel"], ent["egressFsn"] = hel, fsn
+                if ded_on:
+                    ent["egressDedHel"], ent["egressDedFsn"] = dhel, dfsn
                 if ipv4 and not ent.get("ipv4"):
                     ent["ipv4"] = ipv4
         reconcile_egress_pools(desired, raw)
+        reconcile_egress_dedicated(desired, ded_raw, raw)
         if pares is not None:
             write_state(_state_payload(desired))
     logger.info("Egress sync done (%d servers in state)", len(desired))
+
+
+# --- IP dedicada MT (IPv4 de salida EXCLUSIVA por cliente) --------------------
+#
+# Un /25 failover por base (HEL en b1, FSN en b0) emparejados por indice como
+# los pools. Mapas `ip nat egress_ded_hel4` / `egress_ded_fsn4` y cadena
+# `egress_dedicated`, saltada en postrouting ANTES de `egress_pools` con el
+# mismo patron de 4 reglas (region por tunel de entrada + reserva cruzada; ver
+# persist-egress-dedicated-nft.py). Si nada casa, vuelve y siguen los pools y
+# la general: la VM sale por su par compartido.
+#
+# GARANTIA DURA (Ivan 02/12): nunca dos VMs con la misma IP dedicada a la vez.
+#  - Una IP que aparece en dos VMs del estado NO se aplica a ninguna (y se
+#    anota): las dos caen a su par compartido hasta que se aclare.
+#  - Al quitar o mover un elemento (priv -> pub) se borran las entradas de
+#    conntrack de ese par (`conntrack -D -s priv -q pub`): las sesiones viejas
+#    no siguen saliendo con la IP que ya es de otro.
+#  - Liberacion: la ranura `releasing` (egressDedicatedSlots) solo se libera
+#    cuando CADA base confirma (baseAck.<MAIN_IPV4 con guiones> = releaseId)
+#    que la IP no esta en sus mapas y que no queda conntrack con ella.
+#  - Los elementos NO se persisten en nftables.conf: tras un reinicio, los
+#    mapas dedicados arrancan vacios hasta el primer sync con Firestore (la VM
+#    sale un rato por su par compartido) en vez de cargar un mapa viejo.
+#
+# Rutas nulas: cada bloque dedicado de una config valida lleva `blackhole` en
+# ESTA base (las dos, como los pools: en la duena es lo que impide que un
+# paquete no solicitado rebote hacia el gateway; en la otra es inocuo). Nunca
+# se quitan solas. El arranque las repone con EGRESS_DEDICATED_CIDRS.
+#
+# Freno sin Firestore: EGRESS_DEDICATED_FORCE_OFF=1 en /etc/default/base-nat y
+# `sync-base-nat.py sync egress` (mapas dedicados vacios; los acks siguen).
+EGRESS_DED_MAPS = {"hel": "egress_ded_hel4", "fsn": "egress_ded_fsn4"}
+EGRESS_DED_CONFIG_CACHE = Path(
+    os.environ.get("EGRESS_DED_CONFIG_CACHE", str(STATE_DIR / "egress-dedicated.json"))
+)
+EGRESS_DEDICATED_FORCE_OFF = parse_bool_env("EGRESS_DEDICATED_FORCE_OFF", False)
+EGRESS_DED_SLOTS = "egressDedicatedSlots"
+
+
+def _ded_take_over(desired: dict[int, dict], vmid: int, hel: str, fsn: str) -> None:
+    """Quita `hel`/`fsn` de cualquier otra VM del estado local (rebind)."""
+    for other, ent in desired.items():
+        if other == vmid:
+            continue
+        if hel and ent.get("egressDedHel") == hel:
+            ent["egressDedHel"] = ""
+            logger.info("dedicada: %s pasa de vm %s a vm %s", hel, other, vmid)
+        if fsn and ent.get("egressDedFsn") == fsn:
+            ent["egressDedFsn"] = ""
+            logger.info("dedicada: %s pasa de vm %s a vm %s", fsn, other, vmid)
+
+
+def _ded_maps_exist() -> bool:
+    for nombre in EGRESS_DED_MAPS.values():
+        r = subprocess.run(
+            ["nft", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode != 0:
+            return False
+    return True
+
+
+def load_dedicated_config() -> dict | None:
+    """`config/egressDedicated` crudo (ver _load_config_doc)."""
+    return _load_config_doc("egressDedicated", EGRESS_DED_CONFIG_CACHE)
+
+
+def _pool_cidrs_lenient(raw) -> list:
+    out = []
+    pools = raw.get("pools") if isinstance(raw, dict) else None
+    if not isinstance(pools, dict):
+        return out
+    for r in EGRESS_REGIONS:
+        p = pools.get(r)
+        for c in (p.get("cidrs") or []) if isinstance(p, dict) else []:
+            try:
+                out.append(ipaddress.IPv4Network(str(c).strip(), strict=False))
+            except ValueError:
+                continue
+    return out
+
+
+def dedicated_plan(desired: dict[int, dict], raw, pools_raw,
+                   main_ipv4: str) -> tuple[dict[str, dict[str, str]], list[str], list[str]]:
+    """Puro. ({region: {ipv4 privada: ipv4 dedicada}}, notas, bloques validos).
+
+    Los bloques se devuelven con la config valida aunque este apagada (rutas
+    nulas). Ante cualquier duda de la config: mapas vacios."""
+    vacio: dict[str, dict[str, str]] = {r: {} for r in EGRESS_REGIONS}
+    if not isinstance(raw, dict):
+        return vacio, ["config/egressDedicated ausente: dedicada apagada"], []
+    pools_raw_d = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+    pools = {r: _egress_usable(pools_raw_d.get(r)) for r in EGRESS_REGIONS}
+    if any(p is None for p in pools.values()):
+        return vacio, ["config/egressDedicated INVALIDA: dedicada apagada"], []
+    for a in pools["hel"][0]:
+        for b in pools["fsn"][0]:
+            if a.overlaps(b):
+                return vacio, ["bloques dedicados hel y fsn solapados: dedicada apagada"], []
+    compartidos = _pool_cidrs_lenient(pools_raw)
+    for r in EGRESS_REGIONS:
+        for net in pools[r][0]:
+            if any(net.overlaps(c) for c in compartidos):
+                return vacio, [f"bloque dedicado {net} solapa con un pool compartido: dedicada apagada"], []
+    cidrs = [str(n) for r in EGRESS_REGIONS for n in pools[r][0]]
+    if EGRESS_DEDICATED_FORCE_OFF:
+        return vacio, ["EGRESS_DEDICATED_FORCE_OFF=1: dedicada apagada en esta base"], cidrs
+    if raw.get("enabled") is not True:
+        return vacio, ["enabled != true: dedicada apagada"], cidrs
+    try:
+        canary = {int(v) for v in (raw.get("canaryVmids") or [])}
+    except (TypeError, ValueError):
+        return vacio, ["canaryVmids ilegible: dedicada apagada"], cidrs
+    fleet = raw.get("fleetWide") is True
+    try:
+        main = str(ipaddress.IPv4Address(main_ipv4))
+    except ValueError:
+        return vacio, [f"MAIN_IPV4 {main_ipv4!r} ilegible: ningun bloque dedicado"], cidrs
+    propios = [r for r in EGRESS_REGIONS if pools_raw_d[r].get("activeServerIp") == main]
+    notas = [f"bloques dedicados enrutados a esta base ({main}): {propios or 'ninguno'}"]
+    if not propios:
+        return vacio, notas, cidrs
+    try:
+        vm_net = ipaddress.IPv4Network(VM_V4_PREFIX)
+    except ValueError:
+        return vacio, notas + [f"VM_V4_PREFIX {VM_V4_PREFIX!r} ilegible: dedicada apagada"], cidrs
+    candidatos: dict[str, dict[str, list[str]]] = {r: {} for r in EGRESS_REGIONS}
+    privs: dict[str, set] = {r: set() for r in EGRESS_REGIONS}
+    fuera = 0
+    for vmid in sorted(desired):
+        if not fleet and vmid not in canary:
+            continue
+        ent = desired[vmid]
+        try:
+            priv = str(ipaddress.IPv4Address(str(ent.get("ipv4") or "").strip()))
+        except ValueError:
+            continue
+        if ipaddress.IPv4Address(priv) not in vm_net:
+            continue
+        for r in propios:
+            pub = str(ent.get("egressDedHel" if r == "hel" else "egressDedFsn") or "").strip()
+            if not pub:
+                continue
+            if pub not in pools[r][1]:
+                fuera += 1
+                continue
+            if priv in privs[r]:
+                notas.append(f"{priv} repetida (vm {vmid}); me quedo con la primera")
+                continue
+            privs[r].add(priv)
+            candidatos[r].setdefault(pub, []).append(priv)
+    plan = {r: {} for r in EGRESS_REGIONS}
+    for r in EGRESS_REGIONS:
+        for pub, lista in candidatos[r].items():
+            if len(lista) > 1:
+                notas.append(f"IP dedicada {pub} en {len(lista)} VMs ({', '.join(lista)}): "
+                             "NO se aplica a ninguna")
+                continue
+            plan[r][lista[0]] = pub
+    if fuera:
+        notas.append(f"{fuera} IP(s) dedicada(s) fuera de su bloque o excluida(s): ignoradas")
+    return plan, notas, cidrs
+
+
+def _nft_map_elements(nombre: str) -> dict[str, str]:
+    """Elementos vivos de un mapa ipv4 -> ipv4. {} si no se puede leer."""
+    r = subprocess.run(
+        ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        return {}
+    try:
+        datos = json.loads(r.stdout)
+    except ValueError:
+        return {}
+    out: dict[str, str] = {}
+    for obj in datos.get("nftables", []):
+        for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
+            if isinstance(elem, list) and len(elem) == 2 and all(isinstance(x, str) for x in elem):
+                out[elem[0]] = elem[1]
+    return out
+
+
+def _conntrack(args: list[str]) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["conntrack", *args], capture_output=True, text=True,
+                              check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("conntrack %s: %s", " ".join(args), e)
+        return None
+
+
+def _ded_flush_pair(priv: str, pub: str) -> bool:
+    """Borra las sesiones de `priv` que salen con `pub`. rc 1 = no habia."""
+    r = _conntrack(["-D", "-s", priv, "-q", pub])
+    return r is not None and r.returncode in (0, 1)
+
+
+def _ded_ip_clean(pub: str) -> bool:
+    """Borra TODA sesion con `pub` como origen SNAT y comprueba que no queda
+    ninguna. False si conntrack no esta o no se puede comprobar."""
+    r = _conntrack(["-D", "-q", pub])
+    if r is None or r.returncode not in (0, 1):
+        return False
+    r = _conntrack(["-L", "-q", pub])
+    if r is None or r.returncode not in (0, 1):
+        return False
+    return not any(line.strip() for line in (r.stdout or "").splitlines())
+
+
+def _ded_ack_releases(vivos: dict[str, dict[str, str]]) -> int:
+    """Confirma las liberaciones pendientes que ESTA base ya cumple."""
+    if not ensure_firebase():
+        return 0
+    try:
+        main = str(ipaddress.IPv4Address(MAIN_IPV4))
+    except ValueError:
+        logger.warning("dedicada: MAIN_IPV4 ilegible, no confirmo liberaciones")
+        return 0
+    key = main.replace(".", "-")
+    try:
+        db = firestore.client()
+        coll = db.collection(EGRESS_DED_SLOTS)
+        if FIELD_FILTER_AVAILABLE:
+            q = coll.where(filter=FieldFilter("state", "==", "releasing"))
+        else:
+            q = coll.where("state", "==", "releasing")
+        pendientes = list(q.stream())
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer las liberaciones pendientes (sin acks): %s", e)
+        return 0
+    en_mapa = {pub for m in vivos.values() for pub in m.values()}
+    hechos = 0
+    for snap in pendientes:
+        d = snap.to_dict() or {}
+        rid = d.get("releaseId")
+        if not rid:
+            continue
+        previo = (d.get("baseAck") or {}).get(key)
+        if isinstance(previo, dict) and previo.get("releaseId") == rid:
+            continue
+        ips = [str(d.get(k) or "") for k in ("hel", "fsn")]
+        if not all(ips):
+            continue
+        if any(ip in en_mapa for ip in ips):
+            logger.error("dedicada: ranura %s releasing pero %s sigue en un mapa de esta base; "
+                         "NO confirmo", snap.id, [ip for ip in ips if ip in en_mapa])
+            continue
+        if not all(_ded_ip_clean(ip) for ip in ips):
+            logger.warning("dedicada: ranura %s: conntrack no limpia/comprobable; NO confirmo", snap.id)
+            continue
+        ref = snap.reference
+
+        @firestore.transactional
+        def confirma(txn, ref=ref, rid=rid):
+            cur = ref.get(transaction=txn)
+            c = (cur.to_dict() or {}) if cur.exists else {}
+            if c.get("state") != "releasing" or c.get("releaseId") != rid:
+                return False
+            path = firestore.FieldPath("baseAck", key).to_api_repr()
+            txn.update(ref, {path: {"releaseId": rid, "at": firestore.SERVER_TIMESTAMP,
+                                    "host": os.uname().nodename}})
+            return True
+
+        try:
+            if confirma(db.transaction()):
+                hechos += 1
+                logger.info("dedicada: liberacion de la ranura %s (%s) confirmada por %s",
+                            snap.id, "/".join(ips), main)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("dedicada: no pude confirmar la ranura %s: %s", snap.id, e)
+    return hechos
+
+
+def _ensure_blackholes(cidrs: list[str]) -> None:
+    for c in cidrs:
+        r = subprocess.run(["ip", "-4", "route", "replace", "blackhole", c, "proto", "static"],
+                           capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            logger.warning("dedicada: no pude poner la ruta nula de %s: %s", c, r.stderr.strip())
+
+
+def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
+    if not _ded_maps_exist():
+        logger.debug("dedicada: mapas no declarados en nftables; omito")
+        return
+    if callable(raw):
+        raw = raw()
+    if callable(pools_raw):
+        pools_raw = pools_raw()
+    plan, notas, cidrs = dedicated_plan(desired, raw, pools_raw, MAIN_IPV4)
+    _ensure_blackholes(cidrs)
+    antes = {r: _nft_map_elements(m) for r, m in EGRESS_DED_MAPS.items()}
+    lineas = [f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}" for m in EGRESS_DED_MAPS.values()]
+    lineas += [
+        f"add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} {{ {priv} : {pub} }}"
+        for r in EGRESS_REGIONS for priv, pub in sorted(plan[r].items())
+    ]
+    _apply_nft_transaction(lineas)
+    cortadas = 0
+    for r in EGRESS_REGIONS:
+        for priv, pub in antes[r].items():
+            if plan[r].get(priv) != pub:
+                cortadas += 1
+                if not _ded_flush_pair(priv, pub):
+                    logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
+    vivos = {r: _nft_map_elements(m) for r, m in EGRESS_DED_MAPS.items()}
+    acks = 0
+    if isinstance(raw, dict) or any(antes.values()):
+        acks = _ded_ack_releases(vivos)
+    logger.info("dedicada reconcile: hel=%d fsn=%d, %d par(es) retirados (conntrack), "
+                "%d liberacion(es) confirmada(s) | %s",
+                len(plan["hel"]), len(plan["fsn"]), cortadas, acks, "; ".join(notas))
+
+
+def reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
+    """Repuebla los dos mapas dedicados en UNA transaccion, retira conntrack y
+    confirma liberaciones. Nunca rompe el sync que la llama: un fallo deja los
+    mapas como estaban (transaccion atomica) y sin confirmar nada."""
+    try:
+        _reconcile_egress_dedicated(desired, raw, pools_raw)
+    except (Exception, SystemExit) as e:  # pylint: disable=broad-except
+        logger.error("dedicada: reconcile fallido (sin acks; la transaccion nft es atomica): %r", e)
 
 
 def _state_payload(desired: dict[int, dict]) -> dict:
@@ -1353,6 +1719,8 @@ def _state_payload(desired: dict[int, dict]) -> dict:
             "ipv4": desired[k].get("ipv4", ""),
             "egressHel": desired[k].get("egressHel", ""),
             "egressFsn": desired[k].get("egressFsn", ""),
+            "egressDedHel": desired[k].get("egressDedHel", ""),
+            "egressDedFsn": desired[k].get("egressDedFsn", ""),
         }
         for k in sorted(desired.keys())
     }
@@ -1440,6 +1808,7 @@ def sync_full():
         reconcile_vm_routes(desired)
         reconcile_sin_internet(desired)
         reconcile_egress_pools(desired, egress_cfg)
+        reconcile_egress_dedicated(desired, load_dedicated_config, egress_cfg)
         reconcile_base_ipv6_policy(desired)
         write_state(_state_payload(desired))
         # Persist the NAT state before optional SMB processing: an SMB read
@@ -1519,6 +1888,8 @@ def sync_single_vmid(
                 # Mismo criterio para el par de salida: esta via no lo trae.
                 egress_hel = str((existing or {}).get("egressHel") or "")
                 egress_fsn = str((existing or {}).get("egressFsn") or "")
+                ded_hel = str((existing or {}).get("egressDedHel") or "")
+                ded_fsn = str((existing or {}).get("egressDedFsn") or "")
             else:
                 rdp_flag = bool(server.get("rdp", True))
                 samba_flag = bool(server.get("samba", True))
@@ -1528,6 +1899,14 @@ def sync_single_vmid(
                 ipv4_flag = str(server.get("ipv4") or "")
                 egress_hel = str(server.get("egressHel") or "")
                 egress_fsn = str(server.get("egressFsn") or "")
+                ded_hel = str(server.get("egressDedHel") or "")
+                ded_fsn = str(server.get("egressDedFsn") or "")
+                # Firestore es la verdad de la IP dedicada y garantiza una
+                # sola VM por IP (espejo movido en una transaccion). Otra VM
+                # que en el estado local aun la tenga es un rebind cuya VM
+                # vieja no se ha resincronizado: se le quita YA, para que el
+                # mapa nunca la lleve en dos VMs.
+                _ded_take_over(desired, vmid, ded_hel, ded_fsn)
             desired[vmid] = _server_entry(
                 normalize_ipv6(server["ipv6"]),
                 rdp=rdp_flag,
@@ -1538,6 +1917,8 @@ def sync_single_vmid(
                 ipv4=ipv4_flag,
                 egress_hel=egress_hel,
                 egress_fsn=egress_fsn,
+                ded_hel=ded_hel,
+                ded_fsn=ded_fsn,
             )
         else:
             desired.pop(vmid, None)
@@ -1578,6 +1959,12 @@ def sync_single_vmid(
                     if ipv6_override and (fresco.get("egressHel") or fresco.get("egressFsn")):
                         ent["egressHel"] = fresco.get("egressHel") or ""
                         ent["egressFsn"] = fresco.get("egressFsn") or ""
+                    if ipv6_override:
+                        # La dedicada se toma SIEMPRE de Firestore cuando se
+                        # ha leido (tambien vacia: una retirada debe verse).
+                        ent["egressDedHel"] = fresco.get("egressDedHel") or ""
+                        ent["egressDedFsn"] = fresco.get("egressDedFsn") or ""
+                        _ded_take_over(desired, vmid, ent["egressDedHel"], ent["egressDedFsn"])
             # Quien migra sabe mejor que Firestore dónde está la VM: el script
             # de migración llama aquí ANTES de escribir el `nodeId` nuevo, y
             # releerlo dejaba la ruta en el túnel del nodo viejo (VM 243,
@@ -1589,6 +1976,7 @@ def sync_single_vmid(
         reconcile_vm_routes(desired)
         reconcile_sin_internet(desired)
         reconcile_egress_pools(desired, load_egress_config)
+        reconcile_egress_dedicated(desired, load_dedicated_config, load_egress_config)
         reconcile_base_ipv6_policy(desired)
         write_state(_state_payload(desired))
     logger.info("Sync proxmoxId=%s done (desired=%d)", vmid, len(desired))

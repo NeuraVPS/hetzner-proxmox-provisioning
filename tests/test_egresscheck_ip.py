@@ -43,5 +43,43 @@ class IpDeSalida(unittest.TestCase):
         self.assertEqual(ec.veredicto_ip(None, PAR, "helsinki", pools), "sin_dato")
 
 
+    def test_dedicated_gate(self):
+        self.assertIsNone(ec.dedicada_activa(None))
+        self.assertIsNone(ec.dedicada_activa({"enabled": False}))
+        d = ec.dedicada_activa({"enabled": True, "canaryVmids": [7],
+                                "pools": {"hel": {"activeServerIp": "95.216.102.179"},
+                                          "fsn": {"activeServerIp": "116.202.118.221"}}})
+        self.assertEqual((d["fleet"], d["canary"], d["concedidos"]), (False, {7}, True))
+
+    def test_dedicated_verdicts_never_call_the_own_ip_foreign(self):
+        ded = {"hel": "198.18.0.5", "fsn": "198.18.0.133"}
+        v = ec.veredicto_ip_ded
+        self.assertEqual(v("198.18.0.5", ded, PAR, "helsinki"), "propia")
+        self.assertEqual(v("198.18.0.133", ded, PAR, "falkenstein"), "propia")
+        self.assertEqual(v("198.18.0.133", ded, PAR, "helsinki"), "del_par")
+        self.assertEqual(v("198.51.100.5", ded, PAR, "helsinki"), "compartida")
+        self.assertEqual(v("203.0.113.69", ded, PAR, "helsinki"), "compartida")
+        self.assertEqual(v("95.216.102.179", ded, PAR, "helsinki"), "general")
+        self.assertEqual(v("8.8.8.8", ded, PAR, "helsinki"), "ajena")
+        self.assertEqual(v(None, ded, PAR, "helsinki"), "sin_dato")
+        self.assertEqual(v("198.51.100.5", ded, {}, "helsinki"), "ajena")
+        # the old verdict (pools only) WOULD have called the dedicated IP foreign
+        pools = {"fleet": True, "canary": set(), "concedidos": True}
+        self.assertEqual(ec.veredicto_ip("198.18.0.5", PAR, "helsinki", pools), "ajena")
+
+    def test_dedicated_alerts(self):
+        on = {"concedidos": True}
+        off = {"concedidos": False}
+        pools_on = {"concedidos": True}
+        self.assertFalse(ec.alerta_ded("propia", on, None))
+        self.assertFalse(ec.alerta_ded("del_par", on, None))
+        self.assertTrue(ec.alerta_ded("compartida", on, None))
+        self.assertFalse(ec.alerta_ded("compartida", off, None))   # block revoked: fallback is legit
+        self.assertTrue(ec.alerta_ded("general", off, pools_on))
+        self.assertFalse(ec.alerta_ded("general", off, None))
+        self.assertTrue(ec.alerta_ded("ajena", off, None))
+        self.assertFalse(ec.alerta_ded("sin_dato", on, pools_on))
+
+
 if __name__ == "__main__":
     unittest.main()

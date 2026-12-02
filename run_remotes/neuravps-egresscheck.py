@@ -86,6 +86,20 @@ Las VMs canario se sondean SIEMPRE, ademas del muestreo. Se presenta UN doc por
 region (`EGRESSIP-<region>`, kind `egress_ip`). `config/egresscheck.verificarIpSalida`
 = false lo apaga.
 
+IP DEDICADA MT (config/egressDedicated, 2026-12)
+Una VM con `servers.egressDedicatedIpv4` activa (enabled y fleetWide o canario)
+sale por SU IP dedicada, por delante del par compartido:
+  propia     la dedicada de su region            -> bien
+  del_par    la dedicada de la otra region       -> bien (failover)
+  compartida una de su par compartido            -> bien mientras el bloque
+                                                    dedicado esta revocado; ALERTA
+                                                    si los dos bloques dedicados
+                                                    estan concedidos (la base no
+                                                    aplica la IP que el cliente paga)
+  general / ajena                                -> como arriba (general alerta si
+                                                    algun juego de bloques esta concedido)
+Sus canarios se sondean SIEMPRE, igual que los de los pools.
+
 Reparto: cada base sondea los nodos de SU region (b0=Falkenstein,
 b1=Helsinki). Que una base caida deje su region sin sondear no es un hueco:
 eso ya lo alerta el failover watchdog, y mucho antes.
@@ -539,6 +553,49 @@ def pools_activos(raw) -> dict | None:
     }
 
 
+def dedicada_activa(raw) -> dict | None:
+    """Lo minimo de `config/egressDedicated` para la sonda, o None si apagada."""
+    if not isinstance(raw, dict) or raw.get("enabled") is not True:
+        return None
+    pools = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+    try:
+        canary = {int(v) for v in (raw.get("canaryVmids") or [])}
+    except (TypeError, ValueError):
+        return None
+    return {
+        "fleet": raw.get("fleetWide") is True,
+        "canary": canary,
+        "concedidos": all((pools.get(r) or {}).get("activeServerIp") for r in ("hel", "fsn")),
+    }
+
+
+def veredicto_ip_ded(vista, ded: dict, par: dict, region: str) -> str:
+    """propia | del_par | compartida | general | ajena | sin_dato (VM con dedicada)."""
+    if not vista:
+        return "sin_dato"
+    r = REGION_POOL.get(region, "")
+    otra = "fsn" if r == "hel" else "hel"
+    if vista == ded.get(r):
+        return "propia"
+    if vista == ded.get(otra):
+        return "del_par"
+    if vista and vista in {(par or {}).get("hel"), (par or {}).get("fsn")}:
+        return "compartida"
+    if vista in BASES_IPV4:
+        return "general"
+    return "ajena"
+
+
+def alerta_ded(v: str, ded_cfg: dict, pools: dict | None) -> bool:
+    if v == "ajena":
+        return True
+    if v == "compartida":
+        return bool(ded_cfg["concedidos"])
+    if v == "general":
+        return bool(ded_cfg["concedidos"] or (pools and pools["concedidos"]))
+    return False
+
+
 def veredicto_ip(vista, par: dict, region: str, pools: dict) -> str:
     """propia | del_par | general | ajena | sin_dato  (ver cabecera)."""
     if not vista:
@@ -627,13 +684,19 @@ def main() -> int:
     except ImportError:
         q = db.collection("servers").where("status", "==", "running")
     pools = None
+    ded_cfg = None
     if cfg.get("verificarIpSalida", True) is not False:
         snap_pools = db.collection("config").document("egressPools").get()
         pools = pools_activos(snap_pools.to_dict() if snap_pools.exists else None)
+        snap_ded = db.collection("config").document("egressDedicated").get()
+        ded_cfg = dedicada_activa(snap_ded.to_dict() if snap_ded.exists else None)
     pares = {}
+    dedicadas = {}
+    pares_todos = {}
     por_nodo_cands = {}
     for snap in q.select(["proxmoxId", "nodeId", "maintenance",
-                          "provisioningStatus", "reinstalling", "egressIpv4"]).stream():
+                          "provisioningStatus", "reinstalling", "egressIpv4",
+                          "egressDedicatedIpv4"]).stream():
         d = snap.to_dict() or {}
         nid = d.get("nodeId")
         if nid not in nodos or d.get("maintenance") or d.get("reinstalling") is True:
@@ -650,6 +713,12 @@ def main() -> int:
         if pools and isinstance(par, dict) and par.get("hel") and par.get("fsn") \
                 and (pools["fleet"] or vmid_c in pools["canary"]):
             pares[vmid_c] = {"hel": par["hel"], "fsn": par["fsn"]}
+        if isinstance(par, dict):
+            pares_todos[vmid_c] = {"hel": par.get("hel"), "fsn": par.get("fsn")}
+        ded = d.get("egressDedicatedIpv4")
+        if ded_cfg and isinstance(ded, dict) and ded.get("hel") and ded.get("fsn") \
+                and (ded_cfg["fleet"] or vmid_c in ded_cfg["canary"]):
+            dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
 
     # --- muestreo rotatorio -------------------------------------------------
     # Determinista dentro de la pasada (mismo nodo -> mismo orden) pero girando
@@ -671,6 +740,8 @@ def main() -> int:
         # los que dicen si el cambio de IP de salida funciona.
         if pools and not pools["fleet"]:
             elegidas += [v for v in vms if v in pools["canary"] and v not in elegidas]
+        if ded_cfg and not ded_cfg["fleet"]:
+            elegidas += [v for v in vms if v in ded_cfg["canary"] and v not in elegidas]
         for v in elegidas:
             trabajos.append((nid, v))
 
@@ -835,23 +906,39 @@ def main() -> int:
     # --- IP de salida: pools por VM ----------------------------------------
     ip_fuera = []
     ip_medidas = 0
-    if pools:
-        cuenta = {"propia": 0, "del_par": 0, "general": 0, "ajena": 0, "sin_dato": 0}
+    cuenta = {"propia": 0, "del_par": 0, "general": 0, "ajena": 0, "sin_dato": 0}
+    if pools or ded_cfg:
+        cuenta_ded = {"propia": 0, "del_par": 0, "compartida": 0, "general": 0, "ajena": 0,
+                      "sin_dato": 0}
         nodo_de = {v: n for n, v in trabajos}
-        for vmid, par in pares.items():
+        # Una VM con IP dedicada activa se juzga SOLO contra su dedicada (con
+        # su par compartido como reserva legitima); el resto, como siempre.
+        for vmid, dpar in dedicadas.items():
             if vmid not in ips_vistas:
+                continue
+            par = pares_todos.get(vmid) or {}
+            v = veredicto_ip_ded(ips_vistas[vmid], dpar, par, region)
+            cuenta_ded[v] += 1
+            if alerta_ded(v, ded_cfg, pools):
+                ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
+                                 "veredicto": f"dedicada:{v}", "hel": par.get("hel"),
+                                 "fsn": par.get("fsn"), "dedHel": dpar["hel"], "dedFsn": dpar["fsn"]})
+        for vmid, par in pares.items():
+            if vmid not in ips_vistas or vmid in dedicadas:
                 continue
             v = veredicto_ip(ips_vistas[vmid], par, region, pools)
             cuenta[v] += 1
             if v == "ajena" or (v == "general" and pools["concedidos"]):
                 ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
                                  "veredicto": v, "hel": par["hel"], "fsn": par["fsn"]})
-        ip_medidas = sum(cuenta[k] for k in ("propia", "del_par", "general", "ajena"))
-        log(f"ip de salida: {cuenta} (con pool activo y medidas: {ip_medidas})")
+        ip_medidas = (sum(cuenta[k] for k in ("propia", "del_par", "general", "ajena"))
+                      + sum(v for k, v in cuenta_ded.items() if k != "sin_dato"))
+        log(f"ip de salida: {cuenta} dedicada: {cuenta_ded} (medidas: {ip_medidas})")
         if ip_fuera:
             presenta(f"EGRESSIP-{region}", {
                 "kind": "egress_ip", "vmsFuera": ip_fuera[:30], "vmsConPool": ip_medidas,
-                "correctas": cuenta["propia"], "delPar": cuenta["del_par"],
+                "correctas": cuenta["propia"] + cuenta_ded["propia"],
+                "delPar": cuenta["del_par"] + cuenta_ded["del_par"],
             })
 
     # --- cerrar lo que ya se recupero ---------------------------------------
