@@ -48,7 +48,7 @@ def sbn(tmp_path, monkeypatch):
     mod.EGRESS_CONFIG_CACHE = tmp_path / "egress-pools.json"
     mod.EGRESS_DED_CONFIG_CACHE = tmp_path / "egress-dedicated.json"
     mod.EGRESS_DED_BLACKHOLES_FILE = tmp_path / "egress-dedicated-blackholes.json"
-    mod._DED_PENDING.update(flush=[], acks=None)
+    mod._DED_PENDING.update(flush=[], acks=None, applied=None)
 
     def fake_tunnels(node_id):
         alias = mod.node_short_alias(str(node_id or ""))
@@ -139,9 +139,10 @@ def test_invalid_or_overlapping_config_is_off_with_no_blackholes(sbn, mutate):
 def test_duplicate_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.2", "198.51.100.1", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
-    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
-    assert any("198.51.100.1 en 2 VMs" in n for n in notes)
+    plan, notes, cidrs = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    # Codex r2 #9: an incoherence empties BOTH maps (vm3 too), blackholes stay
+    assert plan == {"hel": {}, "fsn": {}} and cidrs == [DED_HEL, DED_FSN]
+    assert any("INCOHERENCIA" in n and "198.51.100.1 en 2 VMs" in n for n in notes)
 
 
 def test_outside_block_masked_and_shared_pool_ip_are_ignored(sbn):
@@ -151,8 +152,12 @@ def test_outside_block_masked_and_shared_pool_ip_are_ignored(sbn):
     r["pools"]["hel"]["exclude"] = ["198.51.100.9"]
     d[5] = sbn._server_entry("2a01::5", ipv4="10.64.0.5", ded_hel="198.51.100.9", node_id=NODE)
     plan, notes, _ = sbn.dedicated_plan(d, r, pools(), MAIN, L(d))
-    assert plan["hel"] == {}
-    assert any("4 IP(s) dedicada(s) fuera" in n for n in notes)
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "fuera del bloque" in n for n in notes)
+    # one good VM next to one IP outside its block: still both maps empty
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm3=("10.64.0.3", "198.51.100.200", ""))
+    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    assert plan == {"hel": {}, "fsn": {}}
 
 
 def test_state_roundtrip_and_take_over(sbn):
@@ -270,6 +275,8 @@ def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch
             return _Proc(0)
         if cmd[:3] == ["nft", "-j", "list"]:
             return _Proc(0, _nft_json(live[cmd[-1]].items()))
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static \nblackhole {DED_FSN} proto static \n")
         if cmd[:2] == ["nft", "-f"]:
             new = {"egress_ded_hel4": {}, "egress_ded_fsn4": {}}
             for line in kw["input"].splitlines():
@@ -385,7 +392,9 @@ def test_ack_only_when_ip_absent_from_maps_state_and_conntrack(sbn, monkeypatch)
         ct.append(args)
         if args[0] == "-L" and args[-1] == "203.0.113.4":
             return _Proc(0, "tcp 6 300 ESTABLISHED src=10.64.0.4 ...\n")
-        return _Proc(1)
+        if args[0] == "-L":
+            return _Proc(0, "", "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been shown.\n")
+        return _Proc(1)                       # -D with nothing to delete
     monkeypatch.setattr(sbn, "_conntrack", fake_ct)
     # 198.51.100.2 still in a live map; 203.0.113.6 still in the (sanitized) local state
     assert sbn._ded_ack_releases({"198.51.100.2", "203.0.113.6"}, slots, FAR) == 1
@@ -394,6 +403,38 @@ def test_ack_only_when_ip_absent_from_maps_state_and_conntrack(sbn, monkeypatch)
     assert ["-D", "-q", "198.51.100.2"] not in ct and ["-D", "-q", "198.51.100.3"] not in ct
     assert ["-D", "-q", "198.51.100.6"] not in ct
     assert ["-L", "-q", "203.0.113.4"] in ct
+
+
+def test_ack_refused_when_the_conntrack_listing_fails(sbn, monkeypatch):
+    """Codex r2 #2, the exact real result of `conntrack -L` without
+    CAP_NET_ADMIN (1.4.9): rc 1, empty stdout, the error on stderr."""
+    slots = {"1": {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1", "fsn": "203.0.113.1"}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+
+    def ct(args):
+        if args[0] == "-L":
+            return _Proc(1, "", "conntrack v1.4.9 (conntrack-tools): Operation not permitted\n")
+        return _Proc(1)
+    monkeypatch.setattr(sbn, "_conntrack", ct)
+    assert sbn._ded_ip_clean("198.51.100.1") is False
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 0 and fs.updates == []
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: _Proc(0) if a[0] == "-L" else _Proc(1))
+    assert sbn._ded_ip_clean("198.51.100.1") is True
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: _Proc(2) if a[0] == "-D" else _Proc(0))
+    assert sbn._ded_ip_clean("198.51.100.1") is False        # -D itself failed
+
+
+def test_handover_is_acked_like_a_release(sbn, monkeypatch):
+    key = MAIN.replace(".", "-")
+    slots = {"1": {"state": "handover", "releaseId": "h1", "hel": "198.51.100.1", "fsn": "203.0.113.1",
+                   "serverId": "sB", "vmid": 9, "handoverFrom": {"serverId": "sA", "vmid": 1}}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: _Proc(0) if a[0] == "-L" else _Proc(1))
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 1
+    assert fs.updates[0][0] == "1" and fs.updates[0][1][f"baseAck.`{key}`"]["releaseId"] == "h1"
+    # still mapped on this base (old instance not yet removed): no ack
+    fs.updates.clear()
+    assert sbn._ded_ack_releases({"198.51.100.1"}, slots, FAR) == 0 and fs.updates == []
 
 
 def test_ack_refused_without_conntrack_binary(sbn, monkeypatch):
@@ -706,8 +747,8 @@ def test_duplicate_private_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.1", "198.51.100.2", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
     plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
-    assert any("privada 10.64.0.1" in n for n in notes)
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "privada 10.64.0.1" in n for n in notes)
 
 
 @pytest.mark.parametrize("ip", [MAIN, "198.51.100.77"])
@@ -944,3 +985,196 @@ def test_ack_field_path_without_firebase_fieldpath(sbn, monkeypatch):
     assert sbn._ack_field_path("116-202-118-221") == "baseAck.`116-202-118-221`"
     with pytest.raises(ValueError):
         sbn._ack_field_path("x`y")
+
+
+# --- Codex infra review round 2 (02/12) ---------------------------------------
+
+def test_private_ip_that_is_not_the_vmid_one_is_an_incoherence(sbn):
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.7", "198.51.100.2", ""))
+    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "vm 2" in n and "10.64.0.2" in n for n in notes)
+
+
+def _vivos(*entries):
+    """entries: (region, priv, pub) -> {region: {(priv, tun): pub}} over both tunnels."""
+    out = {"hel": {}, "fsn": {}}
+    for r, priv, pub in entries:
+        for t in TUNS:
+            out[r][(priv, t)] = pub
+    return out
+
+
+def test_applied_plan_requires_every_region_this_base_owns(sbn):
+    key = MAIN.replace(".", "-")
+    ledger = {"1": {"state": "assigned", "bindingId": "b1", "vmid": 1, "hel": "198.51.100.1", "fsn": "203.0.113.1"},
+              "2": {"state": "assigned", "bindingId": "b2", "vmid": 2, "hel": "198.51.100.2", "fsn": "203.0.113.2",
+                    "applied": {key: "b2"}},
+              "3": {"state": "handover", "bindingId": None, "vmid": 3, "hel": "198.51.100.3", "fsn": "203.0.113.3"},
+              "4": {"state": "assigned", "vmid": 4, "hel": "198.51.100.4", "fsn": "203.0.113.4"},   # legacy
+              "5": {"state": "assigned", "bindingId": "b5", "vmid": 5, "hel": "198.51.100.5", "fsn": "203.0.113.5"}}
+    vivos = _vivos(("hel", "10.64.0.1", "198.51.100.1"), ("hel", "10.64.0.5", "198.51.100.99"))
+    items = sbn.ded_applied_plan(ledger, vivos, ded(), MAIN)       # b1 owns HEL only
+    assert items == [("1", "b1", True, None), ("2", "b2", False, "b2"), ("5", "b5", False, None)]
+    # a base owning BOTH blocks needs both maps
+    r = ded()
+    r["pools"]["fsn"]["activeServerIp"] = MAIN
+    assert sbn.ded_applied_plan(ledger, vivos, r, MAIN)[0] == ("1", "b1", False, None)
+    both = _vivos(("hel", "10.64.0.1", "198.51.100.1"), ("fsn", "10.64.0.1", "203.0.113.1"))
+    assert sbn.ded_applied_plan(ledger, both, r, MAIN)[0] == ("1", "b1", True, None)
+    # a base that owns nothing never claims anything
+    assert all(not ok for _, _, ok, _ in sbn.ded_applied_plan(ledger, vivos, ded(), "192.0.2.250"))
+
+
+def test_applied_ack_written_only_on_change_and_rechecks_the_binding(sbn, monkeypatch):
+    key = MAIN.replace(".", "-")
+    slots = {"1": {"state": "assigned", "bindingId": "b1"},
+             "2": {"state": "assigned", "bindingId": "b2", "applied": {key: "b2"}},
+             "3": {"state": "assigned", "bindingId": "b3-new"},
+             "4": {"state": "assigned", "bindingId": "b4", "applied": {key: "b4"}}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    items = [("1", "b1", True, None),        # newly applied -> write
+             ("2", "b2", True, "b2"),        # already acked -> nothing
+             ("3", "b3-old", True, None),    # binding changed meanwhile -> transaction refuses
+             ("4", "b4", False, "b4")]       # no longer applied -> delete
+    assert sbn._ded_write_applied(items, FAR) == 2
+    path = f"applied.`{key}`"
+    assert fs.updates[0] == ("1", {path: "b1"})
+    assert fs.updates[1][0] == "4" and fs.updates[1][1][path] is sbn._delete_field()
+    fs.updates.clear()
+    assert sbn._ded_write_applied([("1", "b1", True, "b1")], FAR) == 0 and fs.updates == []
+    assert sbn._ded_write_applied([("1", "b1", True, None)], 0.0) == 0 and fs.updates == []   # budget
+
+
+def test_reconcile_prepares_applied_acks_from_the_live_map(sbn, monkeypatch):
+    live = {"egress_ded_hel4": {}, "egress_ded_fsn4": {}}
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["nft", "list"]:
+            return _Proc(0)
+        if cmd[:3] == ["nft", "-j", "list"]:
+            return _Proc(0, _nft_json(live[cmd[-1]].items()))
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static\nblackhole {DED_FSN} proto static\n")
+        if cmd[:2] == ["nft", "-f"]:
+            for line in kw["input"].splitlines():
+                if line.startswith("add element"):
+                    parts = line.split()
+                    live[parts[4]][(parts[6], parts[8].strip('"'))] = parts[10]
+            return _Proc(0)
+        return _Proc(0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = {k: dict(v, bindingId="bX") for k, v in L(d).items()}
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: ledger)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert sbn._DED_PENDING["applied"] == [("1", "bX", True, None)]
+    # from the cache: no applied acks at all
+    sbn._DED_PENDING.update(flush=[], acks=None, applied=None)
+    sbn.reconcile_egress_dedicated(d, sbn._FromCache(ded()), pools())
+    assert sbn._DED_PENDING["applied"] is None
+
+
+def test_missing_blackhole_means_no_dedicated_map(sbn, monkeypatch):
+    """Codex r2 #8: `ip route replace blackhole` fails for a block -> maps empty."""
+    applied = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["nft", "list"]:
+            return _Proc(0)
+        if cmd[:3] == ["nft", "-j", "list"]:
+            return _Proc(0, _nft_json([]))
+        if cmd[:4] == ["ip", "-4", "route", "replace"]:
+            return _Proc(2, "", "RTNETLINK answers: Operation not permitted") if cmd[5] == DED_FSN else _Proc(0)
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static\n")
+        if cmd[:2] == ["nft", "-f"]:
+            applied.append(kw["input"])
+            return _Proc(0)
+        return _Proc(0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert sbn._ensure_blackholes([DED_HEL, DED_FSN]) == [DED_FSN]
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""))
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: L(d))
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert applied and "add element" not in applied[-1] and "flush map" in applied[-1]
+    # unreadable route table: every block counts as missing
+    monkeypatch.setattr(sbn, "_blackholes_present", lambda: None)
+    assert sbn._ensure_blackholes([DED_HEL]) == [DED_HEL]
+    assert sbn._ensure_blackholes([]) == []
+
+
+def test_sync_egress_firestore_failure_empties_dedicated_maps_and_keeps_pools(sbn, monkeypatch):
+    """Codex r2 #7: the servers stream fails before the lock."""
+    class Broken(_ServersFS):
+        def stream(self):
+            if self.name == "servers":
+                raise RuntimeError("unavailable")
+            return super().stream()
+    seen = _sync_egress_world(sbn, monkeypatch, Broken({}), dict(pools(), enabled=True), ded())
+    closed = []
+    monkeypatch.setattr(sbn, "ded_fail_closed", lambda motivo: closed.append(motivo))
+    before = sbn.STATE_FILE.read_text()
+    with pytest.raises(SystemExit):
+        sbn.sync_egress()
+    assert closed and "servidores" in closed[0]
+    assert seen == {} and sbn.STATE_FILE.read_text() == before     # pools: untouched, as always
+    closed.clear()
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    with pytest.raises(SystemExit):
+        sbn.sync_egress()
+    assert closed and "Firebase" in closed[0]
+
+
+def test_ded_fail_closed_only_flushes_when_there_is_something(sbn, monkeypatch):
+    flushed = []
+    monkeypatch.setattr(sbn, "_ded_flush_maps_best_effort", lambda: flushed.append(1))
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {})
+    sbn.ded_fail_closed("x")
+    assert flushed == []
+    monkeypatch.setattr(sbn, "_nft_ded_elements",
+                        lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1"} if m.endswith("hel4") else {})
+    sbn.ded_fail_closed("x")
+    assert flushed == [1]
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: (_ for _ in ()).throw(RuntimeError("nft")))
+    sbn.ded_fail_closed("x")                                   # never raises
+
+
+def test_full_and_single_sync_fail_closed_on_firestore_errors(sbn, monkeypatch):
+    closed = []
+    monkeypatch.setattr(sbn, "ded_fail_closed", lambda motivo: closed.append(motivo))
+    monkeypatch.setattr(sbn, "firestore_list_configured_servers",
+                        lambda: (_ for _ in ()).throw(RuntimeError("down")))
+    with pytest.raises(RuntimeError):
+        sbn.sync_full()
+    assert closed and "completo" in closed[0]
+    closed.clear()
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    with pytest.raises(RuntimeError):
+        sbn.sync_single_vmid(5, None, False, server_loader=lambda: (_ for _ in ()).throw(RuntimeError("down")))
+    assert closed and "sync 5" in closed[0]
+
+
+def test_retiring_query_covers_handover(sbn, monkeypatch):
+    seen = {}
+
+    class Q:
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            seen["q"] = (f.field_path, f.op_string, f.value) if f is not None else a
+            return self
+
+        def stream(self):
+            return []
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, _):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    assert sbn._ded_ledger_releasing() == {}
+    q = seen["q"]
+    assert "in" in q and ["releasing", "handover"] in [list(x) if isinstance(x, (list, tuple)) else x for x in q]

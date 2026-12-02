@@ -36,13 +36,20 @@ Aquí solo va lo que toca a una base.
   - CIDRs públicos, sin solaparse entre regiones ni con `config/egressPools`.
   - Ningún bloque contiene `MAIN_IPV4`, `FAILOVER_IPV4`, la puerta de enlace ni las IPs de
     las bases o sus VIPs (`EGRESS_PROTECTED_IPV4S`).
-  - Cada IP dentro de su bloque y no excluida.
   - **El ledger se lee una vez por pasada.** Un par del estado solo entra si su ranura está
-    `assigned` con el mismo hel/fsn y el **mismo vmid**; los demás se borran del estado.
-  - **Una IP (pública o privada) en dos VMs no se aplica a ninguna.**
+    `assigned` con el mismo hel/fsn y el **mismo vmid**; los demás se borran del estado. Una
+    ranura en `handover` o `releasing` no se aplica a nadie.
+  - **Cualquier incoherencia vacía los DOS mapas, no solo el elemento** (desde la revisión
+    Codex r2, #9): una IP dedicada en dos VMs, una privada en dos VMs, una IP fuera de su
+    bloque o excluida, o una privada que no es la del vmid (`10.64.<vmid//256>.<vmid%256>`).
+    Si los datos se contradicen no hay forma fiable de saber qué elementos son buenos. El coste
+    es que todos los clientes con dedicada salen un rato por su par compartido, con
+    conectividad. La nota `INCOHERENCIA (…)` del log dice cuál.
   - Con config de la caché local, sin ledger o ante cualquier duda: mapas vacíos.
 - **Nada de entrada.** No hay ningún DNAT hacia las IPs dedicadas. La ruta nula
   (`ip -4 route … blackhole <cidr> proto static`) va en las dos bases, como con los pools.
+  Se **comprueba** tras ponerla (`ip -4 route show type blackhole`). Si falta la de algún
+  bloque, o la tabla no se puede leer, no se publica ningún mapa dedicado (#8).
   Las de un bloque que sale de la config se retiran (registro en
   `/var/lib/base-nat/egress-dedicated-blackholes.json`), salvo las de `EGRESS_*_CIDRS`.
   Un paquete no solicitado llega y muere en la base; las respuestas de las sesiones salientes
@@ -53,15 +60,61 @@ Aquí solo va lo que toca a una base.
   su IPv4 privada; no el estado local, así el `sync <vmid> del` de una migración no corta sesiones) (no por apagado,
   revocación ni por dejar de ser canaria), la base ejecuta `conntrack -D -s <privada> -q <dedicada>`.
   Lo hace **fuera de `state_lock`** (`ded_after_lock`), con un tope total de
-  `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1). Para confirmar una liberación ejecuta
-  `conntrack -D -q <ip>` y exige que `conntrack -L -q <ip>` salga vacío. Sin el binario
-  `conntrack` no confirma nada.
-- **Acks.** Fuera del lock, solo con config fresca de Firestore y ledger leído, en cada
-  `sync`, `sync <vmid>` y `sync egress`. La IP no puede estar ni en un mapa vivo ni en el estado. La
-  clave es `baseAck.<MAIN_IPV4 con guiones>`. Va en una transacción que vuelve a comprobar
-  `state == releasing` y el `releaseId`.
+  `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1). Para confirmar una retirada ejecuta
+  `conntrack -D -q <ip>`. Después exige que `conntrack -L -q <ip>` salga con **rc 0 y stdout
+  vacío**: un listado fallido (sin CAP_NET_ADMIN da rc 1, stdout vacío y el error en stderr) NO
+  confirma (#2). Medido en b0 con conntrack 1.4.8: sin sesiones da rc 0, stdout vacío y el
+  resumen en stderr. Sin el binario `conntrack` no confirma nada. Si el tope se agota, el par
+  pendiente se pierde, pero no pasa nada: la siguiente pasada limpia por dirección
+  (`-D -q <ip>`) antes de confirmar.
+- **Acks de retirada (`baseAck`).** Valen para `releasing` y para **`handover`**. En `handover`
+  la IP pasa a OTRA instancia (otro doc, o el mismo doc con otro proxmoxId) y nadie la recibe
+  hasta que las dos bases prueban que la anterior ya no la usa.
+  - Se escriben fuera del lock, solo con config fresca de Firestore y ledger leído, en cada
+    `sync`, `sync <vmid>` y `sync egress`.
+  - La IP no puede estar ni en un mapa vivo ni en el estado.
+  - La clave es `baseAck.<MAIN_IPV4 con guiones>`. Va en una transacción que vuelve a
+    comprobar el estado (`releasing`/`handover`) y el `releaseId`.
+- **Acuse de aplicación (`applied`).** Con config fresca y ledger, tras aplicar, la base lee
+  su mapa vivo y escribe `applied.<MAIN_IPV4 con guiones> = <bindingId>` en cada ranura
+  `assigned` cuya privada (la del vmid) lleva la IP de la ranura en TODOS los mapas de los que
+  esta base es dueña.
+  - Si deja de estar aplicada (apagado, FORCE_OFF, fuera del canario, revocada), la base borra
+    la clave que puso.
+  - Solo escribe cuando cambia algo, en una transacción que comprueba `state == assigned` y el
+    mismo `bindingId`.
+  - La app da la dedicada por activa cuando las dueñas de los dos bloques acusan el binding
+    vigente (functions: `binding_active`).
+- **Firestore caído en un sync que decide la dedicada** (#7): `sync egress` (lectura de
+  servidores o Firebase), `sync` completo y `sync <vmid>`. Los mapas dedicados se VACÍAN
+  (`ded_fail_closed`) en vez de quedarse con un estado viejo, que importa si un vmid se
+  reutiliza o se restaura mientras tanto.
+  - Los pools siguen su regla de siempre: abortar y conservar el estado.
+  - No se toca conntrack ni se confirma nada.
 - **Freno sin Firestore.** `EGRESS_DEDICATED_FORCE_OFF=1` en `/etc/default/base-nat` y luego
   `sync-base-nat.py sync egress`.
+
+## Coste de un sync (medido el 02/12, #14)
+
+Las medidas son de solo lectura con la librería de cada base (firebase_admin 7.5.0,
+google-cloud-firestore 2.29.0), sobre 1.944 servidores y 2 ranuras en el ledger. Los tiempos
+de los `sync egress` salen de su log.
+
+| | b0 | b1 |
+|---|---|---|
+| `servers` con proyección de 5 campos (`sync egress`, ANTES del lock) | 0,43 s | 0,70 s |
+| `servers` completo (`sync` completo, DENTRO del lock, como siempre) | 0,79 s | 1,52 s |
+| ledger completo (`egressDedicatedSlots`, dentro del lock) | 0,05 s | 0,12 s |
+| `sync egress` de punta a punta (log) | ~1,1 s | ~2,1 s |
+| lock retenido por `sync egress` (log: desde el reparto de pools hasta el fin) | ~0,1–0,2 s | ~0,15 s |
+
+- La segunda lectura del ledger (la que va dentro del lock) se mantiene a propósito: es la
+  que ordena las pasadas frente a un cambio de ranura. Con 126 ranuras se estima en
+  ≤0,2 s, porque son documentos pequeños.
+- Desde esta versión, `state_lock` anota en el log la espera y el tiempo retenido de cada
+  pasada que pase de 1 s (`state_lock: espera X s, retenido Y s (<orden>)`). `sync egress`
+  anota además su lectura previa al lock (`egress: lectura previa al lock: N servidores, M
+  ranuras, T s`).
 
 ## Migración de la estructura del 02/12 y marcha atrás
 
@@ -99,6 +152,21 @@ Cuando lleguen los bloques: `EGRESS_DEDICATED_CIDRS="<HEL>/25 <FSN>/25"` en
 ## Pruebas
 
 ```bash
-python3 base/snippets/test-egress-dedicated-netns.py      # paquetes reales, sin root
+python3 base/snippets/test-egress-dedicated-netns.py           # paquetes reales, sin root
+python3 base/snippets/test-egress-dedicated-handover-netns.py  # traspaso entre dos instancias, conntrack REAL
 functions/venv/bin/python -m pytest base/snippets/test_egress_dedicated_plan.py tests/test_egresscheck_ip.py -q
 ```
+
+`test-egress-dedicated-handover-netns.py` es la prueba que pidió la revisión Codex r2.
+- **Escenario:** A con una sesión TCP larga abierta por la dedicada, y traspaso a B. B no la
+  recibe en ninguno de estos casos:
+  - entre `reconcile` y la limpieza;
+  - si la limpieza falla;
+  - si se agota el tope (la siguiente pasada limpia por dirección);
+  - mientras la otra base no confirma.
+
+  Tras la promoción, B sale por la dedicada y se escribe `applied`.
+- **conntrack:** usa el binario real si existe y, si no, un shim sobre ctnetlink de pyroute2
+  (flujos reales del kernel en el namespace). Si no hay ninguno de los dos, sale con
+  SKIP + código 2, que no cuenta como aprobado. Para usar el shim:
+  `PYROUTE2_PYTHON=<python con pyroute2>`.

@@ -99,6 +99,20 @@ sale por SU IP dedicada, por delante del par compartido:
   general / ajena                                -> como arriba (general alerta si
                                                     algun juego de bloques esta concedido)
 Sus canarios se sondean SIEMPRE, igual que los de los pools.
+Desde la revision Codex r2 (02/12):
+- Se juzga por ENRUTADO REAL, no por booleanos: con el activeServerIp de cada bloque
+  y la MAIN_IPV4 de esta base. Si algun bloque dedicado pasa por esta base (el propio,
+  o el de la otra region como reserva cruzada), salir por el par compartido o por la
+  general es fallo. Si no pasa ninguno, el par compartido es la salida legitima.
+- Solo cuenta como dedicada lo que el ledger respalda: ranura `assigned`, mismo
+  servidor, vmid, pedido y par, y doc sin deletionStatus. Un destino de handover se
+  juzga como VM SIN dedicada: si sale por ella, alerta. Si esta base es duena y aun no
+  acuso `applied` del binding vigente, la VM esta «activandose» y no se juzga.
+- Giro de muestreo sobre horas desde epoch x vmsPorNodo: todo el nodo en
+  ceil(N/vmsPorNodo) horas, sin repetirse cada dia.
+- Una incidencia `EGRESSIP` solo se cierra cuando esta pasada REMIDE correctas a las
+  VMs afectadas que siguen encendidas. Esas VMs se sondean SIEMPRE mientras siga
+  abierta.
 
 Reparto: cada base sondea los nodos de SU region (b0=Falkenstein,
 b1=Helsinki). Que una base caida deje su region sin sondear no es un hueco:
@@ -562,12 +576,93 @@ def dedicada_activa(raw) -> dict | None:
         canary = {int(v) for v in (raw.get("canaryVmids") or [])}
     except (TypeError, ValueError):
         return None
+    activos = {r: (str((pools.get(r) or {}).get("activeServerIp") or "").strip() or None)
+               for r in ("hel", "fsn")}
     return {
         "fleet": raw.get("fleetWide") is True,
         "canary": canary,
-        # Por region: con un solo bloque concedido tambien se vigila esa region.
-        "concedidos": {r: bool((pools.get(r) or {}).get("activeServerIp")) for r in ("hel", "fsn")},
+        # A QUE base esta enrutado cada bloque (no un booleano: la sonda tiene
+        # que saber si la reserva cruzada pasa por la base que mide).
+        "activos": activos,
+        "concedidos": {r: bool(activos[r]) for r in ("hel", "fsn")},
     }
+
+
+def main_ipv4_local() -> str | None:
+    """IPv4 principal de ESTA base (MAIN_IPV4 de /etc/default/base-nat)."""
+    v = os.environ.get("MAIN_IPV4")
+    if not v:
+        try:
+            with open(os.environ.get("BASE_NAT_DEFAULTS", "/etc/default/base-nat")) as fh:
+                for linea in fh:
+                    linea = linea.strip()
+                    if linea.startswith("MAIN_IPV4="):
+                        v = linea.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            v = None
+    import ipaddress
+    try:
+        return str(ipaddress.IPv4Address(str(v or "").strip()))
+    except ValueError:
+        return None
+
+
+def esperado_ded(ded_cfg: dict, region: str, main: str | None) -> str | None:
+    """Que debe ver una VM de `region` cuya salida pasa por la base `main`:
+    "propia" si el bloque de su region esta enrutado a esta base, "del_par" si
+    solo lo esta el de la otra region (reserva cruzada), None si ninguno (sale
+    por su par compartido, legitimamente)."""
+    r = REGION_POOL.get(region, "")
+    otra = "fsn" if r == "hel" else "hel"
+    act = ded_cfg.get("activos") or {}
+    if main and act.get(r) == main:
+        return "propia"
+    if main and act.get(otra) == main:
+        return "del_par"
+    return None
+
+
+def estado_ded(slot, server_id: str, vmid: int, espejo, main: str | None, esperado: str | None) -> str | None:
+    """Si una VM con espejo debe juzgarse como dedicada: "activa", "activandose"
+    (ranura assigned pero ESTA base, que es duena, aun no acuso aplicar este
+    binding) o None (el ledger no la respalda: handover, liberacion, otro
+    servidor u otro vmid -> se juzga como una VM sin dedicada)."""
+    if not isinstance(slot, dict) or not isinstance(espejo, dict):
+        return None
+    if (slot.get("state") != "assigned" or slot.get("serverId") != server_id
+            or slot.get("orderId") != espejo.get("orderId") or slot.get("hel") != espejo.get("hel")
+            or slot.get("fsn") != espejo.get("fsn")):
+        return None
+    try:
+        if int(slot.get("vmid")) != int(vmid):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if esperado is not None and main:
+        applied = slot.get("applied") if isinstance(slot.get("applied"), dict) else {}
+        if not slot.get("bindingId") or applied.get(main.replace(".", "-")) != slot.get("bindingId"):
+            return "activandose"
+    return "activa"
+
+
+def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
+    """Muestreo rotatorio por nodo: cada hora avanza `por_nodo` posiciones, asi
+    que en ceil(len/por_nodo) horas se mide TODO el nodo, y el giro sigue de un
+    dia a otro (antes `hora del dia % len`: con 60 VMs y 2/nodo solo se veian
+    las posiciones 0-24, siempre las mismas; Codex r2 #10)."""
+    vms = sorted(vms)
+    if not vms:
+        return []
+    n = min(max(por_nodo, 1), len(vms))
+    off = (hora_epoch * n) % len(vms)
+    return [vms[(off + i) % len(vms)] for i in range(n)]
+
+
+def pendientes_de_cierre(afectadas, candidatas, correctas) -> set:
+    """VMs de una incidencia de IP que impiden cerrarla: las afectadas que
+    siguen siendo candidatas (encendidas en esta region) y que esta pasada NO
+    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A."""
+    return (set(afectadas) & set(candidatas)) - set(correctas)
 
 
 def bloques_dedicados(raw) -> list:
@@ -612,10 +707,23 @@ def veredicto_ip_ded(vista, ded: dict, par: dict, region: str) -> str:
     return "ajena"
 
 
-def alerta_ded(v: str, ded_cfg: dict, pools: dict | None, region: str = "") -> bool:
-    """Alerta para una VM CON dedicada medida desde la base de `region`."""
+def alerta_ded(v: str, ded_cfg: dict, pools: dict | None, region: str = "",
+               main: str | None = None) -> bool:
+    """Alerta para una VM CON dedicada activa medida desde la base `main` de
+    `region`. Con `main`, decide por enrutado real (esperado_ded): si algun
+    bloque dedicado pasa por esta base, salir por el par compartido o por la
+    general es un fallo (incluida la reserva cruzada); si ninguno pasa, el par
+    compartido es la salida legitima. Sin `main` (no se pudo leer), la regla
+    antigua por region."""
     if v == "ajena":
         return True
+    if main:
+        esp = esperado_ded(ded_cfg, region, main)
+        if v in ("propia", "del_par"):
+            return False
+        if esp is not None:
+            return v in ("compartida", "general")
+        return v == "general" and bool(pools and pools["concedidos"])
     concedida = bool((ded_cfg.get("concedidos") or {}).get(REGION_POOL.get(region, "")))
     if v == "compartida":
         return concedida
@@ -714,6 +822,8 @@ def main() -> int:
     pools = None
     ded_cfg = None
     bloques_ded = []
+    main_ip = main_ipv4_local()
+    ranuras = {}
     if cfg.get("verificarIpSalida", True) is not False:
         snap_pools = db.collection("config").document("egressPools").get()
         pools = pools_activos(snap_pools.to_dict() if snap_pools.exists else None)
@@ -721,13 +831,23 @@ def main() -> int:
         ded_raw = snap_ded.to_dict() if snap_ded.exists else None
         ded_cfg = dedicada_activa(ded_raw)
         bloques_ded = bloques_dedicados(ded_raw)
+        if ded_cfg:
+            # Ledger (<=126 ranuras por par de /25): solo se juzga como dedicada
+            # lo que el ledger respalda, igual que hacen las bases.
+            for s_snap in db.collection("egressDedicatedSlots").stream():
+                sd = s_snap.to_dict() or {}
+                if sd.get("state") == "assigned" and sd.get("serverId"):
+                    ranuras[str(sd["serverId"])] = sd
+            if not main_ip:
+                log("dedicada: MAIN_IPV4 de esta base ilegible; se juzga por region (regla antigua)")
     pares = {}
     dedicadas = {}
+    activandose = {}
     pares_todos = {}
     por_nodo_cands = {}
     for snap in q.select(["proxmoxId", "nodeId", "maintenance",
                           "provisioningStatus", "reinstalling", "egressIpv4",
-                          "egressDedicatedIpv4"]).stream():
+                          "egressDedicatedIpv4", "deletionStatus"]).stream():
         d = snap.to_dict() or {}
         nid = d.get("nodeId")
         if nid not in nodos or d.get("maintenance") or d.get("reinstalling") is True:
@@ -748,8 +868,14 @@ def main() -> int:
             pares_todos[vmid_c] = {"hel": par.get("hel"), "fsn": par.get("fsn")}
         ded = d.get("egressDedicatedIpv4")
         if ded_cfg and isinstance(ded, dict) and ded.get("hel") and ded.get("fsn") \
+                and not d.get("deletionStatus") \
                 and (ded_cfg["fleet"] or vmid_c in ded_cfg["canary"]):
-            dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
+            est = estado_ded(ranuras.get(snap.id), snap.id, vmid_c, ded, main_ip,
+                             esperado_ded(ded_cfg, region, main_ip))
+            if est == "activa":
+                dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
+            elif est == "activandose":
+                activandose[vmid_c] = {ded["hel"], ded["fsn"]}
 
     # --- muestreo rotatorio -------------------------------------------------
     # Determinista dentro de la pasada (mismo nodo -> mismo orden) pero girando
@@ -759,14 +885,29 @@ def main() -> int:
     # EGRESS_HORA fija el giro para poder reproducir un muestreo concreto
     # (probar que la sonda SALTA exige elegir a dedo que VMs se miran). En
     # produccion no se define y manda el reloj.
-    hora = int(os.environ.get("EGRESS_HORA") or datetime.now(timezone.utc).hour)
+    # EGRESS_HORA = horas desde epoch (reproducir un muestreo concreto).
+    hora = int(os.environ.get("EGRESS_HORA") or (time.time() // 3600))
+    # VMs de una incidencia de IP abierta: se remiden SIEMPRE, porque solo una
+    # medida nueva y correcta de ELLAS cierra la incidencia (Codex r2 #10).
+    afectadas_ip = set()
+    try:
+        abierta = db.collection("egress_distress").document(f"EGRESSIP-{region}").get()
+        ad = abierta.to_dict() if abierta.exists else None
+        if ad and not ad.get("resolvedAt"):
+            for x in ad.get("vmsFuera") or []:
+                try:
+                    afectadas_ip.add(int((x or {}).get("vmid")))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+    except Exception as e:  # pylint: disable=broad-except
+        log(f"no pude leer la incidencia de IP abierta: {e!r}")
     trabajos = []
     for nid, vms in por_nodo_cands.items():
         vms.sort()
         if not vms:
             continue
-        off = hora % len(vms)
-        elegidas = [vms[(off + i) % len(vms)] for i in range(min(por_nodo, len(vms)))]
+        elegidas = elige_vms(vms, por_nodo, hora)
+        elegidas += [v for v in vms if v in afectadas_ip and v not in elegidas]
         # Los canarios de los pools se miran SIEMPRE: son pocos y son justo
         # los que dicen si el cambio de IP de salida funciona.
         if pools and not pools["fleet"]:
@@ -950,13 +1091,15 @@ def main() -> int:
             par = pares_todos.get(vmid) or {}
             v = veredicto_ip_ded(ips_vistas[vmid], dpar, par, region)
             cuenta_ded[v] += 1
-            if alerta_ded(v, ded_cfg, pools, region):
+            if alerta_ded(v, ded_cfg, pools, region, main_ip):
                 ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
                                  "veredicto": f"dedicada:{v}", "hel": par.get("hel"),
                                  "fsn": par.get("fsn"), "dedHel": dpar["hel"], "dedFsn": dpar["fsn"]})
         for vmid, par in pares.items():
             if vmid not in ips_vistas or vmid in dedicadas:
                 continue
+            if ips_vistas[vmid] in activandose.get(vmid, ()):
+                continue        # su propia dedicada, aplicada antes del acuse: no es fallo
             v = veredicto_ip(ips_vistas[vmid], par, region, pools)
             cuenta[v] += 1
             if v == "ajena" or (v == "general" and pools["concedidos"]):
@@ -967,6 +1110,8 @@ def main() -> int:
         for vmid, vista in ips_vistas.items():
             if vmid in dedicadas or vmid in pares or not en_bloques(vista, bloques_ded):
                 continue
+            if vista in activandose.get(vmid, ()):
+                continue
             cuenta_ded["ajena"] += 1
             par = pares_todos.get(vmid) or {}
             ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": vista,
@@ -974,6 +1119,9 @@ def main() -> int:
         ip_medidas = (sum(cuenta[k] for k in ("propia", "del_par", "general", "ajena"))
                       + sum(v for k, v in cuenta_ded.items() if k != "sin_dato"))
         log(f"ip de salida: {cuenta} dedicada: {cuenta_ded} (medidas: {ip_medidas})")
+        if activandose:
+            log(f"dedicada: {len(activandose)} VM(s) activandose (esta base aun no acuso el "
+                f"binding), sin juzgar: {sorted(activandose)[:10]}")
         if ip_fuera:
             presenta(f"EGRESSIP-{region}", {
                 "kind": "egress_ip", "vmsFuera": ip_fuera[:30], "vmsConPool": ip_medidas,
@@ -995,9 +1143,23 @@ def main() -> int:
                 continue  # el doc es de la otra base; no tengo datos frescos
             nid = d.get("nodeId") or snap.id
             if d.get("kind") == "egress_ip":
-                # Solo lo cierra una pasada que SI midio VMs con pool y no vio
-                # ninguna fuera de su par.
+                # Solo lo cierra una pasada que SI midio VMs con pool, no vio
+                # ninguna fuera de su par y REMIDIO bien a cada VM afectada que
+                # sigue encendida en esta region.
                 if ip_fuera or not ip_medidas:
+                    continue
+                afect = set()
+                for x in d.get("vmsFuera") or []:
+                    try:
+                        afect.add(int((x or {}).get("vmid")))
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                candidatas = {v for vs in por_nodo_cands.values() for v in vs}
+                malas = {x["vmid"] for x in ip_fuera}
+                correctas = {v for v, ip in ips_vistas.items() if ip and v not in malas}
+                pend = pendientes_de_cierre(afect, candidatas, correctas)
+                if pend:
+                    log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}")
                     continue
                 snap.reference.update({
                     "resolvedAt": firestore.SERVER_TIMESTAMP,

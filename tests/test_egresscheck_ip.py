@@ -51,6 +51,7 @@ class IpDeSalida(unittest.TestCase):
                                           "fsn": {"activeServerIp": "116.202.118.221"}}})
         self.assertEqual((d["fleet"], d["canary"], d["concedidos"]),
                          (False, {7}, {"hel": True, "fsn": True}))
+        self.assertEqual(d["activos"], {"hel": "95.216.102.179", "fsn": "116.202.118.221"})
         one = ec.dedicada_activa({"enabled": True, "pools": {"hel": {"activeServerIp": "95.216.102.179"},
                                                              "fsn": {}}})
         self.assertEqual(one["concedidos"], {"hel": True, "fsn": False})
@@ -99,6 +100,105 @@ class IpDeSalida(unittest.TestCase):
         self.assertFalse(ec.en_bloques("65.21.169.100", b))
         self.assertFalse(ec.en_bloques(None, b))
         self.assertEqual(ec.bloques_dedicados(None), [])
+
+
+B0, B1 = "116.202.118.221", "95.216.102.179"
+H, F = "helsinki", "falkenstein"
+
+
+def cfg(hel=B1, fsn=B0):
+    return ec.dedicada_activa({"enabled": True, "fleetWide": True,
+                               "pools": {"hel": {"activeServerIp": hel}, "fsn": {"activeServerIp": fsn}}})
+
+
+class DedicadaRonda2(unittest.TestCase):
+    """Codex r2 #10: judge by real routing, ledger-backed, full rotation, close only after re-measuring."""
+
+    def test_expected_from_real_routing(self):
+        self.assertEqual(ec.esperado_ded(cfg(), H, B1), "propia")
+        self.assertEqual(ec.esperado_ded(cfg(), F, B0), "propia")
+        self.assertEqual(ec.esperado_ded(cfg(hel=None), H, B1), None)
+        # local block revoked, the other region's block granted to THIS base: cross reserve
+        self.assertEqual(ec.esperado_ded(cfg(hel=None, fsn=B1), H, B1), "del_par")
+        self.assertEqual(ec.esperado_ded(cfg(), H, None), None)
+
+    def test_cross_reserve_shared_exit_alerts(self):
+        """The old booleans accepted `compartida` here: the HEL block revoked and
+        the FSN block routed to the measuring base -> the cross reserve must work."""
+        c = cfg(hel=None, fsn=B1)
+        self.assertFalse(ec.alerta_ded("compartida", c, None, H))          # old rule (no main)
+        self.assertTrue(ec.alerta_ded("compartida", c, None, H, B1))
+        self.assertTrue(ec.alerta_ded("general", c, None, H, B1))
+        self.assertFalse(ec.alerta_ded("del_par", c, None, H, B1))
+        self.assertFalse(ec.alerta_ded("propia", c, None, H, B1))
+        # nothing routed here: the shared pair is the legitimate exit
+        none = cfg(hel=None, fsn=None)
+        self.assertFalse(ec.alerta_ded("compartida", none, None, H, B1))
+        self.assertTrue(ec.alerta_ded("general", none, {"concedidos": True}, H, B1))
+        self.assertTrue(ec.alerta_ded("ajena", none, None, H, B1))
+        self.assertTrue(ec.alerta_ded("compartida", cfg(), None, H, B1))
+
+    def test_only_ledger_backed_applied_bindings_are_judged(self):
+        key = B1.replace(".", "-")
+        m = {"hel": "65.21.169.129", "fsn": "188.40.245.1", "orderId": "o1"}
+        slot = {"state": "assigned", "serverId": "s1", "vmid": 645, "orderId": "o1",
+                "hel": m["hel"], "fsn": m["fsn"], "bindingId": "b1", "applied": {key: "b1"}}
+        e = ec.estado_ded
+        self.assertEqual(e(slot, "s1", 645, m, B1, "propia"), "activa")
+        self.assertEqual(e(dict(slot, applied={}), "s1", 645, m, B1, "propia"), "activandose")
+        self.assertEqual(e(dict(slot, applied={key: "old"}), "s1", 645, m, B1, "propia"), "activandose")
+        self.assertEqual(e(dict(slot, applied={}), "s1", 645, m, B1, None), "activa")   # not an owner
+        self.assertIsNone(e(dict(slot, state="handover"), "s1", 645, m, B1, "propia"))
+        self.assertIsNone(e(slot, "s2", 645, m, B1, "propia"))
+        self.assertIsNone(e(slot, "s1", 646, m, B1, "propia"))
+        self.assertIsNone(e(slot, "s1", 645, dict(m, orderId="o2"), B1, "propia"))
+        self.assertIsNone(e(None, "s1", 645, m, B1, "propia"))
+
+    def test_rotation_covers_every_vm_over_days(self):
+        vms = list(range(100, 160))          # 60 stable VMs, 2 per node and pass
+        h0 = 491000                          # some epoch hour
+        seen = set()
+        for h in range(h0, h0 + 30):
+            seen.update(ec.elige_vms(vms, 2, h))
+        self.assertEqual(seen, set(vms))     # full coverage in 30 h
+        day1 = {v for h in range(h0, h0 + 24) for v in ec.elige_vms(vms, 2, h)}
+        day2 = {v for h in range(h0 + 24, h0 + 48) for v in ec.elige_vms(vms, 2, h)}
+        self.assertEqual(day1 | day2, set(vms))
+        self.assertNotEqual(day1, day2)
+        self.assertEqual(ec.elige_vms([5], 2, h0), [5])
+        self.assertEqual(ec.elige_vms([], 2, h0), [])
+
+    def test_incident_closes_only_after_the_affected_vms_measure_correct(self):
+        p = ec.pendientes_de_cierre
+        self.assertEqual(p({645}, {645, 646}, {646}), {645})        # B fine is not A fine
+        self.assertEqual(p({645}, {645, 646}, {645, 646}), set())
+        self.assertEqual(p({645}, {646}, {646}), set())             # A no longer running here
+        self.assertEqual(p(set(), {646}, set()), set())
+
+    def test_main_ipv4_local_reads_the_base_defaults(self):
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+            fh.write('FOO=1\nMAIN_IPV4="95.216.102.179"\n')
+        old = dict(os.environ)
+        try:
+            os.environ.pop("MAIN_IPV4", None)
+            os.environ["BASE_NAT_DEFAULTS"] = fh.name
+            self.assertEqual(ec.main_ipv4_local(), B1)
+            os.environ["MAIN_IPV4"] = "bad"
+            self.assertIsNone(ec.main_ipv4_local())
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+            os.unlink(fh.name)
+
+    def test_main_skips_deleting_docs_and_handover_targets(self):
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn('"deletionStatus"]).stream()', src)
+        self.assertIn("not d.get(\"deletionStatus\")", src)
+        self.assertIn('collection("egressDedicatedSlots")', src)
+        self.assertIn("pendientes_de_cierre(afect, candidatas, correctas)", src)
+        self.assertIn("elige_vms(vms, por_nodo, hora)", src)
 
 
 if __name__ == "__main__":
