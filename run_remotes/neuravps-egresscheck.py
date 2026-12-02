@@ -807,6 +807,43 @@ def borra_renovacion(doc_id: str) -> None:
         pass
 
 
+def recupera_renovaciones(coll, ts, hostname: str, region: str, dry: bool = False) -> list:
+    """Al EMPEZAR cada pasada (Codex r6 #8): toda renovacion guardada que no
+    llego a crear su doc (el `set` fallo tras el `delete`) se recrea YA, con su
+    historial, aunque la averia no vuelva a presentarse. Si el doc existe, la
+    copia sobra y se borra. Las de mas de RENOV_MAX_AGE_S se descartan
+    (lee_renovacion). Asi sus VMs vuelven a la lista de re-medida en ESTA
+    pasada (se lee la incidencia despues). Devuelve los doc_id recreados.
+    Nunca lanza: un fallo deja la copia para la pasada siguiente."""
+    hechos = []
+    try:
+        ficheros = sorted(RENOV_DIR.glob("*.json"))
+    except OSError:
+        return hechos
+    for f in ficheros:
+        doc_id = f.stem
+        previa = lee_renovacion(doc_id)
+        if previa is None:
+            continue
+        try:
+            ref = coll.document(doc_id)
+            if ref.get().exists:
+                borra_renovacion(doc_id)
+                continue
+            if dry:
+                log(f"{doc_id}: renovacion pendiente sin crear (dryRun: no la recreo)")
+                continue
+            ref.set(dict(previa, state="open", reportedBy=hostname,
+                         region=previa.get("region") or region,
+                         createdAt=ts, lastSeenAt=ts, resolvedAt=None))
+            borra_renovacion(doc_id)
+            hechos.append(doc_id)
+            log(f"{doc_id}: renovacion anterior sin crear: RECREADA al empezar la pasada")
+        except Exception as e:  # pylint: disable=broad-except
+            log(f"{doc_id}: no pude recuperar la renovacion ({e!r}); queda para la siguiente pasada")
+    return hechos
+
+
 def presenta_incidencia(coll, doc_id: str, payload: dict, now, ts, hostname: str, region: str):
     """Presenta (dedupe, reabre, renueva o crea) una incidencia de
     egress_distress. `ts` = firestore.SERVER_TIMESTAMP."""
@@ -1161,6 +1198,10 @@ def main() -> int:
     # VMs de una incidencia de IP abierta: se remiden SIEMPRE, porque solo una
     # medida nueva y correcta de ELLAS cierra la incidencia (Codex r2 #10).
     afectadas_ip = set()
+    # antes de leer la incidencia: si una renovacion quedo a medias, se recrea
+    # ahora, y sus VMs entran en la re-medida de esta misma pasada
+    recupera_renovaciones(db.collection("egress_distress"), firestore.SERVER_TIMESTAMP,
+                          hostname, region, dry)
     try:
         abierta = db.collection("egress_distress").document(f"EGRESSIP-{region}").get()
         ad = abierta.to_dict() if abierta.exists else None

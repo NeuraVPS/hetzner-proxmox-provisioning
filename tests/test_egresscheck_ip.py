@@ -440,6 +440,80 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
             finally:
                 ec.RENOV_DIR = old_dir
 
+    def test_pending_renewal_is_recovered_at_the_start_of_every_pass(self):
+        """Codex r6 #8: the local copy was only read when the SAME incident was
+        presented again; with clean passes (or passes without measurements) the
+        alert stayed absent from Firestore and its VMs left the re-measure
+        list. Now every pass recreates it first, before reading the incident."""
+        import os
+        import tempfile
+        import time
+        store = {}
+        fail = {"get": False}
+
+        class Ref:
+            def __init__(self, i):
+                self.i = i
+
+            def get(self):
+                if fail["get"]:
+                    raise RuntimeError("unavailable")
+                i = self.i
+
+                class S:
+                    exists = i in store
+                return S()
+
+            def set(self, doc):
+                store[self.i] = doc
+
+        class Coll:
+            def document(self, i):
+                return Ref(i)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = ec.RENOV_DIR
+            ec.RENOV_DIR = Path(tmp)
+            try:
+                payload = {"kind": "egress_ip", "region": "hel", "vmsFuera": [{"vmid": 500}],
+                           "renovaciones": 2}
+                self.assertTrue(ec.guarda_renovacion("EGRESSIP-hel", payload))
+                # Firestore down at the start: the copy stays for the next pass
+                fail["get"] = True
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), [])
+                self.assertTrue((Path(tmp) / "EGRESSIP-hel.json").exists())
+                fail["get"] = False
+                # dryRun: nothing written, copy kept
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel", dry=True), [])
+                self.assertEqual(store, {})
+                # a clean pass: recreated with its history, copy removed
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), ["EGRESSIP-hel"])
+                doc = store["EGRESSIP-hel"]
+                self.assertEqual((doc["state"], doc["resolvedAt"], doc["renovaciones"]), ("open", None, 2))
+                self.assertEqual(doc["vmsFuera"], [{"vmid": 500}])
+                self.assertFalse((Path(tmp) / "EGRESSIP-hel.json").exists())
+                # the doc already exists: the stale copy is just removed
+                ec.guarda_renovacion("EGRESSIP-hel", payload)
+                store["EGRESSIP-hel"] = {"state": "open", "vmsFuera": [{"vmid": 501}]}
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), [])
+                self.assertEqual(store["EGRESSIP-hel"]["vmsFuera"], [{"vmid": 501}])
+                self.assertFalse((Path(tmp) / "EGRESSIP-hel.json").exists())
+                # older than RENOV_MAX_AGE_S: discarded, never resurrected
+                store.clear()
+                ec.guarda_renovacion("EGRESSIP-hel", payload)
+                old = time.time() - ec.RENOV_MAX_AGE_S - 60
+                os.utime(Path(tmp) / "EGRESSIP-hel.json", (old, old))
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), [])
+                self.assertEqual(store, {})
+            finally:
+                ec.RENOV_DIR = old_dir
+
+    def test_main_recovers_before_reading_the_incident(self):
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        main = src[src.index("def main() -> int:"):]
+        self.assertLess(main.index("recupera_renovaciones("),
+                        main.index('document(f"EGRESSIP-{region}").get()'))
+
     def test_not_truncated_close_logic_unchanged(self):
         afect, candidatas = {1, 2}, {1, 2, 3, 4}
         self.assertEqual(ec.pendientes_de_cierre(afect, candidatas, {1, 2}), set())
