@@ -64,7 +64,7 @@ Aquí solo va lo que toca a una base.
   un segundo lock (`/var/lib/base-nat/.ded.lock`; no bloquea los syncs de VM), con un tope
   total de `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1).
   - **Par retirado** (el dueño de la IP cambió según el LEDGER, no por apagado, revocación ni
-    por dejar de ser canaria; el `sync <vmid> del` de una migración no corta sesiones): antes
+    por dejar de ser canaria; un cambio de túnel del mismo vmid en una migración no corta sesiones): antes
     de `conntrack -D -s <privada> -q <dedicada>` se **relee la ranura**. Si ya tiene un binding
     nuevo (`assigned`), o Firestore no contesta, no se toca nada (Codex r2 #4: una limpieza
     atrasada nunca corta al siguiente; el binding nuevo solo existe tras los acks, que ya
