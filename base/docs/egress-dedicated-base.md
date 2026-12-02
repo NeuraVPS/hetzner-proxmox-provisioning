@@ -38,10 +38,13 @@ Aquí solo va lo que toca a una base.
     las bases o sus VIPs (`EGRESS_PROTECTED_IPV4S`).
   - **El ledger se lee una vez por pasada.** Un par del estado solo entra si su ranura está
     `assigned` con el mismo hel/fsn y el **mismo vmid**; los demás se borran del estado. Una
-    ranura en `handover` o `releasing` no se aplica a nadie.
+    ranura `releasing` (también la reservada para un cambio de instancia del mismo pedido) no
+    se aplica a nadie. Desde el 02/12 no existe el traspaso directo (`handover`): un estado
+    desconocido no se aplica ni se confirma.
   - **Cualquier incoherencia vacía los DOS mapas, no solo el elemento** (desde la revisión
     Codex r2, #9): una IP dedicada en dos VMs, una privada en dos VMs, una IP fuera de su
-    bloque o excluida, o una privada que no es la del vmid (`10.64.<vmid//256>.<vmid%256>`).
+    bloque o excluida, una privada que no es la del vmid (`10.64.<vmid//256>.<vmid%256>`), y
+    también una privada **ilegible o fuera de `VM_V4_PREFIX`** en un par que el ledger respalda.
     Si los datos se contradicen no hay forma fiable de saber qué elementos son buenos. El coste
     es que todos los clientes con dedicada salen un rato por su par compartido, con
     conectividad. La nota `INCOHERENCIA (…)` del log dice cuál.
@@ -56,39 +59,56 @@ Aquí solo va lo que toca a una base.
   se des-NATean antes del enrutado y siguen funcionando.
 - **Elementos NO persistidos.** Tras un reinicio, los mapas dedicados arrancan vacíos hasta el
   primer `sync` con Firestore. Una base que vuelve nunca carga un mapa viejo.
-- **Conntrack.** Solo si el dueño de la IP cambió según el LEDGER (ranura `assigned` → vmid →
-  su IPv4 privada; no el estado local, así el `sync <vmid> del` de una migración no corta sesiones) (no por apagado,
-  revocación ni por dejar de ser canaria), la base ejecuta `conntrack -D -s <privada> -q <dedicada>`.
-  Lo hace **fuera de `state_lock`** (`ded_after_lock`), con un tope total de
-  `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1). Para confirmar una retirada ejecuta
-  `conntrack -D -q <ip>`. Después exige que `conntrack -L -q <ip>` salga con **rc 0 y stdout
-  vacío**: un listado fallido (sin CAP_NET_ADMIN da rc 1, stdout vacío y el error en stderr) NO
-  confirma (#2). Medido en b0 con conntrack 1.4.8: sin sesiones da rc 0, stdout vacío y el
-  resumen en stderr. Sin el binario `conntrack` no confirma nada. Si el tope se agota, el par
-  pendiente se pierde, pero no pasa nada: la siguiente pasada limpia por dirección
-  (`-D -q <ip>`) antes de confirmar.
-- **Acks de retirada (`baseAck`).** Valen para `releasing` y para **`handover`**. En `handover`
-  la IP pasa a OTRA instancia (otro doc, o el mismo doc con otro proxmoxId) y nadie la recibe
-  hasta que las dos bases prueban que la anterior ya no la usa.
-  - Se escriben fuera del lock, solo con config fresca de Firestore y ledger leído, en cada
-    `sync`, `sync <vmid>` y `sync egress`.
-  - La IP no puede estar ni en un mapa vivo ni en el estado.
-  - La clave es `baseAck.<MAIN_IPV4 con guiones>`. Va en una transacción que vuelve a
-    comprobar el estado (`releasing`/`handover`) y el `releaseId`.
-- **Acuse de aplicación (`applied`).** Con config fresca y ledger, tras aplicar, la base lee
-  su mapa vivo y escribe `applied.<MAIN_IPV4 con guiones> = <bindingId>` en cada ranura
-  `assigned` cuya privada (la del vmid) lleva la IP de la ranura en TODOS los mapas de los que
-  esta base es dueña.
-  - Si deja de estar aplicada (apagado, FORCE_OFF, fuera del canario, revocada), la base borra
-    la clave que puso.
-  - Solo escribe cuando cambia algo, en una transacción que comprueba `state == assigned` y el
-    mismo `bindingId`.
+- **Conntrack, fuera de `state_lock` pero bajo `ded_lock`.** Todo el trabajo de conntrack y
+  los acks de liberación van en `ded_after_lock`, serializados entre pasadas de ESTA base por
+  un segundo lock (`/var/lib/base-nat/.ded.lock`; no bloquea los syncs de VM), con un tope
+  total de `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1).
+  - **Par retirado** (el dueño de la IP cambió según el LEDGER, no por apagado, revocación ni
+    por dejar de ser canaria; el `sync <vmid> del` de una migración no corta sesiones): antes
+    de `conntrack -D -s <privada> -q <dedicada>` se **relee la ranura**. Si ya tiene un binding
+    nuevo (`assigned`), o Firestore no contesta, no se toca nada (Codex r2 #4: una limpieza
+    atrasada nunca corta al siguiente; el binding nuevo solo existe tras los acks, que ya
+    exigieron conntrack limpia).
+  - **Ack de una liberación**: se relee la ranura y tiene que seguir `releasing`, con el mismo
+    `releaseId` y **sin el ack de esta base**. Como el ack que falta es el suyo y `ded_lock`
+    impide que otra pasada de esta base lo dé, nadie puede reasignar la IP mientras se borran
+    sus sesiones. Después: la IP no está en los mapas VIVOS (releídos ahora; si no se pueden
+    leer, no confirma) ni en el estado; se borra el par de la instancia retirada y después
+    toda sesión de la IP (`-D -q <ip>`, la ranura no es de nadie). Por último se exige que
+    `conntrack -L -q <ip>` salga con **rc 0 y stdout vacío**: un listado fallido (sin
+    CAP_NET_ADMIN da rc 1, stdout vacío y el error en stderr) NO confirma (#2). Medido en b0
+    con conntrack 1.4.8: sin sesiones da rc 0, stdout vacío y el resumen en stderr. Sin el
+    binario no confirma nada. Si el tope se agota, la siguiente pasada lo retoma.
+  - El ack se escribe en una transacción que vuelve a comprobar `state == releasing` y el
+    `releaseId`. La clave es `baseAck.<MAIN_IPV4 con guiones>`. Solo con config fresca de
+    Firestore y ledger leído, en cada `sync`, `sync <vmid>` y `sync egress`.
+  - Única excepción a «nadie puede reasignarla»: `force_release_complete` del operador, que
+    solo se usa con la base caída.
+- **Acuse de aplicación (`applied`), DENTRO de `state_lock`** (Codex r2 #3, invariante I3):
+  - ANTES de aplicar el mapa nuevo, la base borra `applied.<MAIN_IPV4 con guiones>` de todo
+    binding que ese mapa ya no lleva (apagado, FORCE_OFF, fuera del canario, revocado,
+    incoherencia, vmid cambiado). Nunca hay un instante con el acuse puesto y el elemento
+    fuera.
+  - DESPUÉS de aplicarlo, lee su mapa vivo y escribe `applied.<base> = <bindingId>` en cada
+    ranura `assigned` cuya privada (la del vmid) lleva la IP de la ranura en TODOS los mapas
+    de los que esta base es dueña.
+  - Solo esta base escribe su clave, y todas sus pasadas lo hacen bajo `state_lock`: dos
+    pasadas ya no pueden escribir en orden inverso. Transacción que comprueba
+    `state == assigned` y el mismo `bindingId`; solo escribe cuando cambia algo, con tope
+    `DED_APPLIED_BUDGET_S` (10 s).
+  - Si el reconcile falla, se retiran los acuses con el ledger de esa pasada antes de vaciar
+    los mapas.
+  - **Excepción documentada:** con Firestore caído la base vacía los mapas pero no puede
+    retirar su acuse. Queda viejo hasta la siguiente pasada que llegue a Firestore. Es la
+    dirección segura para I1: la VM sale por el par compartido y el panel puede decir
+    «activa» un rato. El comprobador lo cuenta aparte (`i3_outage`).
   - La app da la dedicada por activa cuando las dueñas de los dos bloques acusan el binding
     vigente (functions: `binding_active`).
 - **Firestore caído en un sync que decide la dedicada** (#7): `sync egress` (lectura de
   servidores o Firebase), `sync` completo y `sync <vmid>`. Los mapas dedicados se VACÍAN
   (`ded_fail_closed`) en vez de quedarse con un estado viejo, que importa si un vmid se
-  reutiliza o se restaura mientras tanto.
+  reutiliza o se restaura mientras tanto. Solo se omite el vaciado si se ha COMPROBADO que los
+  dos mapas están vacíos; si `nft` no se puede leer, se intenta igual.
   - Los pools siguen su regla de siempre: abortar y conservar el estado.
   - No se toca conntrack ni se confirma nada.
 - **Freno sin Firestore.** `EGRESS_DEDICATED_FORCE_OFF=1` en `/etc/default/base-nat` y luego
@@ -153,20 +173,32 @@ Cuando lleguen los bloques: `EGRESS_DEDICATED_CIDRS="<HEL>/25 <FSN>/25"` en
 
 ```bash
 python3 base/snippets/test-egress-dedicated-netns.py           # paquetes reales, sin root
-python3 base/snippets/test-egress-dedicated-handover-netns.py  # traspaso entre dos instancias, conntrack REAL
+python3 base/snippets/test-egress-dedicated-handover-netns.py  # cambio de instancia, conntrack REAL
 functions/venv/bin/python -m pytest base/snippets/test_egress_dedicated_plan.py tests/test_egresscheck_ip.py -q
 ```
 
-`test-egress-dedicated-handover-netns.py` es la prueba que pidió la revisión Codex r2.
-- **Escenario:** A con una sesión TCP larga abierta por la dedicada, y traspaso a B. B no la
-  recibe en ninguno de estos casos:
+`test-egress-dedicated-handover-netns.py` es la prueba que pidió la revisión Codex r2, sobre
+el diseño sin traspaso directo.
+- **Escenario:** A con una sesión TCP larga abierta por la dedicada, y el MT del pedido pasa
+  a ser B. La ranura queda `releasing` reservada para el pedido. B no recibe la IP en
+  ninguno de estos casos:
   - entre `reconcile` y la limpieza;
   - si la limpieza falla;
   - si se agota el tope (la siguiente pasada limpia por dirección);
   - mientras la otra base no confirma.
 
-  Tras la promoción, B sale por la dedicada y se escribe `applied`.
-- **conntrack:** usa el binario real si existe y, si no, un shim sobre ctnetlink de pyroute2
-  (flujos reales del kernel en el namespace). Si no hay ninguno de los dos, sale con
-  SKIP + código 2, que no cuenta como aprobado. Para usar el shim:
-  `PYROUTE2_PYTHON=<python con pyroute2>`.
+  Con los dos acks, functions la vuelve a asignar a B (binding nuevo); B sale por la dedicada
+  y se escribe `applied`. Paso 8: una limpieza atrasada, preparada mientras la ranura estaba
+  `releasing`, se ejecuta cuando B ya tiene la IP y una sesión abierta. Relee la ranura, no
+  ejecuta ningún `conntrack -D` y la sesión de B sobrevive.
+- **conntrack:** el binario real si existe, SIEMPRE detrás de un envoltorio en `tmp/bin` que
+  registra cada llamada e inyecta el fallo (Codex r2 #7: el camino nativo se saltaba las dos
+  cosas). Si no hay binario, un shim sobre ctnetlink de pyroute2 (flujos reales del kernel en
+  el namespace).
+  - `CT_BACKEND=real|pyroute2` fuerza uno.
+  - `CT_REAL_BINARY` apunta el envoltorio a otro binario, para probar el envoltorio sin
+    conntrack-tools.
+  - Si no hay ninguno de los dos, sale con SKIP + código 2, que no cuenta como aprobado.
+  - Para usar el shim: `PYROUTE2_PYTHON=<python con pyroute2>`.
+- El modelo del protocolo y su comprobador exhaustivo están en el repo de la app:
+  `docs/EGRESS_IPV4_DEDICADA.md` §Modelo y `functions/tests/test_ipded_model.py`.

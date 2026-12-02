@@ -1,30 +1,39 @@
 #!/usr/bin/env python3
-"""Handover of a dedicated IP between TWO legitimate instances, with REAL conntrack.
+"""Change of instance of a dedicated IP (A -> B of the same order), with REAL conntrack.
 
-Codex infra review round 2 (02/12), the decisive test: VM A (1096) holds the
-dedicated IP with a long TCP session open; the order moves to VM B (1097)
-(rebind / restore with a new proxmoxId) -> the ledger slot is `handover`. B
-must NOT get the IP until BOTH bases proved that A no longer uses it:
+Codex infra review round 2 (02/12), the decisive test, on the redesign
+WITHOUT direct transfer: VM A (1096) holds the dedicated IP with a long TCP
+session open; the order's MT becomes VM B (1097) (rebind / restore with a new
+proxmoxId) -> the slot is `releasing`, reserved for the order. B must NOT get
+the IP until BOTH bases proved that A no longer uses it; then functions make a
+NEW assignment of the same IP to B:
 
   1. A has the dedicated IP, a long session open through it
-  2. handover written, reconcile done but cleanup not run yet (the window
-     between reconcile_egress_dedicated() and ded_after_lock()): A's long
-     session still holds the IP in conntrack -> B must NOT leave with it
-     (even with a stale state entry that names B)
+  2. release reserved for the order, reconcile done but cleanup not run yet
+     (the window between reconcile_egress_dedicated() and ded_after_lock()):
+     A's long session still holds the IP in conntrack -> B must NOT leave
+     with it (even with a stale state entry that names B)
   3. cleanup FAILS (`conntrack -L` errors like without CAP_NET_ADMIN): no ack,
      A's session untouched, B still without the IP
   4. cleanup DELAYED (time budget exhausted): no ack, the pending pair is lost
      but nothing is promoted; the NEXT pass cleans by address and acks
   5. this base acked, the OTHER base did not: B still without the IP
-  6. both acked -> promotion (functions) -> B leaves by the dedicated IP and
-     this base writes `applied.<base> = bindingId`
+  6. both acked -> new assignment (functions) -> B leaves by the dedicated IP
+     and this base writes `applied.<base> = bindingId` (under state_lock)
   7. A's old flows are really gone from the kernel table
+  8. a LATE cleanup pass (prepared while the slot was releasing) runs after
+     B got the IP and opened a session: it re-reads the slot and does not
+     touch conntrack -> B's session survives (Codex r2 #4)
 
-conntrack: the real `conntrack` binary if present; otherwise a shim over
-pyroute2's ctnetlink (REAL kernel flows in the user+net namespace, same
--L/-D -s/-q semantics and return codes as conntrack-tools 1.4.8 measured on
-b0). Without either the test says SKIP and fails (exit 2): it is not a pass.
-Set PYROUTE2_PYTHON to an interpreter with pyroute2 if `python3` lacks it.
+conntrack: the real `conntrack` binary if present, ALWAYS behind a wrapper in
+tmp/bin that logs every call and injects the failure (Codex r2 #7: the native
+path used to bypass both); otherwise a shim over pyroute2's ctnetlink (REAL
+kernel flows in the user+net namespace, same -L/-D -s/-q semantics and return
+codes as conntrack-tools 1.4.8 measured on b0). CT_BACKEND=real|pyroute2
+forces one; CT_REAL_BINARY points the wrapper at another binary (to test the
+wrapper itself). Without either the test says SKIP and fails (exit 2): it is
+not a pass. Set PYROUTE2_PYTHON to an interpreter with pyroute2 if `python3`
+lacks it.
 
 Run: python3 base/snippets/test-egress-dedicated-handover-netns.py   (~30 s)
 """
@@ -87,6 +96,18 @@ sys.exit(2)
 '''
 
 
+WRAP = r'''#!/bin/sh
+# Wrapper over the REAL conntrack: same call log and failure injection as the
+# pyroute2 shim (Codex r2 #7).
+printf '%%s\n' "$*" >> %(log)s
+if [ -e %(fail)s ]; then
+  echo "conntrack v1.4.9 (conntrack-tools): Operation not permitted" >&2
+  exit 1
+fi
+exec %(real)s "$@"
+'''
+
+
 class FakeFirestore:
     """Just enough Firestore for the acks: one dict ledger, transactions apply
     `baseAck.<key>` / `applied.<key>` writes to it."""
@@ -141,19 +162,36 @@ class FakeFirestore:
         return Ref()
 
 
-def conntrack_tool(tmp: Path, log: Path, fail: Path) -> str:
-    """'real' | 'pyroute2' | '' (none). Installs the shim in tmp/bin."""
-    if shutil.which("conntrack"):
-        return "real"
+def _pyroute2_python() -> str:
     for py in [os.environ.get("PYROUTE2_PYTHON"), sys.executable, "python3"]:
         if py and subprocess.run([py, "-c", "import pyroute2.conntrack"], capture_output=True).returncode == 0:
-            b = tmp / "bin"
-            b.mkdir(exist_ok=True)
-            (b / "conntrack").write_text(SHIM % {"py": shutil.which(py) or py, "log": str(log), "fail": str(fail)})
-            (b / "conntrack").chmod(0o755)
-            os.environ["PATH"] = f"{b}:{os.environ['PATH']}"
-            return "pyroute2"
+            return shutil.which(py) or py
     return ""
+
+
+def conntrack_tool(tmp: Path, log: Path, fail: Path) -> str:
+    """'real' | 'pyroute2' | '' (none). Installs tmp/bin/conntrack first in
+    PATH: a wrapper over the real binary, or the pyroute2 shim. Both log every
+    call to `log` and fail like `conntrack -L` without CAP_NET_ADMIN while
+    `fail` exists."""
+    import shlex
+    b = tmp / "bin"
+    b.mkdir(exist_ok=True)
+    want = os.environ.get("CT_BACKEND", "")
+    real = os.environ.get("CT_REAL_BINARY") or shutil.which("conntrack")
+    if real and want in ("", "real"):
+        (b / "conntrack").write_text(WRAP % {"log": shlex.quote(str(log)), "fail": shlex.quote(str(fail)),
+                                             "real": shlex.quote(str(real))})
+        tool = "real"
+    else:
+        py = _pyroute2_python() if want in ("", "pyroute2") else ""
+        if not py:
+            return ""
+        (b / "conntrack").write_text(SHIM % {"py": py, "log": str(log), "fail": str(fail)})
+        tool = "pyroute2"
+    (b / "conntrack").chmod(0o755)
+    os.environ["PATH"] = f"{b}:{os.environ['PATH']}"
+    return tool
 
 
 def flows_of(pub: str) -> list[str]:
@@ -205,7 +243,7 @@ def run_inside():
         mod.ensure_firebase = lambda: True
         mod._ded_ledger_all = lambda: copy.deepcopy(ledger)
         mod._ded_ledger_releasing = lambda: {k: copy.deepcopy(v) for k, v in ledger.items()
-                                             if v.get("state") in ("releasing", "handover")}
+                                             if v.get("state") == "releasing"}
 
         def lock_part(d):
             mod.reconcile_egress_dedicated(d, cfg, P.config())
@@ -225,10 +263,11 @@ def run_inside():
         check("A's long session on the dedicated IP", long_a.ask(), A_DED[0])
         check("A's flows in the kernel table", len(flows_of(A_DED[0])) >= 1, True)
 
-        print("2) handover to B; the window between reconcile and cleanup")
-        ledger["1"].update(state="handover", serverId="sB", vmid=1097, bindingId=None, applied={},
-                           handoverFrom={"serverId": "sA", "vmid": 1096}, releaseId="h1",
-                           ackRequired=sorted([KEY, OTHER_KEY]), baseAck={})
+        print("2) change of instance A -> B: release reserved for the order; the window "
+              "between reconcile and cleanup")
+        ledger["1"].update(state="releasing", bindingId=None, applied={}, releaseId="h1",
+                           ackRequired=sorted([KEY, OTHER_KEY]), baseAck={},
+                           reservedForOrder="o1", reservedServerId="sB")
         # the mirror moved to B: even a stale state entry naming B must not map it
         d = D.desired(mod, a=("", ""), b=A_DED)
         lock_part(d)                              # map re-rendered, cleanup NOT run yet
@@ -236,7 +275,8 @@ def run_inside():
         check("A's established session still holds the IP (conntrack)", long_a.ask(), A_DED[0])
         check("B does NOT leave by the dedicated IP meanwhile", seen(topo, VM_B) != A_DED[0], True)
         check("A's NEW connections no longer get it", seen(topo, VM_A) != A_DED[0], True)
-        mod._DED_PENDING.update(flush=[], acks=None, applied=None)   # drop this pass's cleanup
+        late = (list(mod._DED_PENDING["flush"]), mod._DED_PENDING["acks"])   # kept for step 8
+        mod._DED_PENDING.update(flush=[], acks=None)   # drop this pass's cleanup
 
         print("3) cleanup FAILS (listing error) -> no ack")
         ctfail.write_text("1")
@@ -263,16 +303,17 @@ def run_inside():
         # the re-NATed packets as its connection)
         check("A's old session cannot keep the dedicated IP", long_a.ask() != A_DED[0], True)
 
-        print("5) the OTHER base has not acked -> still handover, B still without the IP")
+        print("5) the OTHER base has not acked -> still releasing, B still without the IP")
         full_pass(d)
         check("B still without the IP", seen(topo, VM_B) != A_DED[0], True)
         check("map still empty", mod._nft_ded_elements("egress_ded_hel4"), {})
 
-        print("6) other base acks -> functions promote -> B gets it; applied ack")
+        print("6) other base acks -> functions assign it again (new binding) to B; applied ack")
         ledger["1"]["baseAck"][OTHER_KEY] = {"releaseId": "h1"}
-        ledger["1"].update(state="assigned", bindingId="bB", applied={}, releaseId=None,
-                           ackRequired=None, baseAck={}, handoverFrom=None)
-        # the promotion re-triggers `sync egress`, which re-reads B's mirror
+        ledger["1"].update(state="assigned", serverId="sB", vmid=1097, bindingId="bB", applied={},
+                           releaseId=None, ackRequired=None, baseAck={}, reservedForOrder=None,
+                           reservedServerId=None)
+        # the new assignment re-triggers `sync egress`, which re-reads B's mirror
         # (earlier passes had sanitized it out of the local state, as they must)
         d = D.desired(mod, a=("", ""), b=A_DED)
         full_pass(d)
@@ -288,6 +329,19 @@ def run_inside():
         flows = flows_of(A_DED[0])
         check("no flow of A on the dedicated IP", any(f"saddr={VM_A}" in f for f in flows), False)
         long_a.close()
+
+        print("8) a LATE cleanup (prepared while releasing) runs after B got the IP")
+        long_b = Long(topo, VM_B)
+        check("B's long session on the dedicated IP", long_b.ask(), A_DED[0])
+        ctlog.write_text("")
+        mod._DED_PENDING["flush"] = late[0] + [(VM_A, A_DED[0], "1")]
+        mod._DED_PENDING["acks"] = late[1] if late[1] is not None else (set(), {
+            "1": dict(ledger["1"], state="releasing", releaseId="h1", baseAck={})})
+        mod.ded_after_lock()
+        calls = ctlog.read_text().splitlines()
+        check("the late pass ran NO conntrack -D", [c for c in calls if c.startswith("-D")], [])
+        check("B's session survives", long_b.ask(), A_DED[0])
+        long_b.close()
         print("ALL OK")
     finally:
         if server:

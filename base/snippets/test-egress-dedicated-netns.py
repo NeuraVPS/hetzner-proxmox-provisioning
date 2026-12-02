@@ -232,14 +232,28 @@ def run_inside():
         check("vm1097", seen(topo, VM_B), MAIN)
         check("map empty", mod._nft_ded_elements("egress_ded_hel4"), {})
 
-        print("6) release and move flush conntrack of the old pair")
+        print("6) release flushes conntrack of the old pair; the IP goes to another VM only "
+              "as a NEW assignment (after the acks)")
         ded_rec(mod, d, ded_config(fleet=True))
         ctlog.write_text("")
-        moved = desired(mod, a=("", ""), b=A_DED)   # vm1096's IP now belongs to vm1097
-        ded_rec(mod, moved, ded_config(fleet=True))
+        # both slots released (no direct transfer since 02/12): the old pairs
+        # leave the map and their sessions are flushed after a fresh re-read
+        rel = {k: dict(v, state="releasing", releaseId="r" + k, bindingId=None) for k, v in L(d).items()}
+        cur = {"l": rel}
+        mod.ensure_firebase = lambda: True
+        mod._ded_slot_fresh = lambda sid: (True, cur["l"].get(str(sid)))
+        mod._ded_ack_releases = lambda b, l, dl: 0
+        ded_rec(mod, desired(mod, a=("", ""), b=("", "")), ded_config(fleet=True), ledger=rel)
         calls = ctlog.read_text().split("\n")
         check("old pair flushed", f"-D -s {VM_A} -q {A_DED[0]}" in calls, True)
         check("vm1097's old pair flushed", f"-D -s {VM_B} -q {B_DED[0]}" in calls, True)
+        # acks in -> functions assign A_DED again, to vm1097 (new binding)
+        moved = desired(mod, a=("", ""), b=A_DED)
+        cur["l"] = L(moved)
+        ctlog.write_text("")
+        ded_rec(mod, moved, ded_config(fleet=True))
+        check("a new assignment flushes nothing", [c for c in ctlog.read_text().split("\n")
+                                                   if c.startswith("-D")], [])
         check("vm1097 now leaves by the moved IP", seen(topo, VM_B), A_DED[0])
         check("vm1096 back to its pool", seen(topo, VM_A), POOL_A[0])
         check("one VM per IP in the map",

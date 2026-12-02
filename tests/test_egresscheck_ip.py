@@ -200,6 +200,27 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertIn("pendientes_de_cierre(afect, candidatas, correctas)", src)
         self.assertIn("elige_vms(vms, por_nodo, hora)", src)
 
+    def test_activation_has_an_age_limit(self):
+        """Codex r2 #10 resto: «activandose» no silencia una averia para siempre."""
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        self.assertFalse(ec.activacion_vencida({"boundAt": now - timedelta(minutes=5)}, now, 900))
+        self.assertTrue(ec.activacion_vencida({"boundAt": now - timedelta(minutes=16)}, now, 900))
+        self.assertTrue(ec.activacion_vencida({}, now, 900))                  # sin fecha: no espera
+        self.assertFalse(ec.activacion_vencida({"assignedAt": now}, now, 900))
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn("ip_fuera += vencidas", src)
+
+    def test_open_incident_adds_newly_affected_vms(self):
+        viejas = [{"vmid": 201, "vista": "x"}]
+        nuevas = [{"vmid": 201, "vista": "y"}, {"vmid": 305, "vista": "z"}, {"vmid": "mal"}]
+        out = ec.fusiona_afectadas(viejas, nuevas)
+        self.assertEqual([x["vmid"] for x in out], [201, 305])
+        self.assertEqual(out[0]["vista"], "x")                                  # la primera medida se queda
+        self.assertEqual(len(ec.fusiona_afectadas([], [{"vmid": i} for i in range(300)], 100)), 100)
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn('fusiona_afectadas(d.get("vmsFuera"), payload["vmsFuera"])', src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,9 +105,14 @@ Desde la revision Codex r2 (02/12):
   o el de la otra region como reserva cruzada), salir por el par compartido o por la
   general es fallo. Si no pasa ninguno, el par compartido es la salida legitima.
 - Solo cuenta como dedicada lo que el ledger respalda: ranura `assigned`, mismo
-  servidor, vmid, pedido y par, y doc sin deletionStatus. Un destino de handover se
-  juzga como VM SIN dedicada: si sale por ella, alerta. Si esta base es duena y aun no
-  acuso `applied` del binding vigente, la VM esta «activandose» y no se juzga.
+  servidor, vmid, pedido y par, y doc sin deletionStatus. Una ranura en liberacion
+  (tambien la reservada para un cambio de instancia) se juzga como VM SIN dedicada:
+  si sale por ella, alerta. Si esta base es duena y aun no acuso `applied` del
+  binding vigente, la VM esta «activandose» y no se juzga... durante
+  DED_ACTIVANDOSE_MAX_S (15 min por defecto, desde `boundAt`); pasado ese plazo es
+  una averia y entra en la incidencia `EGRESSIP` (Codex r2 #10 resto).
+- Si la incidencia `EGRESSIP` ya esta abierta, las VMs afectadas NUEVAS se AÑADEN a
+  la lista que hay que remedir para cerrarla (antes solo se tocaba lastSeenAt).
 - Giro de muestreo sobre horas desde epoch x vmsPorNodo: todo el nodo en
   ceil(N/vmsPorNodo) horas, sin repetirse cada dia.
 - Una incidencia `EGRESSIP` solo se cierra cuando esta pasada REMIDE correctas a las
@@ -187,6 +192,11 @@ REPROBE_DELAY_S = 45
 GLOBAL_PCT = 30.0
 DEDUPE_OPEN_H = 6
 DEDUPE_ALERT_H = 24
+# Una dedicada «activandose» (ranura assigned, esta base duena y sin su acuse
+# `applied`) mas de este tiempo desde `boundAt` es una averia, no una espera.
+DED_ACTIVANDOSE_MAX_S = int(os.environ.get("DED_ACTIVANDOSE_MAX_S", "900"))
+# Tope de VMs que guarda una incidencia de IP (todas se remiden hasta cerrarla).
+AFECTADAS_TOPE = 100
 
 # --- ANTI-RUIDO de 'lento' (medido el 13-09-2026) -----------------------
 # Tres pasadas de b1 seguidas (09:47/10:47/12:47 UTC) marcaron "certeza alta"
@@ -645,6 +655,37 @@ def estado_ded(slot, server_id: str, vmid: int, espejo, main: str | None, espera
     return "activa"
 
 
+def activacion_vencida(slot, now, max_s: int = None) -> bool:
+    """«Activandose» mas de `max_s` segundos desde `boundAt` (o sin `boundAt`
+    legible: una ranura sin fecha no puede esperar para siempre)."""
+    max_s = DED_ACTIVANDOSE_MAX_S if max_s is None else max_s
+    t = (slot or {}).get("boundAt") or (slot or {}).get("assignedAt")
+    if t is None or not hasattr(t, "timestamp"):
+        return True
+    try:
+        return (now.timestamp() - t.timestamp()) > max_s
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+def fusiona_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE) -> list:
+    """Lista de VMs de una incidencia de IP abierta + las afectadas NUEVAS de
+    esta pasada (por vmid, sin duplicar; las de siempre primero). Todas se
+    remiden hasta cerrarla: una B detectada con la incidencia de A abierta ya
+    no se pierde (Codex r2 #10 resto)."""
+    out, vistos = [], set()
+    for x in list(viejas or []) + list(nuevas or []):
+        try:
+            v = int((x or {}).get("vmid"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if v in vistos:
+            continue
+        vistos.add(v)
+        out.append(x)
+    return out[:tope]
+
+
 def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
     """Muestreo rotatorio por nodo: cada hora avanza `por_nodo` posiciones, asi
     que en ceil(len/por_nodo) horas se mide TODO el nodo, y el giro sigue de un
@@ -843,6 +884,7 @@ def main() -> int:
     pares = {}
     dedicadas = {}
     activandose = {}
+    vencidas = []
     pares_todos = {}
     por_nodo_cands = {}
     for snap in q.select(["proxmoxId", "nodeId", "maintenance",
@@ -876,6 +918,10 @@ def main() -> int:
                 dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
             elif est == "activandose":
                 activandose[vmid_c] = {ded["hel"], ded["fsn"]}
+                if activacion_vencida(ranuras.get(snap.id), datetime.now(timezone.utc)):
+                    vencidas.append({"vmid": vmid_c, "nodeId": nid, "vista": None,
+                                     "veredicto": f"dedicada:activandose>{DED_ACTIVANDOSE_MAX_S // 60}min",
+                                     "dedHel": ded["hel"], "dedFsn": ded["fsn"]})
 
     # --- muestreo rotatorio -------------------------------------------------
     # Determinista dentro de la pasada (mismo nodo -> mismo orden) pero girando
@@ -1034,7 +1080,7 @@ def main() -> int:
 
     def presenta(doc_id: str, payload: dict):
         if dry:
-            log(f"DRY-RUN presentaria: {doc_id} {json.dumps(payload)[:200]}")
+            log(f"DRY-RUN presentaria: {doc_id} {json.dumps(payload, default=str)[:200]}")
             return
         ref = coll.document(doc_id)
         snap = ref.get()
@@ -1045,7 +1091,14 @@ def main() -> int:
                       and now - created < timedelta(hours=DEDUPE_OPEN_H))
             avisado = alerted and now - alerted < timedelta(hours=DEDUPE_ALERT_H)
             if fresco or avisado:
-                ref.update({"lastSeenAt": firestore.SERVER_TIMESTAMP})
+                upd = {"lastSeenAt": firestore.SERVER_TIMESTAMP}
+                if "vmsFuera" in payload and not d.get("resolvedAt"):
+                    junta = fusiona_afectadas(d.get("vmsFuera"), payload["vmsFuera"])
+                    if len(junta) != len(d.get("vmsFuera") or []):
+                        upd["vmsFuera"] = junta
+                        log(f"{doc_id}: {len(junta) - len(d.get('vmsFuera') or [])} VM(s) afectada(s) "
+                            "nueva(s) añadida(s) a la incidencia abierta")
+                ref.update(upd)
                 log(f"ya en curso: {doc_id}")
                 return
             ref.delete()  # recrear para re-disparar el trigger
@@ -1122,9 +1175,13 @@ def main() -> int:
         if activandose:
             log(f"dedicada: {len(activandose)} VM(s) activandose (esta base aun no acuso el "
                 f"binding), sin juzgar: {sorted(activandose)[:10]}")
+        if vencidas:
+            log(f"dedicada: {len(vencidas)} VM(s) activandose desde hace mas de "
+                f"{DED_ACTIVANDOSE_MAX_S // 60} min: AVERIA {[x['vmid'] for x in vencidas][:10]}")
+            ip_fuera += vencidas
         if ip_fuera:
             presenta(f"EGRESSIP-{region}", {
-                "kind": "egress_ip", "vmsFuera": ip_fuera[:30], "vmsConPool": ip_medidas,
+                "kind": "egress_ip", "vmsFuera": ip_fuera[:AFECTADAS_TOPE], "vmsConPool": ip_medidas,
                 "correctas": cuenta["propia"] + cuenta_ded["propia"],
                 "delPar": cuenta["del_par"] + cuenta_ded["del_par"],
             })
