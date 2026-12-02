@@ -381,3 +381,84 @@ def test_ack_transaction_rechecks_release_id(sbn, monkeypatch):
         return _Proc(1)
     monkeypatch.setattr(sbn, "_conntrack", ct)
     assert sbn._ded_ack_releases({"hel": {}, "fsn": {}}) == 0 and fs.updates == []
+
+
+# --- local cache: written only after a successful apply; never acks ------------
+
+def _structure(sbn, monkeypatch, apply_ok=True):
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+    monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
+    acks = []
+    monkeypatch.setattr(sbn, "_ded_ack_releases", lambda vivos: acks.append(1) or 0)
+
+    def apply(lines):
+        if not apply_ok:
+            raise SystemExit(1)
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", apply)
+    return acks
+
+
+class _CfgFS:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def client(self):
+        return self
+
+    def collection(self, _):
+        return self
+
+    def document(self, _):
+        return self
+
+    def get(self):
+        raw = self.raw
+
+        class S:
+            exists = raw is not None
+
+            def to_dict(self):
+                return dict(raw)
+        return S()
+
+
+def test_dedicated_cache_written_only_after_successful_apply(sbn, monkeypatch):
+    monkeypatch.setattr(sbn, "firestore", _CfgFS(ded()), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    raw = sbn.load_dedicated_config()
+    assert raw == ded() and not sbn.EGRESS_DED_CONFIG_CACHE.exists()   # reading does not cache
+    acks = _structure(sbn, monkeypatch, apply_ok=False)
+    sbn.reconcile_egress_dedicated({}, raw, pools())
+    assert not sbn.EGRESS_DED_CONFIG_CACHE.exists() and acks == []     # failed apply: no cache, no ack
+    acks = _structure(sbn, monkeypatch, apply_ok=True)
+    sbn.reconcile_egress_dedicated({}, raw, pools())
+    assert json.loads(sbn.EGRESS_DED_CONFIG_CACHE.read_text())["config"]["enabled"] is True
+    assert acks == [1]
+
+
+def test_config_from_cache_is_applied_but_never_acks_nor_rewrites_cache(sbn, monkeypatch):
+    sbn.EGRESS_DED_CONFIG_CACHE.write_text(json.dumps({"config": ded()}))
+    before = sbn.EGRESS_DED_CONFIG_CACHE.read_text()
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)        # Firestore down
+    raw = sbn.load_dedicated_config()
+    assert isinstance(raw, sbn._FromCache) and raw["enabled"] is True
+    acks = _structure(sbn, monkeypatch)
+    applied = []
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: applied.append(lines))
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    sbn.reconcile_egress_dedicated(d, raw, pools())
+    assert any("10.64.0.1 : 198.51.100.1" in l for l in applied[0])   # still applied from the cache
+    assert acks == [] and sbn.EGRESS_DED_CONFIG_CACHE.read_text() == before
+
+
+def test_no_firestore_no_cache_is_off_and_not_cached(sbn, monkeypatch):
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    raw = sbn.load_dedicated_config()
+    assert raw is sbn.NO_CONFIG and not raw
+    acks = _structure(sbn, monkeypatch)
+    applied = []
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: applied.append(lines))
+    sbn.reconcile_egress_dedicated(desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "")), raw, pools())
+    assert not any("add element" in l for l in applied[0])
+    assert acks == [] and not sbn.EGRESS_DED_CONFIG_CACHE.exists()

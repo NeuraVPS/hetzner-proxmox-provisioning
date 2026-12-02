@@ -1231,30 +1231,50 @@ def _egress_maps_exist() -> bool:
     return True
 
 
-def _load_config_doc(doc_id: str, cache: Path) -> dict | None:
-    """`config/<doc_id>` crudo. Firestore primero (y se cachea en disco);
-    si Firestore no contesta, la ultima copia buena. None = ausente."""
+class _FromCache(dict):
+    """Config leida de la cache local (Firestore no contesto)."""
+
+
+class _NoConfig:
+    """Ni Firestore ni cache: para el plan es «ausente», pero no se cachea."""
+
+    def __bool__(self):
+        return False
+
+
+NO_CONFIG = _NoConfig()
+
+
+def _write_config_cache(doc_id: str, cache: Path, raw) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"config": raw}, default=str, sort_keys=True))
+        os.replace(tmp, cache)
+    except OSError as e:
+        logger.warning("egress: no pude cachear config/%s: %s", doc_id, e)
+
+
+def _load_config_doc(doc_id: str, cache: Path, write_cache: bool = True):
+    """`config/<doc_id>` crudo. Firestore primero (y se cachea en disco salvo
+    write_cache=False); si Firestore no contesta, la ultima copia buena
+    (_FromCache). None = ausente; NO_CONFIG = ni Firestore ni cache."""
     try:
         if not ensure_firebase():
             raise RuntimeError("firebase no disponible")
         snap = firestore.client().collection("config").document(doc_id).get()
         raw = (snap.to_dict() or {}) if snap.exists else None
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"config": raw}, default=str, sort_keys=True))
-            os.replace(tmp, cache)
-        except OSError as e:
-            logger.warning("egress: no pude cachear config/%s: %s", doc_id, e)
+        if write_cache:
+            _write_config_cache(doc_id, cache, raw)
         return raw
     except Exception as e:  # pylint: disable=broad-except
         try:
             cached = json.loads(cache.read_text()).get("config")
             logger.warning("egress: Firestore no disponible (%s); uso la cache de %s", e, doc_id)
-            return cached
+            return _FromCache(cached) if isinstance(cached, dict) else cached
         except (OSError, ValueError):
             logger.warning("egress: sin Firestore ni cache (%s); config/%s APAGADA", e, doc_id)
-            return None
+            return NO_CONFIG if not write_cache else None
 
 
 def load_egress_config() -> dict | None:
@@ -1539,9 +1559,12 @@ def _ded_maps_exist() -> bool:
     return True
 
 
-def load_dedicated_config() -> dict | None:
-    """`config/egressDedicated` crudo (ver _load_config_doc)."""
-    return _load_config_doc("egressDedicated", EGRESS_DED_CONFIG_CACHE)
+def load_dedicated_config():
+    """`config/egressDedicated` crudo (ver _load_config_doc). Su cache NO se
+    escribe al leer: solo despues de aplicar con exito el mapa
+    (_reconcile_egress_dedicated), para que nunca guarde una config que no
+    llego a aplicarse."""
+    return _load_config_doc("egressDedicated", EGRESS_DED_CONFIG_CACHE, write_cache=False)
 
 
 def _pool_cidrs_lenient(raw) -> list:
@@ -1777,6 +1800,11 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
         for r in EGRESS_REGIONS for priv, pub in sorted(plan[r].items())
     ]
     _apply_nft_transaction(lineas)
+    desde_cache = isinstance(raw, _FromCache)
+    if not desde_cache and not isinstance(raw, _NoConfig):
+        # Firestore contesto y el mapa se aplico: ahora si, esta es la
+        # ultima config buena para un arranque sin Firestore.
+        _write_config_cache("egressDedicated", EGRESS_DED_CONFIG_CACHE, raw)
     cortadas = 0
     for r in EGRESS_REGIONS:
         for priv, pub in antes[r].items():
@@ -1786,7 +1814,11 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
                     logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
     vivos = {r: _nft_map_elements(m) for r, m in EGRESS_DED_MAPS.items()}
     acks = 0
-    if isinstance(raw, dict) or any(antes.values()):
+    if desde_cache:
+        # Nunca se confirma una liberacion con un mapa construido sobre la
+        # cache: sin Firestore no hay garantia de que la config sea la vigente.
+        notas.append("config de la cache local: sin acks")
+    elif (isinstance(raw, dict) and not isinstance(raw, _NoConfig)) or any(antes.values()):
         acks = _ded_ack_releases(vivos)
     logger.info("dedicada reconcile: hel=%d fsn=%d, %d par(es) retirados (conntrack), "
                 "%d liberacion(es) confirmada(s) | %s",
