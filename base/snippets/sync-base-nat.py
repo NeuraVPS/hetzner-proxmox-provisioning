@@ -1913,6 +1913,22 @@ def _ded_protegidas() -> list[str]:
     return [x for x in ips + EGRESS_PROTECTED_IPV4S if x]
 
 
+def _ack_field_path(key: str) -> str:
+    """`baseAck.<key>` como ruta de campo de Firestore (la clave lleva guiones).
+
+    `firebase_admin.firestore` NO exporta FieldPath en las versiones de las
+    bases (firebase_admin 7.5.0 / google-cloud-firestore 2.29.0): se toma de
+    google.cloud.firestore_v1.field_path y, si faltara, se escribe a mano con
+    comillas invertidas (la clave solo lleva cifras y guiones)."""
+    try:
+        from google.cloud.firestore_v1.field_path import FieldPath
+        return FieldPath("baseAck", key).to_api_repr()
+    except Exception:  # pylint: disable=broad-except
+        if not re.fullmatch(r"[0-9-]+", key or ""):
+            raise ValueError(f"clave de base ilegible: {key!r}")
+        return f"baseAck.`{key}`"
+
+
 def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
     """Confirma las liberaciones pendientes que ESTA base ya cumple.
 
@@ -1961,7 +1977,7 @@ def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
             c = (cur.to_dict() or {}) if cur.exists else {}
             if c.get("state") != "releasing" or c.get("releaseId") != rid:
                 return False
-            path = firestore.FieldPath("baseAck", key).to_api_repr()
+            path = _ack_field_path(key)
             txn.update(ref, {path: {"releaseId": rid, "at": firestore.SERVER_TIMESTAMP,
                                     "host": os.uname().nodename}})
             return True
