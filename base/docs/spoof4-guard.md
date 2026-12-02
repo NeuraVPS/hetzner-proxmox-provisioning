@@ -1,0 +1,47 @@
+# nvx-spoof4: guarda IPv4 anti-suplantación en los nodos
+
+**Estado (02/12/2026): solo modo COUNT, en 3 nodos piloto** (0000242 MT, 0000234 SQX,
+0000266 Kademar), durante 24 h. El modo drop y cualquier tanda a la flota esperan al OK de Iván.
+
+El diseño completo, la evidencia del problema, el coste medido y el plan de flota están en
+[spoof4-guard-propuesta.md](spoof4-guard-propuesta.md) (rama de la IP dedicada, PR #310).
+
+## Qué hace el modo count
+
+- Carga la tabla `bridge nvxspoof4` (hook prerouting, prioridad -300) con el set estático `own4`:
+  `tap<vmid>i<n> . 10.64.<vmid//256>.<vmid%256>`, para los vmid 100–9999 y las NIC i0–i3.
+- Todo paquete IPv4 (o emisor ARP) que entra por un `tap*` con origen en `10.64.0.0/16` y NO casa
+  con `own4` se **cuenta**. El par `tap . IP` queda apuntado en `hit4` / `hitarp` con su propio
+  contador (caduca a las 26 h).
+- **No descarta nada.** No persiste: no toca `/etc/nftables.conf` ni crea unidades, y un reinicio la quita.
+
+## Operación (en el nodo, como root)
+
+```
+python3 /root/nvx-spoof4/nvx-spoof4.py                 # simulacro (nft -c)
+python3 /root/nvx-spoof4/nvx-spoof4.py --apply-count   # cargar en modo count
+python3 /root/nvx-spoof4/nvx-spoof4.py estado          # contadores y pares tap . IP
+python3 /root/nvx-spoof4/nvx-spoof4.py volcar F        # informe a un fichero
+python3 /root/nvx-spoof4/nvx-spoof4.py --remove        # nft delete table bridge nvxspoof4
+```
+
+El script vive en `/root/nvx-spoof4/`, no en `/usr/local/sbin`, porque es una prueba. No lleva
+credenciales; en el 0000266 eso respeta B+.
+
+A las 24 h, una unidad transitoria (`systemd-run --on-active=24h`,
+`nvx-spoof4-volcado-24h`) escribe `/root/nvx-spoof4/volcado-24h.txt`. La tabla NO se quita sola.
+
+## Cómo leer el volcado
+
+- `nv-spoof4` / `nv-spoof4-arp`: paquetes que habrían caído con drop.
+- `hit4` / `hitarp`: qué tap (= vmid) usó qué IP ajena.
+- Falsos positivos que hay que descartar antes de un drop:
+  - una VM con una IP secundaria fija en 10.64;
+  - una NIC `i4+` o un vmid fuera de 100–9999;
+  - una IP de otra VM tras una migración o restauración (el set es estático, así que no debería
+    ocurrir);
+  - DHCP (`0.0.0.0`, no cuenta por diseño).
+
+## Pruebas
+
+`python3 base/snippets/test-spoof4-netns.py`: namespaces, sin root.

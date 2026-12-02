@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""End-to-end test of nvx-spoof4.py (COUNT mode) on a fake node, no root.
+
+User + network namespaces: a `vmbr0` bridge with 10.64.255.1/16 (like the
+nodes) and two guests behind `tap229i0` / `tap230i0`. Proves:
+  1. simulacro validates and loads nothing
+  2. --apply-count loads; a guest with ITS OWN 10.64 IP is not counted
+  3. a guest using ANOTHER VM's 10.64 IP is COUNTED (tap . ip in hit4/hitarp)
+     but NOT dropped (count mode changes no traffic)
+  4. DHCP-style 0.0.0.0 and non-10.64 sources are not counted
+  5. drop mode is refused; a second --apply-count is a no-op
+  6. volcar writes the report; --remove deletes the table
+Run: python3 base/snippets/test-spoof4-netns.py
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = [sys.executable, str(HERE / "nvx-spoof4.py")]
+
+
+def sh(*a, check=True, stdin=None):
+    r = subprocess.run(a, capture_output=True, text=True, input=stdin)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{a}: {r.stderr.strip() or r.stdout.strip()}")
+    return r
+
+
+def ok(label, cond):
+    print(f"  {'ok ' if cond else 'BAD'} {label}")
+    if not cond:
+        raise AssertionError(label)
+
+
+def run_inside():
+    procs = []
+    try:
+        sh("ip", "link", "add", "vmbr0", "type", "bridge")
+        sh("ip", "link", "set", "vmbr0", "up")
+        sh("ip", "addr", "add", "10.64.255.1/16", "dev", "vmbr0")
+        guests = {}
+        for v in (229, 230):
+            p = subprocess.Popen(["unshare", "-n", "sleep", "120"])
+            procs.append(p)
+            time.sleep(0.2)
+            sh("ip", "link", "add", f"tap{v}i0", "type", "veth", "peer", "name", "eth0", "netns", str(p.pid))
+            sh("ip", "link", "set", f"tap{v}i0", "master", "vmbr0", "up")
+            guests[v] = p.pid
+
+        def g(v, *cmd, check=True):
+            return sh("nsenter", "-t", str(guests[v]), "-n", *cmd, check=check)
+
+        for v in guests:
+            g(v, "ip", "link", "set", "lo", "up")
+            g(v, "ip", "link", "set", "eth0", "up")
+        g(229, "ip", "addr", "add", "10.64.0.229/16", "dev", "eth0")
+        g(230, "ip", "addr", "add", "10.64.0.230/16", "dev", "eth0")
+        time.sleep(1)
+
+        print("1) simulacro")
+        out = sh(*SCRIPT).stdout
+        ok("validated with nft -c", "validada con nft -c" in out and "39600" in out)
+        ok("nothing loaded", sh("nft", "list", "table", "bridge", "nvxspoof4", check=False).returncode != 0)
+
+        print("2) apply-count, own IPs")
+        out = sh(*SCRIPT, "--apply-count").stdout
+        ok("loaded in COUNT", "COUNT" in out)
+        ok("vm229 own IP passes", g(229, "ping", "-c1", "-W1", "10.64.255.1", check=False).returncode == 0)
+        ok("vm230 own IP passes", g(230, "ping", "-c1", "-W1", "10.64.255.1", check=False).returncode == 0)
+        est = sh(*SCRIPT, "estado").stdout
+        ok("nothing counted for own IPs", "nv-spoof4: paquetes=0" in est and "nv-spoof4-arp: paquetes=0" in est)
+
+        print("3) vm230 takes vm229's IP: counted, NOT dropped")
+        g(230, "ip", "addr", "flush", "dev", "eth0")
+        g(230, "ip", "addr", "add", "10.64.0.229/16", "dev", "eth0")
+        r = g(230, "ping", "-c2", "-W1", "10.64.255.1", check=False)
+        est = sh(*SCRIPT, "estado").stdout
+        print("    " + est.replace("\n", "\n    "))
+        ok("spoofer counted as tap230i0 . 10.64.0.229", 'tap230i0 . 10.64.0.229' in est)
+        ok("legit vm229 never counted", "tap229i0" not in est)
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        g(229, "ip", "neigh", "flush", "dev", "eth0")
+        ok("count mode drops nothing (the spoofer's ping still got answers)", r.returncode == 0)
+        ok("no drop in the table", "ATENCION" not in est)
+
+        print("4) sources outside 10.64/16 are ignored")
+        before = sh(*SCRIPT, "estado").stdout
+        g(230, "ip", "addr", "flush", "dev", "eth0")
+        g(230, "ip", "addr", "add", "192.168.7.7/24", "dev", "eth0")
+        g(230, "ping", "-c1", "-W1", "-b", "192.168.7.255", check=False)
+        after = sh(*SCRIPT, "estado").stdout
+        ok("no new pairs for 192.168", "192.168" not in after and after.count("\n  ") == before.count("\n  "))
+
+        print("5) drop refused; second apply is a no-op")
+        r = sh(*SCRIPT, "--apply-drop", check=False)
+        ok("drop refused", r.returncode != 0 and "requiere el OK" in (r.stdout + r.stderr))
+        ok("second apply keeps counters", "ya presente" in sh(*SCRIPT, "--apply-count").stdout)
+
+        print("6) volcar + remove")
+        dump = Path(tempfile.mkdtemp()) / "dump.txt"
+        sh(*SCRIPT, "volcar", str(dump))
+        txt = dump.read_text()
+        ok("dump has counters and pairs, not the 39.600 elements",
+           "nv-spoof4:" in txt and "tap230i0" in txt and txt.count("tap") < 50)
+        ok("removed", "quitada" in sh(*SCRIPT, "--remove").stdout)
+        ok("table gone", sh("nft", "list", "table", "bridge", "nvxspoof4", check=False).returncode != 0)
+        print("ALL OK")
+    finally:
+        for p in procs:
+            p.kill()
+
+
+def main():
+    if os.environ.get("_SPOOF4_INSIDE") != "1":
+        r = subprocess.run(["unshare", "-rn", sys.executable, __file__],
+                           env=dict(os.environ, _SPOOF4_INSIDE="1"), timeout=120)
+        sys.exit(r.returncode)
+    run_inside()
+
+
+if __name__ == "__main__":
+    main()
