@@ -1272,6 +1272,36 @@ def test_late_ack_pass_never_cuts_the_next_binding(sbn, monkeypatch):
     assert sbn._ded_ack_releases(set(), ledger_pass, FAR) == 0 and ct == []
 
 
+def test_late_flush_skips_when_this_base_already_acked_the_release(sbn, monkeypatch):
+    """Model counterexample (ipded_model `release_reactivate`, bases 631fb45):
+    pass 1 removes the pair and queues its flush; pass 2 of this base acks the
+    release; pass 1 re-reads the slot (releasing) and, before its conntrack -D,
+    the other base acks, the order reactivates on the SAME vmid and a guest
+    opens a session -> the late -D cut the new binding. With this base's ack
+    already present the flush is skipped (the ack cleaned the whole IP); with
+    it missing, nobody can complete the release while ded_lock is held."""
+    key = MAIN.replace(".", "-")
+    slot = {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1",
+            "fsn": "203.0.113.1", "vmid": 1, "baseAck": {key: {"releaseId": "r1"}}}
+    now = {"1": slot}
+    _ack_world(sbn, monkeypatch, now)
+    ct = []
+    monkeypatch.setattr(sbn, "_ded_flush_pair", lambda p, q: ct.append(("pair", p, q)) or True)
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+    # the ack of an OLDER release does not count: flush
+    now["1"] = dict(slot, releaseId="r2")
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 1
+    assert ct == [("pair", "10.64.0.1", "198.51.100.1")]
+    # only the other base acked: flush (this base's ack is still pending)
+    ct.clear()
+    now["1"] = dict(slot, baseAck={"116-202-118-221": {"releaseId": "r1"}})
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 1 and len(ct) == 1
+    # unreadable MAIN_IPV4: cannot tell, leave it to the ack
+    ct.clear()
+    monkeypatch.setattr(sbn, "MAIN_IPV4", "nope")
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+
+
 def test_ack_deletes_the_retired_pair_then_the_whole_ip_and_rechecks_the_live_map(sbn, monkeypatch):
     slots = {"1": {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1",
                    "fsn": "203.0.113.1", "vmid": 5}}

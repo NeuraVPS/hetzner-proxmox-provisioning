@@ -68,7 +68,12 @@ Aquí solo va lo que toca a una base.
     de `conntrack -D -s <privada> -q <dedicada>` se **relee la ranura**. Si ya tiene un binding
     nuevo (`assigned`), o Firestore no contesta, no se toca nada (Codex r2 #4: una limpieza
     atrasada nunca corta al siguiente; el binding nuevo solo existe tras los acks, que ya
-    exigieron conntrack limpia).
+    exigieron conntrack limpia). Tampoco se toca nada si la ranura está en retirada y **esta
+    base ya dio su ack** de ese `releaseId`: ese ack ya borró todas las sesiones de la IP, y
+    entre la relectura y el `-D` la otra base podría completar la liberación y devolverla a la
+    MISMA instancia, con la misma privada. El checker de functions lo encontró (escenario
+    `release_reactivate`). Si falta el ack de esta base, como `ded_lock` está tomado, nadie
+    puede completarla mientras se borra.
   - **Ack de una liberación**: se relee la ranura y tiene que seguir `releasing`, con el mismo
     `releaseId` y **sin el ack de esta base**. Como el ack que falta es el suyo y `ded_lock`
     impide que otra pasada de esta base lo dé, nadie puede reasignar la IP mientras se borran

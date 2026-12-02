@@ -2214,7 +2214,20 @@ def _ded_flush_retired(flush, deadline: float) -> int:
     IP: si ya tiene un binding NUEVO (`assigned`; solo se concede tras los acks
     de las dos bases, que ya exigieron conntrack limpia) no se toca -- una
     limpieza atrasada nunca corta al siguiente (Codex r2 #4). Si Firestore no
-    contesta, tampoco: el ack de la liberacion limpiara la IP entera."""
+    contesta, tampoco: el ack de la liberacion limpiara la IP entera.
+
+    Tampoco se toca si la ranura esta en retirada y ESTA base ya dio su ack de
+    ese releaseId (lo dio otra pasada, que comprobo la IP fuera de los mapas
+    vivos y borro TODAS sus sesiones): la limpieza ya esta hecha y, entre esta
+    lectura y el `conntrack -D`, la otra base podria completar la liberacion
+    y la ranura volver a la MISMA instancia (mismo vmid y misma privada, binding
+    nuevo). El modelo (functions/tests/ipded_model.py, `release_reactivate`)
+    encontro ese corte. Con el ack de esta base pendiente y ded_lock tomado,
+    nadie puede completarla mientras se borra."""
+    try:
+        clave = str(ipaddress.IPv4Address(MAIN_IPV4)).replace(".", "-")
+    except ValueError:
+        clave = None
     hechos = 0
     for item in flush:
         priv, pub, slot_id = (tuple(item) + (None,))[:3]
@@ -2228,6 +2241,13 @@ def _ded_flush_retired(flush, deadline: float) -> int:
                 logger.info("dedicada: %s -> %s: la ranura %s tiene binding vigente o no se pudo "
                             "leer; conntrack intacto", priv, pub, slot_id)
                 continue
+            if isinstance(cur, dict) and cur.get("state") in DED_RETIRING_STATES:
+                mio = (cur.get("baseAck") or {}).get(clave) if clave else None
+                if clave is None or (isinstance(mio, dict) and cur.get("releaseId")
+                                     and mio.get("releaseId") == cur.get("releaseId")):
+                    logger.info("dedicada: %s -> %s: la ranura %s ya tiene mi ack (o MAIN_IPV4 "
+                                "ilegible); conntrack intacto", priv, pub, slot_id)
+                    continue
         if not _ded_flush_pair(priv, pub):
             logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
         hechos += 1
