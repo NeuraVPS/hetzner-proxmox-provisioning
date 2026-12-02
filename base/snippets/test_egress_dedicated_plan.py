@@ -436,6 +436,7 @@ def _structure(sbn, monkeypatch, apply_ok=True):
     acks = []
     monkeypatch.setattr(sbn, "_ded_ack_releases", lambda b, l, dl: acks.append(1) or 0)
     monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: {})
+    monkeypatch.setattr(sbn, "_ded_ledger_releasing", lambda: {})
 
     def apply(lines):
         if not apply_ok:
@@ -902,3 +903,30 @@ def test_migration_paths_resync_the_dedicated_element(sbn, monkeypatch):
     monkeypatch.setattr(sbn, "firestore_server_for_vmid", lambda vmid: fresh)
     sbn.sync_single_vmid(1096, sbn._server_entry(ip6), delete_only=False, ipv6_override=True)  # ... create
     assert seen[-1] == ("0000234-AX162-2-LTD", "198.51.100.5")
+
+
+
+def test_ledger_read_is_bounded_when_nobody_uses_the_dedicated_ip(sbn, monkeypatch):
+    reads = []
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: None)
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: reads.append("all") or {})
+    monkeypatch.setattr(sbn, "_ded_ledger_releasing", lambda: reads.append("releasing") or {})
+    live = {}
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: live.get(m, {}))
+    nobody = {7: sbn._server_entry("2a01::7", ipv4="10.64.0.7", node_id=NODE)}
+    sbn.reconcile_egress_dedicated(nobody, ded(), pools())
+    assert reads == ["releasing"]                       # small query, still acks
+    assert sbn._DED_PENDING["acks"] is not None
+    reads.clear()
+    sbn.reconcile_egress_dedicated(desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1")), ded(), pools())
+    assert reads == ["all"]                             # someone has a pair
+    reads.clear()
+    live["egress_ded_hel4"] = {("10.64.0.1", "tun-hp6"): "198.51.100.1"}
+    sbn.reconcile_egress_dedicated(nobody, ded(), pools())
+    assert reads == ["all"]                             # live elements: owners needed
+    reads.clear()
+    sbn.reconcile_egress_dedicated(nobody, sbn._FromCache(ded()), pools())
+    assert reads == []                                  # cache: no ledger at all

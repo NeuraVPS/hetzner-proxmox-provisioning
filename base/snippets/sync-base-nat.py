@@ -425,6 +425,18 @@ def _ded_ledger_all() -> dict[str, dict] | None:
         return None
 
 
+def _ded_ledger_releasing() -> dict[str, dict] | None:
+    """Solo las ranuras `releasing` (para los acks), o None si no se pudo leer."""
+    try:
+        coll = firestore.client().collection("egressDedicatedSlots")
+        q = (coll.where(filter=FieldFilter("state", "==", "releasing")) if FIELD_FILTER_AVAILABLE
+             else coll.where("state", "==", "releasing"))
+        return {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer las liberaciones pendientes: %s", e)
+        return None
+
+
 def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
     """Como _ded_validated_raw, pero NUNCA lanza: un fallo de la dedicada no
     puede abortar el reparto de los pools ni el DNAT (sin dedicada, sin mas)."""
@@ -2037,16 +2049,25 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
     if callable(pools_raw):
         pools_raw = pools_raw()
     fresca = isinstance(raw, dict) and not isinstance(raw, _FromCache)
+    antes = {r: _nft_ded_elements(m) for r, m in EGRESS_DED_MAPS.items()}
     # El ledger se lee UNA vez por pasada. Sin el (o con config de cache) los
-    # mapas quedan vacios y no se confirma nada.
-    ledger = _ded_ledger_all() if fresca else None
+    # mapas quedan vacios y no se confirma nada. Coste: con la dedicada en uso,
+    # cada sync lee todas las ranuras vivas (<=126 por par de /25; ~100-250
+    # lecturas). Si nadie del estado tiene dedicada y los mapas estan vacios,
+    # basta con las ranuras `releasing` (para los acks): una consulta pequeña.
+    if not fresca:
+        ledger = None
+    elif any(ent.get("egressDedHel") or ent.get("egressDedFsn") for ent in desired.values()) \
+            or any(antes.values()):
+        ledger = _ded_ledger_all()
+    else:
+        ledger = _ded_ledger_releasing()
     limpiadas = _ded_sanitize(desired, ledger) if ledger is not None else 0
     plan, notas, cidrs = dedicated_plan(desired, raw, pools_raw, MAIN_IPV4, ledger,
                                         _ded_protegidas())
     _ensure_blackholes(cidrs)
     if fresca and cidrs:
         _ded_sync_blackholes(cidrs)
-    antes = {r: _nft_ded_elements(m) for r, m in EGRESS_DED_MAPS.items()}
     lineas = [f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}" for m in EGRESS_DED_MAPS.values()]
     lineas += [
         f'add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} '
@@ -2075,6 +2096,11 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
     _DED_PENDING["flush"].extend(retirar)
     if fresca and ledger is not None:
         vivos = {pub for m in EGRESS_DED_MAPS.values() for pub in _nft_ded_elements(m).values()}
+        # Tras _ded_sanitize, el estado solo conserva pares con ranura `assigned`
+        # del MISMO vmid en este ledger, asi que una IP de una ranura `releasing`
+        # no deberia aparecer aqui. Se comprueba igual como cinturon: si el
+        # ledger cambia entre lecturas, o si un fallo dejo el estado a medias,
+        # mejor no confirmar que confirmar con una IP aun referida localmente.
         en_estado = {str(p) for ent in desired.values()
                      for p in (ent.get("egressDedHel"), ent.get("egressDedFsn")) if p}
         _DED_PENDING["acks"] = (vivos | en_estado, ledger)
