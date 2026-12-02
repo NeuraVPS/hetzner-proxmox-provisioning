@@ -732,6 +732,32 @@ def actualiza_existente(d: dict, payload: dict, now, ts, open_h: float, alert_h:
     return upd
 
 
+def renueva_payload(d: dict, payload: dict) -> dict:
+    """Payload con el que se RECREA (para re-disparar el aviso) una incidencia
+    que sigue ABIERTA pero cuyo aviso tiene mas de DEDUPE_ALERT_H. Conserva su
+    historial (Codex r4 #7a): afectadas registradas + las nuevas, la marca de
+    truncamiento y las observadas, y la cuenta de pasadas limpias vuelve a 0
+    (esta pasada ha visto un fallo). Antes se recreaba solo con las afectadas
+    de la pasada actual: una incidencia truncada que ahora cupiera en el tope
+    perdia la marca y podia cerrarse tras una sola pasada. Una incidencia ya
+    RESUELTA fuera de la ventana es nueva: payload tal cual."""
+    if d.get("resolvedAt") or "vmsFuera" not in payload:
+        return payload
+    junta, observadas, trunc = junta_afectadas(d.get("vmsFuera"), payload["vmsFuera"])
+    out = dict(payload, vmsFuera=junta)
+    trunc = trunc or bool(d.get("afectadasTruncadas")) or bool(payload.get("afectadasTruncadas"))
+    if trunc:
+        out["afectadasTruncadas"] = True
+        out["afectadasObservadas"] = max(observadas, int(d.get("afectadasObservadas") or 0),
+                                         int(payload.get("afectadasObservadas") or 0))
+        out["pasadasLimpias"] = 0
+    out["abiertaDesde"] = d.get("abiertaDesde") or d.get("createdAt")
+    out["renovaciones"] = int(d.get("renovaciones") or 0) + 1
+    if d.get("reopenCount"):
+        out["reopenCount"] = d.get("reopenCount")
+    return out
+
+
 def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
     """Muestreo rotatorio por nodo: cada hora avanza `por_nodo` posiciones, asi
     que en ceil(len/por_nodo) horas se mide TODO el nodo, y el giro sigue de un
@@ -767,11 +793,14 @@ def cierre_ip(afectadas, candidatas, correctas, truncada: bool, limpias_previas:
     """(cerrar, pendientes, limpias) para una pasada SIN ningun fallo en la
     region. Sin truncar: cierra si las afectadas registradas que siguen
     encendidas se han remedido bien (como siempre). Truncada: ademas cuenta
-    esta pasada limpia y cierra al llegar a `k` consecutivas (un fallo en la
-    region pone el contador a 0, ver actualiza_existente)."""
+    esta pasada limpia y cierra al llegar a `k` consecutivas. Un fallo en la
+    region (actualiza_existente) o una registrada encendida sin remedir bien
+    (aqui: pendientes) ponen el contador a 0."""
     pend = pendientes_de_cierre(afectadas, candidatas, correctas)
     if pend:
-        return False, pend, int(limpias_previas or 0)
+        # Una pasada que no ha remedido bien a TODAS las registradas no es
+        # limpia con la cobertura exigida: reinicia la secuencia (Codex r4 #7b).
+        return False, pend, 0
     if not truncada:
         return True, set(), int(limpias_previas or 0)
     limpias = int(limpias_previas or 0) + 1
@@ -1168,7 +1197,10 @@ def main() -> int:
                 ref.update(upd)
                 log(f"ya en curso: {doc_id}")
                 return
-            ref.delete()  # recrear para re-disparar el trigger
+            # recrear para re-disparar el trigger, CON su historial si sigue
+            # abierta (Codex r4 #7a)
+            payload = renueva_payload(d, payload)
+            ref.delete()
         ref.set(dict(payload,
                      state="open", reportedBy=hostname, region=region,
                      createdAt=firestore.SERVER_TIMESTAMP,
@@ -1288,7 +1320,11 @@ def main() -> int:
                                                   bool(d.get("afectadasTruncadas")),
                                                   d.get("pasadasLimpias"))
                 if pend:
-                    log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}")
+                    if int(d.get("pasadasLimpias") or 0):
+                        snap.reference.update({"pasadasLimpias": 0})
+                    log(f"{snap.id} sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}"
+                        + (" (secuencia de pasadas limpias reiniciada)"
+                           if d.get("afectadasTruncadas") else ""))
                     continue
                 if not cerrar:
                     snap.reference.update({"pasadasLimpias": limpias})

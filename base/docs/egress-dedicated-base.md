@@ -15,7 +15,7 @@ Aquí solo va lo que toca a una base.
 | `snippets/persist-egress-dedicated-nft.py` | `/usr/local/sbin/` | Estructura (mapas, cadena `egress_dedicated` y salto **antes** de `egress_pools`), en vivo y en `/etc/nftables.conf` validado con `nft -c`. Requiere la estructura de los pools. |
 | `snippets/base-nat-boot.sh` | `/usr/local/sbin/` | Repone al arrancar las rutas nulas de `EGRESS_DEDICATED_CIDRS`. |
 | `snippets/persist-audit.sh` | se ejecuta por stdin | Líneas «dedicada: …». |
-| `run_remotes/neuravps-egresscheck.py` | `/usr/local/sbin/` | La sonda horaria entiende la dedicada (sin falsas alarmas `egress_ip`). Reabre una incidencia que reaparece; con más de 100 afectadas no barre la región: cierra tras 3 pasadas limpias consecutivas (evidencia estadística; ver docs/EGRESS_IPV4_DEDICADA.md §5 de NeuraVPS). |
+| `run_remotes/neuravps-egresscheck.py` | `/usr/local/sbin/` | La sonda horaria entiende la dedicada (sin falsas alarmas `egress_ip`). Reabre una incidencia que reaparece; con más de 100 afectadas no barre la región: cierra tras 3 pasadas limpias consecutivas (evidencia estadística; ver docs/EGRESS_IPV4_DEDICADA.md §5 de NeuraVPS). Una pasada que no remide bien a alguna afectada registrada y encendida reinicia la secuencia; al renovar el aviso tras más de 24 h, la incidencia abierta se recrea CON su historial (afectadas, truncamiento, observadas), nunca solo con la pasada actual. |
 
 ## Reglas que respeta
 
@@ -100,7 +100,13 @@ Aquí solo va lo que toca a una base.
   - Solo esta base escribe su clave, y todas sus pasadas lo hacen bajo `state_lock`: dos
     pasadas ya no pueden escribir en orden inverso. Transacción que comprueba
     `state == assigned` y el mismo `bindingId`; solo escribe cuando cambia algo, con tope
-    `DED_APPLIED_BUDGET_S` (10 s).
+    `DED_APPLIED_BUDGET_S` (10 s) solo para los acuses afirmativos.
+  - Las retiradas no dependen del tope (Codex r3 #4) y, con más de una, van **en bloque**
+    (Codex r4 #5): un `get_all` y un commit con precondición `last_update_time` por cada 400
+    ranuras. Si una ranura cambió entre la lectura y el commit, falla el commit entero y ese
+    bloque pasa a una transacción por ranura. 126 retiradas = 2 RPC en vez de 126
+    transacciones (~3 RPC cada una; del orden de 10–15 s bajo el lock con ~40 ms por RPC,
+    medido solo lectura desde el puesto del operador, no desde las bases).
   - Si el reconcile falla, se retiran los acuses con el ledger de esa pasada antes de vaciar
     los mapas.
   - **Excepción documentada:** con Firestore caído la base vacía los mapas pero no puede
@@ -116,8 +122,26 @@ Aquí solo va lo que toca a una base.
   dos mapas están vacíos; si `nft` no se puede leer, se intenta igual.
   - Los pools siguen su regla de siempre: abortar y conservar el estado.
   - No se toca conntrack ni se confirma nada.
+- **Dueño de un vmid: una sola regla** (`_owner_pick`, Codex r4 #4) para `sync <vmid>`, el
+  sync completo (arranque) y `sync egress`: el doc vivo; uno en borrado nunca gana a uno vivo;
+  si solo quedan docs en borrado, el de menor id con IPv6 (sin dedicada); dos vivos = sin
+  dueño (el completo y `sync egress` conservan la entrada anterior sin dedicada; `sync <vmid>`
+  da lectura incompleta). `sync <vmid>` lee con UNA consulta `proxmoxId in [entero, texto]`:
+  una sola instantánea, así que un cambio de tipo entre dos consultas ya no da una ausencia
+  falsa.
+- **Lectura incompleta en `sync <vmid>` = pendiente, nunca éxito** (Codex r4 #1). Si no se
+  sabe quién es el dueño (consulta fallida, Firebase caído, dos vivos, 10 o más docs), la base
+  conserva el último DNAT/pool del estado, retira solo la dedicada de ese vmid y sale con
+  **código 75** (`EXIT_PENDIENTE`). La Cloud Function del firewall reintenta 2 veces y luego lo
+  trata como fallo: revierte el cambio en Firestore y no lo confirma al cliente. Antes salía
+  con éxito y, p. ej., un cierre de RDP pedido por el cliente se daba por aplicado.
 - **Freno sin Firestore.** `EGRESS_DEDICATED_FORCE_OFF=1` en `/etc/default/base-nat` y luego
   `sync-base-nat.py sync egress`.
+- **Restauraciones a mano** (`scripts/restore_vm_from_backup.sh`, modos `new-vm` y
+  `relocate`): antes de recibir nada, lee el ledger con `/etc/firebase-credentials.json` del
+  nodo y se niega a usar un vmid retenido por una retirada sin los dos acks (o ligado a una
+  ranura). Si no puede leerlo, exige `ALLOW_UNCHECKED_VMID=<vmid>` tras comprobarlo con
+  `egress_dedicated_admin.py vmid-check <vmid>` (Codex r4 #3).
 
 ## Coste de un sync (medido el 02/12, #14)
 

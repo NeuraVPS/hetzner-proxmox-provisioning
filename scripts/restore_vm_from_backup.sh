@@ -279,6 +279,9 @@ Environment:
   STORAGE_BOX_BACKUP_PATH  (default /home/backups)
   ZFS_PARENT               (default rpool/data)
   VM_NAME                  override guest name (default: keep backed-up name)
+  ALLOW_UNCHECKED_VMID=N   new-vm/relocate only: proceed with VMID N when the node
+                           cannot read the dedicated-IP ledger, AFTER checking it
+                           with `egress_dedicated_admin.py vmid-check N`
   KEEP_UUIDS=1             when restoring to a DIFFERENT VMID, keep the VM's
                            identity (MAC, vmgenid, smbios1 uuid) instead of
                            regenerating. Only run one of the original / restored
@@ -450,6 +453,75 @@ if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
       echo "WARNING: KEEP_UUIDS relocate keeps the original MAC + vmgenid + smbios uuid," >&2
       echo "         but VMID ${ORIG_VMID} still exists (${ORIG_CONFS[0]}). Running BOTH will" >&2
       echo "         cause MAC/identity conflicts — only run one. Retire VMID ${ORIG_VMID} first." >&2
+    fi
+  fi
+fi
+
+# IP dedicada MT (Codex r4 #3): a vmid whose dedicated-IP retirement is not
+# acked by BOTH bases (or that a slot still binds) must not go to a new VM: a
+# base that still maps `10.64.<vmid> . tun-<node>` would let the new VM leave
+# with another customer's dedicated IPv4. Same rule as egress_dedicated.
+# vmids_held(); the create allocator already skips them. Read from Firestore
+# with the node's /etc/firebase-credentials.json. If it cannot be read, the
+# operator must check from the workstation
+#   functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check <vmid>
+# and confirm with ALLOW_UNCHECKED_VMID=<that same vmid>.
+vmid_held_status() {
+  # exit 0 = free, 3 = held, anything else = could not check
+  python3 - "$1" <<'PY'
+import os, sys
+try:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+    cred = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
+    if not os.path.isfile(cred):
+        print(f"no credentials at {cred}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        firebase_admin.get_app()
+    except ValueError:
+        firebase_admin.initialize_app(credentials.Certificate(cred))
+    vmid = int(sys.argv[1])
+    held = set()
+    for snap in firestore.client().collection("egressDedicatedSlots").stream():
+        d = snap.to_dict() or {}
+        st = d.get("state")
+        rid, req = d.get("releaseId"), d.get("ackRequired")
+        acks = d.get("baseAck") if isinstance(d.get("baseAck"), dict) else {}
+        complete = (st == "releasing" and rid and isinstance(req, list) and req
+                    and all(isinstance(acks.get(k), dict) and acks[k].get("releaseId") == rid
+                            for k in req))
+        if st == "releasing" and complete:
+            continue
+        if st not in ("assigned", "releasing"):
+            print(f"slot {snap.id}: unknown state {st!r}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            v = int(d.get("vmid"))
+        except (TypeError, ValueError):
+            print(f"slot {snap.id}: {st} without vmid (run the preflight)", file=sys.stderr)
+            sys.exit(2)
+        held.add(v)
+    sys.exit(3 if vmid in held else 0)
+except SystemExit:
+    raise
+except Exception as e:  # noqa: BLE001
+    print(f"Firestore check failed: {e!r}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
+  HELD_RC=0
+  vmid_held_status "$TARGET_VMID" || HELD_RC=$?
+  if [[ "$HELD_RC" -eq 3 ]]; then
+    die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is HELD by a dedicated-IP retirement not yet acked by both bases (egressDedicatedSlots). Choose another VMID (see: egress_dedicated_admin.py status)."
+  elif [[ "$HELD_RC" -ne 0 ]]; then
+    if [[ "${ALLOW_UNCHECKED_VMID:-}" == "$TARGET_VMID" ]]; then
+      echo "WARNING: could NOT check VMID ${TARGET_VMID} against the dedicated-IP ledger;" >&2
+      echo "         proceeding because ALLOW_UNCHECKED_VMID=${TARGET_VMID} (operator checked it)." >&2
+    else
+      die "Could not check VMID ${TARGET_VMID} against the dedicated-IP ledger (Firestore). From the workstation run: functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check ${TARGET_VMID} ; if it is free, re-run with ALLOW_UNCHECKED_VMID=${TARGET_VMID}"
     fi
   fi
 fi

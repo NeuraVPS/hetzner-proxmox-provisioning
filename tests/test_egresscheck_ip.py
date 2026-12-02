@@ -293,13 +293,53 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
             self.assertEqual((cerrar, pend, limpias), (False, set(), n))
         cerrar, pend, limpias = ec.cierre_ip(afect, candidatas, afect, True, limpias)
         self.assertEqual((cerrar, limpias), (True, k))
-        # una registrada encendida sin remedir bien: ni cuenta ni cierra
-        self.assertEqual(ec.cierre_ip(afect, candidatas, afect - {7}, True, 2), (False, {7}, 2))
+        # una registrada encendida sin remedir bien: ni cuenta ni cierra, y
+        # REINICIA la secuencia (Codex r4 #7b)
+        self.assertEqual(ec.cierre_ip(afect, candidatas, afect - {7}, True, 2), (False, {7}, 0))
         # un fallo en la región reinicia la cuenta (lo escribe actualiza_existente)
         t = self.NOW - self.timedelta(hours=1)
         d = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": i} for i in range(100)],
              "afectadasTruncadas": True, "afectadasObservadas": 150, "pasadasLimpias": 2}
         self.assertEqual(self._upd(d, {"vmsFuera": [{"vmid": 5}]})["pasadasLimpias"], 0)
+
+    def test_clean_clean_unmeasured_clean_does_not_close(self):
+        """Codex r4 #7b: limpia, limpia, registrada sin medir, limpia -> cerrada.
+        La pasada incompleta reinicia la secuencia: hacen falta 3 seguidas."""
+        afect, candidatas = set(range(100)), set(range(150))
+        limpias, cerradas = 0, []
+        for correctas in (afect, afect, afect - {42}, afect, afect, afect):
+            cerrar, _, limpias = ec.cierre_ip(afect, candidatas, correctas, True, limpias)
+            cerradas.append(cerrar)
+        self.assertEqual(cerradas, [False, False, False, False, False, True])
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn('snap.reference.update({"pasadasLimpias": 0})', src)
+
+    def test_renewed_alert_after_24h_keeps_the_history(self):
+        """Codex r4 #7a: abierta, truncada y avisada hace 25 h -> se recreaba
+        con las afectadas de ESTA pasada; si cabian en 100 perdia la marca de
+        truncamiento y podia cerrar tras una pasada. Ahora se recrea (para el
+        aviso) con su historial."""
+        t = self.NOW - self.timedelta(hours=25)
+        d = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": i} for i in range(100)],
+             "afectadasTruncadas": True, "afectadasObservadas": 180, "pasadasLimpias": 2,
+             "reopenCount": 1}
+        payload = {"kind": "egress_ip", "vmsFuera": [{"vmid": 500}]}
+        self.assertIsNone(self._upd(d, payload))            # se recrea (re-dispara el aviso)
+        nuevo = ec.renueva_payload(d, payload)
+        self.assertTrue(nuevo["afectadasTruncadas"])
+        self.assertEqual(nuevo["afectadasObservadas"], 180)
+        self.assertEqual(nuevo["pasadasLimpias"], 0)
+        self.assertEqual(len(nuevo["vmsFuera"]), ec.AFECTADAS_TOPE)
+        self.assertEqual(nuevo["abiertaDesde"], t)
+        self.assertEqual((nuevo["renovaciones"], nuevo["reopenCount"]), (1, 1))
+        # sin truncar: conserva las afectadas registradas + la nueva
+        d2 = {"createdAt": t, "alertedAt": t, "vmsFuera": [{"vmid": 1}]}
+        self.assertEqual([x["vmid"] for x in ec.renueva_payload(d2, payload)["vmsFuera"]], [1, 500])
+        self.assertNotIn("afectadasTruncadas", ec.renueva_payload(d2, payload))
+        # una RESUELTA fuera de la ventana es una incidencia nueva: tal cual
+        self.assertIs(ec.renueva_payload(self._resuelto(25), payload), payload)
+        src = (ROOT / "run_remotes/neuravps-egresscheck.py").read_text()
+        self.assertIn("payload = renueva_payload(d, payload)", src)
 
     def test_not_truncated_close_logic_unchanged(self):
         afect, candidatas = {1, 2}, {1, 2, 3, 4}
