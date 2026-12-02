@@ -30,6 +30,9 @@ Commands:
       server's `egressIpv4` pair from Firestore and re-render the two pool maps
       (`ip nat egress_hel4` / `egress_fsn4`) in one atomic transaction. Touches
       nothing else. See egress_* below and NeuraVPS docs/EGRESS_IPV4_POOLS_ROLLOUT.md.
+      Also re-renders the dedicated maps (`egress_ded_hel4` / `egress_ded_fsn4`,
+      config/egressDedicated + `servers.egressDedicatedIpv4`) and acks pending
+      releases. See docs/EGRESS_IPV4_DEDICADA.md.
 
   sync-base-nat.py sync nodes
       PVE proxy: full sync from Firestore "proxmox_nodes" (doc id -> field ip),
@@ -54,6 +57,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import functools
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -339,6 +343,8 @@ def _server_entry(
     egress_hel: str = "",
     egress_fsn: str = "",
     ipv6_enabled: bool = False,
+    ded_hel: str = "",
+    ded_fsn: str = "",
 ) -> dict:
     return {
         "ipv6": ipv6,
@@ -360,7 +366,120 @@ def _server_entry(
         # Vacío = sin par: la VM sale por la IP principal de la base, como hoy.
         "egressHel": str(egress_hel or ""),
         "egressFsn": str(egress_fsn or ""),
+        # IP dedicada MT (`servers.egressDedicatedIpv4`): manda sobre el par
+        # compartido. Vacío = sin dedicada.
+        "egressDedHel": str(ded_hel or ""),
+        "egressDedFsn": str(ded_fsn or ""),
     }
+
+
+def _ded_live(doc: dict) -> bool:
+    """Doc de servidor vivo: sin borrado en curso y con proxmoxId valido."""
+    if not isinstance(doc, dict) or doc.get("deletionStatus"):
+        return False
+    try:
+        int(doc.get("proxmoxId"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _ded_pair(doc: dict) -> tuple[str, str]:
+    """(hel, fsn) de `servers.egressDedicatedIpv4` SIN validar contra el
+    ledger, o ("", "") si no hay espejo o el doc no esta vivo."""
+    a = doc.get("egressDedicatedIpv4") if isinstance(doc, dict) else None
+    if not isinstance(a, dict) or not _ded_live(doc):
+        return "", ""
+    return str(a.get("hel") or "").strip(), str(a.get("fsn") or "").strip()
+
+
+def _ded_matches_slot(doc_id: str, doc: dict, slot) -> bool:
+    """El espejo solo vale si el ledger esta de acuerdo: ranura `assigned`,
+    mismo pedido, mismo servidor y mismas direcciones (functions:
+    egress_dedicated.mirror_matches_ledger)."""
+    m = doc.get("egressDedicatedIpv4") if isinstance(doc, dict) else None
+    if not isinstance(m, dict) or not isinstance(slot, dict):
+        return False
+    return (slot.get("state") == "assigned" and slot.get("orderId") == m.get("orderId")
+            and slot.get("serverId") == doc_id and slot.get("hel") == m.get("hel")
+            and slot.get("fsn") == m.get("fsn"))
+
+
+def _ded_slot(index) -> dict | None:
+    """Una ranura del ledger, o None (ausente o Firestore caido)."""
+    try:
+        snap = firestore.client().collection("egressDedicatedSlots").document(str(int(index))).get()
+        return (snap.to_dict() or {}) if snap.exists else None
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer la ranura %s: %s", index, e)
+        return None
+
+
+def _ded_ledger_all() -> dict[str, dict] | None:
+    """Todo el ledger {id: ranura}, o None si no se pudo leer."""
+    try:
+        return {snap.id: (snap.to_dict() or {})
+                for snap in firestore.client().collection("egressDedicatedSlots").stream()}
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer el ledger: %s", e)
+        return None
+
+
+def _ded_ledger_releasing() -> dict[str, dict] | None:
+    """Solo las ranuras `releasing` (para los acks), o None si no se pudo leer."""
+    try:
+        coll = firestore.client().collection("egressDedicatedSlots")
+        q = (coll.where(filter=FieldFilter("state", "==", "releasing")) if FIELD_FILTER_AVAILABLE
+             else coll.where("state", "==", "releasing"))
+        return {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude leer las liberaciones pendientes: %s", e)
+        return None
+
+
+def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
+    """Como _ded_validated_raw, pero NUNCA lanza: un fallo de la dedicada no
+    puede abortar el reparto de los pools ni el DNAT (sin dedicada, sin mas)."""
+    try:
+        return _ded_validated_raw(doc_id, doc, claims, ledger)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: validacion de servers/%s fallida (sin dedicada): %r", doc_id, e)
+        return "", ""
+
+
+def _ded_claims(docs) -> dict[int, int]:
+    """vmid -> numero de docs vivos que lo reclaman. Nunca lanza."""
+    claims: dict[int, int] = {}
+    for doc in docs:
+        try:
+            d = doc.to_dict() or {}
+            if _ded_live(d):
+                v = int(d.get("proxmoxId"))
+                claims[v] = claims.get(v, 0) + 1
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("dedicada: no pude contar dueños de un doc: %r", e)
+    return claims
+
+
+def _ded_validated_raw(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
+    """Par dedicado aplicable de un doc: vivo, unico dueño de su vmid y
+    conforme al ledger. `ledger` es {id: ranura} o un callable(index)."""
+    hel, fsn = _ded_pair(doc)
+    if not (hel or fsn):
+        return "", ""
+    if claims != 1:
+        logger.warning("dedicada: vmid %s reclamado por %d docs vivos; no se aplica a ninguno",
+                       doc.get("proxmoxId"), claims)
+        return "", ""
+    index = (doc.get("egressDedicatedIpv4") or {}).get("index")
+    try:
+        slot = ledger(index) if callable(ledger) else (ledger or {}).get(str(int(index)))
+    except (TypeError, ValueError):
+        slot = None
+    if not _ded_matches_slot(doc_id, doc, slot):
+        logger.warning("dedicada: espejo de servers/%s no coincide con el ledger; ignorado", doc_id)
+        return "", ""
+    return hel, fsn
 
 
 def _egress_pair(doc: dict) -> tuple[str, str]:
@@ -604,6 +723,8 @@ def desired_from_state() -> dict[int, dict]:
             egress_hel=d.get("egressHel") or "",
             egress_fsn=d.get("egressFsn") or "",
             ipv6_enabled=d.get("ipv6Enabled") is True,
+            ded_hel=d.get("egressDedHel") or "",
+            ded_fsn=d.get("egressDedFsn") or "",
         )
     return out
 
@@ -620,7 +741,11 @@ def firestore_list_configured_servers() -> dict[int, dict]:
         sys.exit(1)
     db = firestore.client()
     out: dict[int, dict] = {}
-    for doc in db.collection("servers").stream():
+    docs = list(db.collection("servers").stream())
+    claims = _ded_claims(docs)
+    con_espejo = any(isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs)
+    ledger = _ded_ledger_all() if con_espejo else {}
+    for doc in docs:
         d = doc.to_dict() or {}
         pid = d.get("proxmoxId")
         ipv6 = d.get("ipv6")
@@ -646,6 +771,7 @@ def firestore_list_configured_servers() -> dict[int, dict]:
             continue
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
+        ded_hel, ded_fsn = _ded_validated(doc.id, d, claims.get(vmid, 0), ledger)
         out[vmid] = _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -657,6 +783,8 @@ def firestore_list_configured_servers() -> dict[int, dict]:
             ipv4=d.get("ipv4") or "",
             egress_hel=egress_hel,
             egress_fsn=egress_fsn,
+            ded_hel=ded_hel,
+            ded_fsn=ded_fsn,
         )
     return out
 
@@ -672,7 +800,9 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         )
     else:
         query = db.collection("servers").where("proxmoxId", "==", vmid)
-    for doc in query.limit(2).stream():
+    docs = list(query.limit(5).stream())
+    claims = sum(1 for x in docs if _ded_live(x.to_dict() or {}))
+    for doc in docs:
         d = doc.to_dict() or {}
         ipv6 = d.get("ipv6")
         if not ipv6:
@@ -684,6 +814,22 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
             return None
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
+        ded_hel, ded_fsn = "", ""
+        if any(_ded_pair(d)):
+            # Solo con espejo: un vmid legado guardado como texto tambien
+            # cuenta como segundo dueño.
+            try:
+                if not _ded_maps_exist():
+                    raise RuntimeError("estructura dedicada no instalada")
+                if FIELD_FILTER_AVAILABLE:
+                    q2 = db.collection("servers").where(filter=FieldFilter("proxmoxId", "==", str(vmid)))
+                else:
+                    q2 = db.collection("servers").where("proxmoxId", "==", str(vmid))
+                claims += sum(1 for x in q2.limit(5).stream() if _ded_live(x.to_dict() or {}))
+            except Exception as e:  # pylint: disable=broad-except
+                logger.warning("dedicada: no pude comprobar dueños de vm %s: %s", vmid, e)
+                claims = 0
+            ded_hel, ded_fsn = _ded_validated(doc.id, d, claims, _ded_slot)
         return _server_entry(
             normalized,
             rdp=_firewall_flag(firewall, "rdpEnabled", True),
@@ -698,6 +844,8 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
             ipv4=d.get("ipv4") or "",
             egress_hel=egress_hel,
             egress_fsn=egress_fsn,
+            ded_hel=ded_hel,
+            ded_fsn=ded_fsn,
         )
     return None
 
@@ -1117,30 +1265,55 @@ def _egress_maps_exist() -> bool:
     return True
 
 
-def load_egress_config() -> dict | None:
-    """`config/egressPools` crudo. Firestore primero (y se cachea en disco);
-    si Firestore no contesta, la ultima copia buena. None = ausente."""
+class _FromCache(dict):
+    """Config leida de la cache local (Firestore no contesto)."""
+
+
+class _NoConfig:
+    """Ni Firestore ni cache: para el plan es «ausente», pero no se cachea."""
+
+    def __bool__(self):
+        return False
+
+
+NO_CONFIG = _NoConfig()
+
+
+def _write_config_cache(doc_id: str, cache: Path, raw) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"config": raw}, default=str, sort_keys=True))
+        os.replace(tmp, cache)
+    except OSError as e:
+        logger.warning("egress: no pude cachear config/%s: %s", doc_id, e)
+
+
+def _load_config_doc(doc_id: str, cache: Path, write_cache: bool = True):
+    """`config/<doc_id>` crudo. Firestore primero (y se cachea en disco salvo
+    write_cache=False); si Firestore no contesta, la ultima copia buena
+    (_FromCache). None = ausente; NO_CONFIG = ni Firestore ni cache."""
     try:
         if not ensure_firebase():
             raise RuntimeError("firebase no disponible")
-        snap = firestore.client().collection("config").document("egressPools").get()
+        snap = firestore.client().collection("config").document(doc_id).get()
         raw = (snap.to_dict() or {}) if snap.exists else None
-        try:
-            STATE_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = EGRESS_CONFIG_CACHE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"config": raw}, default=str, sort_keys=True))
-            os.replace(tmp, EGRESS_CONFIG_CACHE)
-        except OSError as e:
-            logger.warning("egress: no pude cachear la config: %s", e)
+        if write_cache:
+            _write_config_cache(doc_id, cache, raw)
         return raw
     except Exception as e:  # pylint: disable=broad-except
         try:
-            cached = json.loads(EGRESS_CONFIG_CACHE.read_text()).get("config")
-            logger.warning("egress: Firestore no disponible (%s); uso la cache", e)
-            return cached
+            cached = json.loads(cache.read_text()).get("config")
+            logger.warning("egress: Firestore no disponible (%s); uso la cache de %s", e, doc_id)
+            return _FromCache(cached) if isinstance(cached, dict) else cached
         except (OSError, ValueError):
-            logger.warning("egress: sin Firestore ni cache (%s); pools APAGADOS", e)
-            return None
+            logger.warning("egress: sin Firestore ni cache (%s); config/%s APAGADA", e, doc_id)
+            return NO_CONFIG if not write_cache else None
+
+
+def load_egress_config() -> dict | None:
+    """`config/egressPools` crudo (ver _load_config_doc)."""
+    return _load_config_doc("egressPools", EGRESS_CONFIG_CACHE)
 
 
 def _egress_usable(raw_pool: dict) -> tuple[list, set] | None:
@@ -1305,35 +1478,674 @@ def reconcile_egress_pools(desired: dict[int, dict], raw) -> None:
 
 
 def sync_egress() -> None:
-    """Solo los pools: config + pares desde Firestore, sin tocar DNAT ni rutas."""
+    """Solo la salida IPv4 (pools compartidos + IP dedicada MT): config y pares
+    desde Firestore, sin tocar DNAT ni rutas."""
     raw = load_egress_config()
-    pares: dict[int, tuple[str, str, str]] | None = None
-    if isinstance(raw, dict) and raw.get("enabled") is True and not EGRESS_POOLS_FORCE_OFF:
+    try:
+        ded_raw = load_dedicated_config() if _ded_maps_exist() else None
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: no pude leer su config (mapas dedicados vacios): %r", e)
+        ded_raw = None
+    pools_on = isinstance(raw, dict) and raw.get("enabled") is True and not EGRESS_POOLS_FORCE_OFF
+    # La dedicada lee los espejos SIEMPRE que su config exista (aunque este
+    # apagada): una retirada tiene que verse para poder confirmarla (ack).
+    # Pero nunca a costa de los pools: sin Firebase, solo los pools deciden si
+    # se aborta (como siempre); la dedicada se queda con el estado local.
+    ded_on = isinstance(ded_raw, dict)
+    pares: dict[int, tuple[str, str, str, str, str]] | None = None
+    if ded_on and not pools_on and not ensure_firebase():
+        logger.warning("dedicada: sin Firebase no leo espejos; uso el estado local")
+        ded_on = False
+    if pools_on or ded_on:
         if not ensure_firebase():
             logger.error("egress: Firebase requerido para leer los pares")
             sys.exit(1)
         pares = {}
-        cols = ["proxmoxId", "ipv4", "egressIpv4"]
-        for doc in firestore.client().collection("servers").select(cols).stream():
+        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4", "deletionStatus"]
+        docs = list(firestore.client().collection("servers").select(cols).stream())
+        claims = _ded_claims(docs) if ded_on else {}
+        ledger = (_ded_ledger_all() if ded_on and any(
+            isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs) else {})
+        for doc in docs:
             d = doc.to_dict() or {}
             try:
                 vmid = int(d.get("proxmoxId"))
             except (TypeError, ValueError):
                 continue
             hel, fsn = _egress_pair(d)
-            pares.setdefault(vmid, (str(d.get("ipv4") or ""), hel, fsn))
+            dhel, dfsn = _ded_validated(doc.id, d, claims.get(vmid, 0), ledger) if ded_on else ("", "")
+            prev = pares.get(vmid)
+            if prev is None or (not (prev[3] or prev[4]) and (dhel or dfsn)):
+                pares[vmid] = (str(d.get("ipv4") or "") if prev is None else prev[0],
+                               hel if prev is None else prev[1],
+                               fsn if prev is None else prev[2], dhel, dfsn)
     with state_lock():
         desired = desired_from_state()
         if pares is not None:
             for vmid, ent in desired.items():
-                ipv4, hel, fsn = pares.get(vmid, (ent.get("ipv4", ""), "", ""))
-                ent["egressHel"], ent["egressFsn"] = hel, fsn
+                ipv4, hel, fsn, dhel, dfsn = pares.get(vmid, (ent.get("ipv4", ""), "", "", "", ""))
+                if pools_on:
+                    ent["egressHel"], ent["egressFsn"] = hel, fsn
+                if ded_on:
+                    ent["egressDedHel"], ent["egressDedFsn"] = dhel, dfsn
                 if ipv4 and not ent.get("ipv4"):
                     ent["ipv4"] = ipv4
         reconcile_egress_pools(desired, raw)
-        if pares is not None:
+        reconcile_egress_dedicated(desired, ded_raw, raw)
+        if pares is not None or ded_on:
             write_state(_state_payload(desired))
+    ded_after_lock()
     logger.info("Egress sync done (%d servers in state)", len(desired))
+
+
+# --- IP dedicada MT (IPv4 de salida EXCLUSIVA por cliente) --------------------
+#
+# Un /25 failover por base (HEL en b1, FSN en b0) emparejados por indice como
+# los pools. Mapas `ip nat egress_ded_hel4` / `egress_ded_fsn4` y cadena
+# `egress_dedicated`, saltada en postrouting ANTES de `egress_pools` con el
+# mismo patron de 4 reglas (region por tunel de entrada + reserva cruzada; ver
+# persist-egress-dedicated-nft.py). Si nada casa, vuelve y siguen los pools y
+# la general: la VM sale por su par compartido.
+#
+# GARANTIA DURA (Ivan 02/12): nunca dos VMs con la misma IP dedicada a la vez.
+#  - Una IP que aparece en dos VMs del estado NO se aplica a ninguna (y se
+#    anota): las dos caen a su par compartido hasta que se aclare.
+#  - Al quitar o mover un elemento (priv -> pub) se borran las entradas de
+#    conntrack de ese par (`conntrack -D -s priv -q pub`): las sesiones viejas
+#    no siguen saliendo con la IP que ya es de otro.
+#  - Liberacion: la ranura `releasing` (egressDedicatedSlots) solo se libera
+#    cuando CADA base confirma (baseAck.<MAIN_IPV4 con guiones> = releaseId)
+#    que la IP no esta en sus mapas y que no queda conntrack con ella.
+#  - Los elementos NO se persisten en nftables.conf: tras un reinicio, los
+#    mapas dedicados arrancan vacios hasta el primer sync con Firestore (la VM
+#    sale un rato por su par compartido) en vez de cargar un mapa viejo.
+#
+# Rutas nulas: cada bloque dedicado de una config valida lleva `blackhole` en
+# ESTA base (las dos, como los pools: en la duena es lo que impide que un
+# paquete no solicitado rebote hacia el gateway; en la otra es inocuo). Nunca
+# se quitan solas. El arranque las repone con EGRESS_DEDICATED_CIDRS.
+#
+# Freno sin Firestore: EGRESS_DEDICATED_FORCE_OFF=1 en /etc/default/base-nat y
+# `sync-base-nat.py sync egress` (mapas dedicados vacios; los acks siguen).
+EGRESS_DED_MAPS = {"hel": "egress_ded_hel4", "fsn": "egress_ded_fsn4"}
+EGRESS_DED_CONFIG_CACHE = Path(
+    os.environ.get("EGRESS_DED_CONFIG_CACHE", str(STATE_DIR / "egress-dedicated.json"))
+)
+EGRESS_DEDICATED_FORCE_OFF = parse_bool_env("EGRESS_DEDICATED_FORCE_OFF", False)
+EGRESS_DED_SLOTS = "egressDedicatedSlots"
+
+
+def _ded_take_over(desired: dict[int, dict], vmid: int, hel: str, fsn: str) -> None:
+    """Quita `hel`/`fsn` de cualquier otra VM del estado local (rebind)."""
+    for other, ent in desired.items():
+        if other == vmid:
+            continue
+        if hel and ent.get("egressDedHel") == hel:
+            ent["egressDedHel"] = ""
+            logger.info("dedicada: %s pasa de vm %s a vm %s", hel, other, vmid)
+        if fsn and ent.get("egressDedFsn") == fsn:
+            ent["egressDedFsn"] = ""
+            logger.info("dedicada: %s pasa de vm %s a vm %s", fsn, other, vmid)
+
+
+def _ded_maps_exist() -> bool:
+    for nombre in EGRESS_DED_MAPS.values():
+        r = subprocess.run(
+            ["nft", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+            capture_output=True, text=True, check=False,
+        )
+        if r.returncode != 0:
+            return False
+    return True
+
+
+def load_dedicated_config():
+    """`config/egressDedicated` crudo (ver _load_config_doc). Su cache NO se
+    escribe al leer: solo despues de aplicar con exito el mapa
+    (_reconcile_egress_dedicated), para que nunca guarde una config que no
+    llego a aplicarse."""
+    return _load_config_doc("egressDedicated", EGRESS_DED_CONFIG_CACHE, write_cache=False)
+
+
+def _pool_cidrs_lenient(raw) -> list:
+    out = []
+    pools = raw.get("pools") if isinstance(raw, dict) else None
+    if not isinstance(pools, dict):
+        return out
+    for r in EGRESS_REGIONS:
+        p = pools.get(r)
+        for c in (p.get("cidrs") or []) if isinstance(p, dict) else []:
+            try:
+                out.append(ipaddress.IPv4Network(str(c).strip(), strict=False))
+            except ValueError:
+                continue
+    return out
+
+
+def _ded_ledger_index(ledger) -> set:
+    """{(hel, fsn, vmid)} de las ranuras `assigned` del ledger."""
+    out = set()
+    for slot in (ledger or {}).values():
+        if not isinstance(slot, dict) or slot.get("state") != "assigned":
+            continue
+        try:
+            out.add((str(slot.get("hel") or ""), str(slot.get("fsn") or ""), int(slot.get("vmid"))))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _vm_ipv4_of(vmid: int) -> str:
+    """IPv4 privada del modelo nuevo (functions: _compute_vm_ipv4)."""
+    return f"10.64.{int(vmid) // 256}.{int(vmid) % 256}"
+
+
+def _ded_owners(ledger, desired: dict[int, dict]) -> dict[str, str]:
+    """IP dedicada -> IPv4 privada de su DUEÑO segun el ledger (ranura
+    `assigned` y su vmid). No sale del estado local: un `sync <vmid> del`
+    (el primer paso de una migracion, ver nat64_sync_trigger) saca la VM del
+    estado sin que la IP cambie de dueño, y no debe cortar sus sesiones."""
+    out: dict[str, str] = {}
+    for slot in (ledger or {}).values():
+        if not isinstance(slot, dict) or slot.get("state") != "assigned":
+            continue
+        try:
+            vmid = int(slot.get("vmid"))
+        except (TypeError, ValueError):
+            continue
+        priv = str((desired.get(vmid) or {}).get("ipv4") or "") or _vm_ipv4_of(vmid)
+        for pub in (slot.get("hel"), slot.get("fsn")):
+            if pub:
+                out[str(pub)] = priv
+    return out
+
+
+def _ded_sanitize(desired: dict[int, dict], ledger) -> int:
+    """Quita del estado local todo par dedicado que el ledger no respalde
+    (ranura `assigned` con el mismo hel/fsn y el MISMO vmid). Asi una entrada
+    vieja de state.json no puede volver a un mapa ni bloquear un ack."""
+    validos = _ded_ledger_index(ledger)
+    limpiadas = 0
+    for vmid, ent in desired.items():
+        hel, fsn = str(ent.get("egressDedHel") or ""), str(ent.get("egressDedFsn") or "")
+        if not (hel or fsn):
+            continue
+        if (hel, fsn, vmid) not in validos:
+            ent["egressDedHel"], ent["egressDedFsn"] = "", ""
+            limpiadas += 1
+            logger.warning("dedicada: vm %s: par %s/%s sin ranura assigned en el ledger; retirado "
+                           "del estado local", vmid, hel, fsn)
+    return limpiadas
+
+
+_DED_IFNAME_RE = re.compile(r"^tun-[a-z0-9]{1,12}$")
+
+
+def _ded_tunnels(node_id: str) -> list[str]:
+    """Tuneles de ESTA base hacia el nodo de la VM (tun-hp<N> y tun-fp<N>)
+    que existen. [] si el nodo es desconocido o no hay interfaz: entonces la
+    VM no recibe su dedicada (anti-suplantacion: la clave del mapa es
+    privada . tunel, asi que una VM con la misma IPv4 privada en OTRO nodo no
+    puede salir con ella)."""
+    alias = node_short_alias(str(node_id or ""))
+    if not alias:
+        return []
+    return [t for t in (f"tun-h{alias}", f"tun-f{alias}")
+            if _DED_IFNAME_RE.match(t) and _iface_exists(t)]
+
+
+def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
+                   ledger=None, protegidas=(), tunnels=None):
+    """Puro. ({region: {(ipv4 privada, tunel): ipv4 dedicada}}, notas, bloques validos).
+
+    La clave incluye el tunel del NODO de la VM (`tunnels(nodeId)`, por
+    defecto _ded_tunnels): sin nodo/tunel conocido, no hay dedicada.
+
+    Los bloques se devuelven con la config valida aunque este apagada (rutas
+    nulas). Ante cualquier duda: mapas vacios. En concreto, vacios con config
+    de la cache local o sin ledger (`ledger=None`); y solo entra un par del
+    estado si el ledger tiene su ranura `assigned` con ese hel/fsn y ese vmid.
+    `protegidas`: IPs que ningun bloque dedicado puede contener (IP principal,
+    VIPs, puerta de enlace)."""
+    vacio: dict[str, dict[str, str]] = {r: {} for r in EGRESS_REGIONS}
+    if not isinstance(raw, dict):
+        return vacio, ["config/egressDedicated ausente: dedicada apagada"], []
+    pools_raw_d = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
+    pools = {r: _egress_usable(pools_raw_d.get(r)) for r in EGRESS_REGIONS}
+    if any(p is None for p in pools.values()):
+        return vacio, ["config/egressDedicated INVALIDA: dedicada apagada"], []
+    for a in pools["hel"][0]:
+        for b in pools["fsn"][0]:
+            if a.overlaps(b):
+                return vacio, ["bloques dedicados hel y fsn solapados: dedicada apagada"], []
+    compartidos = _pool_cidrs_lenient(pools_raw)
+    for r in EGRESS_REGIONS:
+        for net in pools[r][0]:
+            if any(net.overlaps(c) for c in compartidos):
+                return vacio, [f"bloque dedicado {net} solapa con un pool compartido: dedicada apagada"], []
+            for ip in protegidas:
+                try:
+                    if ipaddress.IPv4Address(str(ip).strip()) in net:
+                        return vacio, [f"bloque dedicado {net} contiene {ip} (IP de la base/VIP/"
+                                       "puerta de enlace): dedicada apagada"], []
+                except ValueError:
+                    continue
+    cidrs = [str(n) for r in EGRESS_REGIONS for n in pools[r][0]]
+    if isinstance(raw, _FromCache):
+        return vacio, ["config de la cache local (Firestore no contesto): mapas dedicados vacios"], cidrs
+    if EGRESS_DEDICATED_FORCE_OFF:
+        return vacio, ["EGRESS_DEDICATED_FORCE_OFF=1: dedicada apagada en esta base"], cidrs
+    if raw.get("enabled") is not True:
+        return vacio, ["enabled != true: dedicada apagada"], cidrs
+    if ledger is None:
+        return vacio, ["ledger egressDedicatedSlots no disponible: mapas dedicados vacios"], cidrs
+    try:
+        canary = {int(v) for v in (raw.get("canaryVmids") or [])}
+    except (TypeError, ValueError):
+        return vacio, ["canaryVmids ilegible: dedicada apagada"], cidrs
+    fleet = raw.get("fleetWide") is True
+    try:
+        main = str(ipaddress.IPv4Address(main_ipv4))
+    except ValueError:
+        return vacio, [f"MAIN_IPV4 {main_ipv4!r} ilegible: ningun bloque dedicado"], cidrs
+    propios = [r for r in EGRESS_REGIONS if pools_raw_d[r].get("activeServerIp") == main]
+    notas = [f"bloques dedicados enrutados a esta base ({main}): {propios or 'ninguno'}"]
+    if not propios:
+        return vacio, notas, cidrs
+    try:
+        vm_net = ipaddress.IPv4Network(VM_V4_PREFIX)
+    except ValueError:
+        return vacio, notas + [f"VM_V4_PREFIX {VM_V4_PREFIX!r} ilegible: dedicada apagada"], cidrs
+    validos = _ded_ledger_index(ledger)
+    tunnels = tunnels or _ded_tunnels
+    pares: dict[str, list[tuple[str, str, list]]] = {r: [] for r in EGRESS_REGIONS}
+    fuera = sin_ranura = sin_tunel = 0
+    for vmid in sorted(desired):
+        if not fleet and vmid not in canary:
+            continue
+        ent = desired[vmid]
+        try:
+            priv = str(ipaddress.IPv4Address(str(ent.get("ipv4") or "").strip()))
+        except ValueError:
+            continue
+        if ipaddress.IPv4Address(priv) not in vm_net:
+            continue
+        hel, fsn = str(ent.get("egressDedHel") or "").strip(), str(ent.get("egressDedFsn") or "").strip()
+        if not (hel or fsn):
+            continue
+        if (hel, fsn, vmid) not in validos:
+            sin_ranura += 1
+            continue
+        tuns = [t for t in (tunnels(ent.get("nodeId") or "") or []) if _DED_IFNAME_RE.match(str(t))]
+        if not tuns:
+            sin_tunel += 1
+            continue
+        for r in propios:
+            pub = hel if r == "hel" else fsn
+            if not pub:
+                continue
+            if pub not in pools[r][1]:
+                fuera += 1
+                continue
+            pares[r].append((priv, pub, tuns))
+    plan = {r: {} for r in EGRESS_REGIONS}
+    for r in EGRESS_REGIONS:
+        n_priv: dict[str, int] = {}
+        n_pub: dict[str, int] = {}
+        for priv, pub, _t in pares[r]:
+            n_priv[priv] = n_priv.get(priv, 0) + 1
+            n_pub[pub] = n_pub.get(pub, 0) + 1
+        for priv, pub, tuns in pares[r]:
+            if n_pub[pub] > 1:
+                notas.append(f"IP dedicada {pub} en {n_pub[pub]} VMs: NO se aplica a ninguna")
+                continue
+            if n_priv[priv] > 1:
+                notas.append(f"IPv4 privada {priv} en {n_priv[priv]} VMs: NO se aplica a ninguna")
+                continue
+            for t in tuns:
+                plan[r][(priv, t)] = pub
+    if fuera:
+        notas.append(f"{fuera} IP(s) dedicada(s) fuera de su bloque o excluida(s): ignoradas")
+    if sin_ranura:
+        notas.append(f"{sin_ranura} par(es) sin ranura assigned en el ledger: ignorados")
+    if sin_tunel:
+        notas.append(f"{sin_tunel} VM(s) sin tunel conocido hacia su nodo: sin dedicada")
+    return plan, sorted(set(notas), key=notas.index), cidrs
+
+
+def _nft_map_elements(nombre: str) -> dict[str, str]:
+    """Elementos vivos de un mapa ipv4 -> ipv4. {} si no se puede leer."""
+    r = subprocess.run(
+        ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        return {}
+    try:
+        datos = json.loads(r.stdout)
+    except ValueError:
+        return {}
+    out: dict[str, str] = {}
+    for obj in datos.get("nftables", []):
+        for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
+            if isinstance(elem, list) and len(elem) == 2 and all(isinstance(x, str) for x in elem):
+                out[elem[0]] = elem[1]
+    return out
+
+
+def _nft_ded_elements(nombre: str) -> dict[tuple[str, str], str]:
+    """Elementos vivos de un mapa dedicado (privada . tunel -> dedicada)."""
+    r = subprocess.run(
+        ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        return {}
+    try:
+        datos = json.loads(r.stdout)
+    except ValueError:
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    for obj in datos.get("nftables", []):
+        for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
+            if not (isinstance(elem, list) and len(elem) == 2 and isinstance(elem[1], str)):
+                continue
+            k = elem[0]
+            if isinstance(k, dict) and isinstance(k.get("concat"), list) and len(k["concat"]) == 2:
+                out[(str(k["concat"][0]), str(k["concat"][1]))] = elem[1]
+    return out
+
+
+def _conntrack(args: list[str]) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["conntrack", *args], capture_output=True, text=True,
+                              check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("conntrack %s: %s", " ".join(args), e)
+        return None
+
+
+def _ded_flush_pair(priv: str, pub: str) -> bool:
+    """Borra las sesiones de `priv` que salen con `pub`. rc 1 = no habia."""
+    r = _conntrack(["-D", "-s", priv, "-q", pub])
+    return r is not None and r.returncode in (0, 1)
+
+
+def _ded_ip_clean(pub: str) -> bool:
+    """Borra TODA sesion con `pub` como origen SNAT y comprueba que no queda
+    ninguna. False si conntrack no esta o no se puede comprobar."""
+    r = _conntrack(["-D", "-q", pub])
+    if r is None or r.returncode not in (0, 1):
+        return False
+    r = _conntrack(["-L", "-q", pub])
+    if r is None or r.returncode not in (0, 1):
+        return False
+    return not any(line.strip() for line in (r.stdout or "").splitlines())
+
+
+EGRESS_DED_BLACKHOLES_FILE = Path(
+    os.environ.get("EGRESS_DED_BLACKHOLES_FILE", str(STATE_DIR / "egress-dedicated-blackholes.json"))
+)
+# Tope de tiempo TOTAL para conntrack de la dedicada en una pasada (fuera del
+# lock). Medido en b1 con ~100.000 entradas: ~0,2 s por llamada.
+DED_CONNTRACK_BUDGET_S = float(os.environ.get("DED_CONNTRACK_BUDGET_S", "30"))
+# IPs que ningun bloque dedicado puede contener, ademas de MAIN_IPV4,
+# FAILOVER_IPV4 y la puerta de enlace por defecto (las dos bases y sus VIPs).
+EGRESS_PROTECTED_IPV4S = [x.strip() for x in os.environ.get(
+    "EGRESS_PROTECTED_IPV4S",
+    "116.202.118.221,95.216.102.179,94.130.3.118,77.42.49.79").split(",") if x.strip()]
+# Trabajo que se hace FUERA de state_lock (ver ded_after_lock).
+_DED_PENDING: dict = {"flush": [], "acks": None}
+
+
+def _default_gateway4() -> str:
+    try:
+        r = subprocess.run(["ip", "-4", "route", "show", "default"], capture_output=True,
+                           text=True, check=False, timeout=10)
+        m = re.search(r"\bvia ([0-9.]+)", r.stdout or "")
+        return m.group(1) if m else ""
+    except Exception:  # pylint: disable=broad-except
+        return ""
+
+
+def _ded_protegidas() -> list[str]:
+    ips = [MAIN_IPV4, os.environ.get("FAILOVER_IPV4", ""), _default_gateway4()]
+    return [x for x in ips + EGRESS_PROTECTED_IPV4S if x]
+
+
+def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
+    """Confirma las liberaciones pendientes que ESTA base ya cumple.
+
+    `bloqueadas`: IPs que siguen en un mapa vivo o en el estado local (ya
+    saneado contra el ledger): si una IP de la ranura esta ahi, no se confirma.
+    `ledger`: el leido en esta pasada. La confirmacion es una transaccion que
+    vuelve a comprobar state y releaseId."""
+    if not ensure_firebase():
+        return 0
+    try:
+        main = str(ipaddress.IPv4Address(MAIN_IPV4))
+    except ValueError:
+        logger.warning("dedicada: MAIN_IPV4 ilegible, no confirmo liberaciones")
+        return 0
+    key = main.replace(".", "-")
+    db = firestore.client()
+    hechos = 0
+    for slot_id, d in sorted((ledger or {}).items()):
+        if not isinstance(d, dict) or d.get("state") != "releasing":
+            continue
+        rid = d.get("releaseId")
+        if not rid:
+            continue
+        previo = (d.get("baseAck") or {}).get(key)
+        if isinstance(previo, dict) and previo.get("releaseId") == rid:
+            continue
+        ips = [str(d.get(k) or "") for k in ("hel", "fsn")]
+        if not all(ips):
+            continue
+        if any(ip in bloqueadas for ip in ips):
+            logger.error("dedicada: ranura %s releasing pero %s sigue en un mapa o en el estado "
+                         "de esta base; NO confirmo", slot_id, [ip for ip in ips if ip in bloqueadas])
+            continue
+        if time.monotonic() > deadline:
+            logger.warning("dedicada: tope de tiempo de conntrack agotado; quedan acks para la "
+                           "siguiente pasada")
+            break
+        if not all(_ded_ip_clean(ip) for ip in ips):
+            logger.warning("dedicada: ranura %s: conntrack no limpia/comprobable; NO confirmo", slot_id)
+            continue
+        ref = db.collection(EGRESS_DED_SLOTS).document(str(slot_id))
+
+        @firestore.transactional
+        def confirma(txn, ref=ref, rid=rid):
+            cur = ref.get(transaction=txn)
+            c = (cur.to_dict() or {}) if cur.exists else {}
+            if c.get("state") != "releasing" or c.get("releaseId") != rid:
+                return False
+            path = firestore.FieldPath("baseAck", key).to_api_repr()
+            txn.update(ref, {path: {"releaseId": rid, "at": firestore.SERVER_TIMESTAMP,
+                                    "host": os.uname().nodename}})
+            return True
+
+        try:
+            if confirma(db.transaction()):
+                hechos += 1
+                logger.info("dedicada: liberacion de la ranura %s (%s) confirmada por %s",
+                            slot_id, "/".join(ips), main)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("dedicada: no pude confirmar la ranura %s: %s", slot_id, e)
+    return hechos
+
+
+def ded_after_lock() -> None:
+    """conntrack y acks de la dedicada, FUERA de state_lock y con un tope de
+    tiempo total: una retirada masiva no puede bloquear los syncs de VM
+    (DNAT, migraciones, cortafuegos). Nunca lanza."""
+    flush, acks = _DED_PENDING["flush"], _DED_PENDING["acks"]
+    _DED_PENDING["flush"], _DED_PENDING["acks"] = [], None
+    if not flush and acks is None:
+        return
+    deadline = time.monotonic() + DED_CONNTRACK_BUDGET_S
+    try:
+        hechos = 0
+        for priv, pub in flush:
+            if time.monotonic() > deadline:
+                logger.warning("dedicada: tope de tiempo de conntrack agotado; %d par(es) sin borrar",
+                               len(flush) - hechos)
+                break
+            if not _ded_flush_pair(priv, pub):
+                logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
+            hechos += 1
+        n = 0
+        if acks is not None:
+            bloqueadas, ledger = acks
+            n = _ded_ack_releases(bloqueadas, ledger, deadline)
+        if flush or n:
+            logger.info("dedicada: conntrack de %d par(es) retirado(s), %d liberacion(es) confirmada(s)",
+                        hechos, n)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: fallo en conntrack/acks (sin acks): %r", e)
+
+
+def _ensure_blackholes(cidrs: list[str]) -> None:
+    for c in cidrs:
+        r = subprocess.run(["ip", "-4", "route", "replace", "blackhole", c, "proto", "static"],
+                           capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            logger.warning("dedicada: no pude poner la ruta nula de %s: %s", c, r.stderr.strip())
+
+
+def _ded_sync_blackholes(cidrs: list[str]) -> None:
+    """Con una config FRESCA y valida: quita las rutas nulas que puso esta
+    pieza para bloques que ya no estan en la config (salvo las de los pools y
+    las de EGRESS_DEDICATED_CIDRS, que repone el arranque)."""
+    try:
+        previas = set(json.loads(EGRESS_DED_BLACKHOLES_FILE.read_text()))
+    except (OSError, ValueError):
+        previas = set()
+    fijas = set((os.environ.get("EGRESS_POOL_CIDRS", "") + " "
+                 + os.environ.get("EGRESS_DEDICATED_CIDRS", "")).split())
+    for c in sorted(previas - set(cidrs) - fijas):
+        r = subprocess.run(["ip", "-4", "route", "del", "blackhole", c], capture_output=True,
+                           text=True, check=False)
+        logger.warning("dedicada: bloque %s fuera de la config: ruta nula retirada (rc=%s)", c, r.returncode)
+    for c in sorted(previas - set(cidrs) & fijas):
+        logger.warning("dedicada: bloque %s fuera de la config pero en EGRESS_*_CIDRS: ruta nula se "
+                       "queda (quitarlo tambien de /etc/default/base-nat)", c)
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = EGRESS_DED_BLACKHOLES_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(cidrs)))
+        os.replace(tmp, EGRESS_DED_BLACKHOLES_FILE)
+    except OSError as e:
+        logger.warning("dedicada: no pude guardar %s: %s", EGRESS_DED_BLACKHOLES_FILE, e)
+
+
+def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
+    if not _ded_maps_exist():
+        logger.debug("dedicada: mapas no declarados en nftables; omito")
+        return
+    if callable(raw):
+        raw = raw()
+    if callable(pools_raw):
+        pools_raw = pools_raw()
+    fresca = isinstance(raw, dict) and not isinstance(raw, _FromCache)
+    antes = {r: _nft_ded_elements(m) for r, m in EGRESS_DED_MAPS.items()}
+    # El ledger se lee UNA vez por pasada. Sin el (o con config de cache) los
+    # mapas quedan vacios y no se confirma nada. Coste: con la dedicada en uso,
+    # cada sync lee todas las ranuras vivas (<=126 por par de /25; ~100-250
+    # lecturas). Si nadie del estado tiene dedicada y los mapas estan vacios,
+    # basta con las ranuras `releasing` (para los acks): una consulta pequeña.
+    if not fresca:
+        ledger = None
+    elif any(ent.get("egressDedHel") or ent.get("egressDedFsn") for ent in desired.values()) \
+            or any(antes.values()):
+        ledger = _ded_ledger_all()
+    else:
+        ledger = _ded_ledger_releasing()
+    limpiadas = _ded_sanitize(desired, ledger) if ledger is not None else 0
+    plan, notas, cidrs = dedicated_plan(desired, raw, pools_raw, MAIN_IPV4, ledger,
+                                        _ded_protegidas())
+    _ensure_blackholes(cidrs)
+    if fresca and cidrs:
+        _ded_sync_blackholes(cidrs)
+    lineas = [f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}" for m in EGRESS_DED_MAPS.values()]
+    lineas += [
+        f'add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} '
+        f'{{ {priv} . "{tun}" : {pub} }}'
+        for r in EGRESS_REGIONS for (priv, tun), pub in sorted(plan[r].items())
+    ]
+    _apply_nft_transaction(lineas)
+    if fresca:
+        # Firestore contesto y el mapa se aplico: ahora si, esta es la
+        # ultima config buena (la cache solo da rutas nulas, nunca mapas).
+        _write_config_cache("egressDedicated", EGRESS_DED_CONFIG_CACHE, raw)
+    # conntrack solo si el DUEÑO de la IP cambio (liberada o movida a otra VM)
+    # segun el ledger. Si solo dejo de aplicarse (apagado, no canario,
+    # revocado, FORCE_OFF) no se toca: es el mismo cliente.
+    retirar = []
+    if ledger is not None:
+        dueno = _ded_owners(ledger, desired)
+        for r in EGRESS_REGIONS:
+            for (priv, tun), pub in antes[r].items():
+                # Mismo dueño (otro tunel tras una migracion, o solo dejo de
+                # aplicarse): no se toca conntrack.
+                if plan[r].get((priv, tun)) == pub or dueno.get(pub) == priv:
+                    continue
+                if (priv, pub) not in retirar:
+                    retirar.append((priv, pub))
+    _DED_PENDING["flush"].extend(retirar)
+    if fresca and ledger is not None:
+        vivos = {pub for m in EGRESS_DED_MAPS.values() for pub in _nft_ded_elements(m).values()}
+        # Tras _ded_sanitize, el estado solo conserva pares con ranura `assigned`
+        # del MISMO vmid en este ledger, asi que una IP de una ranura `releasing`
+        # no deberia aparecer aqui. Se comprueba igual como cinturon: si el
+        # ledger cambia entre lecturas, o si un fallo dejo el estado a medias,
+        # mejor no confirmar que confirmar con una IP aun referida localmente.
+        en_estado = {str(p) for ent in desired.values()
+                     for p in (ent.get("egressDedHel"), ent.get("egressDedFsn")) if p}
+        _DED_PENDING["acks"] = (vivos | en_estado, ledger)
+    else:
+        _DED_PENDING["acks"] = None
+        if isinstance(raw, _FromCache):
+            notas.append("config de la cache local: sin acks")
+    logger.info("dedicada reconcile: hel=%d fsn=%d, %d par(es) a retirar de conntrack, "
+                "%d par(es) del estado sin ranura | %s",
+                len(plan["hel"]), len(plan["fsn"]), len(retirar), limpiadas, "; ".join(notas))
+
+
+def _ded_flush_maps_best_effort() -> None:
+    """Vacia los mapas dedicados sin lanzar nunca (las VMs caen a su par
+    compartido). Sin sys.exit: no usa _apply_nft_transaction."""
+    try:
+        tx = "".join(f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}\n"
+                     for m in EGRESS_DED_MAPS.values())
+        r = subprocess.run(["nft", "-f", "-"], input=tx, capture_output=True, text=True,
+                           check=False, timeout=30)
+        if r.returncode != 0:
+            logger.error("dedicada: no pude vaciar los mapas tras el fallo: %s", r.stderr.strip())
+        else:
+            logger.error("dedicada: mapas dedicados VACIADOS tras el fallo (salida por el par compartido)")
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: no pude vaciar los mapas tras el fallo: %r", e)
+
+
+def reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
+    """Repuebla los dos mapas dedicados en UNA transaccion y deja preparados
+    conntrack y acks para ded_after_lock(). Nunca rompe el sync que la llama y
+    siempre corre DESPUES de los pools: un fallo vacia los mapas dedicados (las
+    VMs salen por su par compartido), no confirma nada, y deja los pools
+    intactos."""
+    try:
+        _reconcile_egress_dedicated(desired, raw, pools_raw)
+    except (Exception, SystemExit) as e:  # pylint: disable=broad-except
+        logger.error("dedicada: reconcile fallido (sin acks): %r", e)
+        _DED_PENDING["acks"] = None
+        try:
+            existe = _ded_maps_exist()
+        except Exception:  # pylint: disable=broad-except
+            existe = False
+        if existe:
+            _ded_flush_maps_best_effort()
 
 
 def _state_payload(desired: dict[int, dict]) -> dict:
@@ -1353,6 +2165,8 @@ def _state_payload(desired: dict[int, dict]) -> dict:
             "ipv4": desired[k].get("ipv4", ""),
             "egressHel": desired[k].get("egressHel", ""),
             "egressFsn": desired[k].get("egressFsn", ""),
+            "egressDedHel": desired[k].get("egressDedHel", ""),
+            "egressDedFsn": desired[k].get("egressDedFsn", ""),
         }
         for k in sorted(desired.keys())
     }
@@ -1440,11 +2254,13 @@ def sync_full():
         reconcile_vm_routes(desired)
         reconcile_sin_internet(desired)
         reconcile_egress_pools(desired, egress_cfg)
+        reconcile_egress_dedicated(desired, load_dedicated_config, egress_cfg)
         reconcile_base_ipv6_policy(desired)
         write_state(_state_payload(desired))
         # Persist the NAT state before optional SMB processing: an SMB read
         # failure must not leave successfully applied NAT maps with stale state.
         reconcile_base_smb_policy()
+    ded_after_lock()
     logger.info("Full sync done (%d servers)", len(desired))
 
 
@@ -1519,6 +2335,8 @@ def sync_single_vmid(
                 # Mismo criterio para el par de salida: esta via no lo trae.
                 egress_hel = str((existing or {}).get("egressHel") or "")
                 egress_fsn = str((existing or {}).get("egressFsn") or "")
+                ded_hel = str((existing or {}).get("egressDedHel") or "")
+                ded_fsn = str((existing or {}).get("egressDedFsn") or "")
             else:
                 rdp_flag = bool(server.get("rdp", True))
                 samba_flag = bool(server.get("samba", True))
@@ -1528,6 +2346,14 @@ def sync_single_vmid(
                 ipv4_flag = str(server.get("ipv4") or "")
                 egress_hel = str(server.get("egressHel") or "")
                 egress_fsn = str(server.get("egressFsn") or "")
+                ded_hel = str(server.get("egressDedHel") or "")
+                ded_fsn = str(server.get("egressDedFsn") or "")
+                # Firestore es la verdad de la IP dedicada y garantiza una
+                # sola VM por IP (espejo movido en una transaccion). Otra VM
+                # que en el estado local aun la tenga es un rebind cuya VM
+                # vieja no se ha resincronizado: se le quita YA, para que el
+                # mapa nunca la lleve en dos VMs.
+                _ded_take_over(desired, vmid, ded_hel, ded_fsn)
             desired[vmid] = _server_entry(
                 normalize_ipv6(server["ipv6"]),
                 rdp=rdp_flag,
@@ -1538,6 +2364,8 @@ def sync_single_vmid(
                 ipv4=ipv4_flag,
                 egress_hel=egress_hel,
                 egress_fsn=egress_fsn,
+                ded_hel=ded_hel,
+                ded_fsn=ded_fsn,
             )
         else:
             desired.pop(vmid, None)
@@ -1578,6 +2406,12 @@ def sync_single_vmid(
                     if ipv6_override and (fresco.get("egressHel") or fresco.get("egressFsn")):
                         ent["egressHel"] = fresco.get("egressHel") or ""
                         ent["egressFsn"] = fresco.get("egressFsn") or ""
+                    if ipv6_override:
+                        # La dedicada se toma SIEMPRE de Firestore cuando se
+                        # ha leido (tambien vacia: una retirada debe verse).
+                        ent["egressDedHel"] = fresco.get("egressDedHel") or ""
+                        ent["egressDedFsn"] = fresco.get("egressDedFsn") or ""
+                        _ded_take_over(desired, vmid, ent["egressDedHel"], ent["egressDedFsn"])
             # Quien migra sabe mejor que Firestore dónde está la VM: el script
             # de migración llama aquí ANTES de escribir el `nodeId` nuevo, y
             # releerlo dejaba la ruta en el túnel del nodo viejo (VM 243,
@@ -1585,12 +2419,21 @@ def sync_single_vmid(
             if node_override:
                 ent["nodeId"] = node_override
 
+        # La dedicada necesita el nodo (su clave lleva el tunel). Solo rellena
+        # un nodeId VACIO (modelo viejo / via rapida); el de las VMs IDENT ya
+        # lo ha fijado el bloque de arriba y no se toca.
+        if ent is not None and not ent.get("nodeId"):
+            fuente = server if (server is not None and not ipv6_override) else previo
+            if isinstance(fuente, dict) and fuente.get("nodeId"):
+                ent["nodeId"] = str(fuente.get("nodeId"))
         reconcile_dynamic_dnat_rules(desired)
         reconcile_vm_routes(desired)
         reconcile_sin_internet(desired)
         reconcile_egress_pools(desired, load_egress_config)
+        reconcile_egress_dedicated(desired, load_dedicated_config, load_egress_config)
         reconcile_base_ipv6_policy(desired)
         write_state(_state_payload(desired))
+    ded_after_lock()
     logger.info("Sync proxmoxId=%s done (desired=%d)", vmid, len(desired))
 
 

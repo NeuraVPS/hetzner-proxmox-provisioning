@@ -56,7 +56,10 @@ wait_for_host_ip_addrs
 # Routed egress subnets must not loop unsolicited traffic back to Hetzner.
 # /32 local test addresses and established conntrack translations still win.
 # Restore on boot on either base, before the per-VM NAT maps can be populated.
-for cidr in ${EGRESS_POOL_CIDRS:-}; do
+# Same for the dedicated MT blocks (IP dedicada, EGRESS_DEDICATED_CIDRS): their
+# maps start EMPTY after a reboot (elements are never persisted) and the first
+# sync below repopulates them from Firestore.
+for cidr in ${EGRESS_POOL_CIDRS:-} ${EGRESS_DEDICATED_CIDRS:-}; do
   ip -4 route replace blackhole "$cidr" proto static
 done
 
