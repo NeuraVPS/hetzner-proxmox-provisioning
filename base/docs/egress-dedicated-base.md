@@ -19,6 +19,14 @@ Aquí solo va lo que toca a una base.
 
 ## Reglas que respeta
 
+- **Clave anti-suplantación.** Los mapas `egress_ded_hel4`/`egress_ded_fsn4` son de tipo
+  `ipv4_addr . ifname : ipv4_addr`, con la clave `IPv4 privada . túnel del nodo de la VM`.
+  Cada VM aporta, por cada mapa que esta base posee, un elemento por cada túnel de su nodo que
+  existe (`tun-hp<N>` y `tun-fp<N>`): así funciona la reserva cruzada. Las reglas son
+  `iifname "tun-hp*" ip saddr . iifname @egress_ded_hel4 snat to ip saddr . iifname map @egress_ded_hel4`
+  (y sus tres hermanas). Una VM con la misma privada detrás del túnel de OTRO nodo no casa.
+  Si el nodo de la VM es desconocido o su túnel no existe, no hay dedicada. Los pools no cambian.
+
 - **Solo la base dueña puebla un mapa.** «Dueña» es la base cuyo `activeServerIp` del bloque
   coincide con su `MAIN_IPV4`.
 - **Reserva cruzada.** La base que sostiene la VIP de una región, pero no tiene su bloque,
@@ -41,7 +49,8 @@ Aquí solo va lo que toca a una base.
   se des-NATean antes del enrutado y siguen funcionando.
 - **Elementos NO persistidos.** Tras un reinicio, los mapas dedicados arrancan vacíos hasta el
   primer `sync` con Firestore. Una base que vuelve nunca carga un mapa viejo.
-- **Conntrack.** Solo si el dueño de la IP cambió según el ledger (no por apagado,
+- **Conntrack.** Solo si el dueño de la IP cambió según el LEDGER (ranura `assigned` → vmid →
+  su IPv4 privada; no el estado local, así el `sync <vmid> del` de una migración no corta sesiones) (no por apagado,
   revocación ni por dejar de ser canaria), la base ejecuta `conntrack -D -s <privada> -q <dedicada>`.
   Lo hace **fuera de `state_lock`** (`ded_after_lock`), con un tope total de
   `DED_CONNTRACK_BUDGET_S` (30 s; unos 0,2 s por llamada con 100.000 entradas en b1). Para confirmar una liberación ejecuta
@@ -53,6 +62,20 @@ Aquí solo va lo que toca a una base.
   `state == releasing` y el `releaseId`.
 - **Freno sin Firestore.** `EGRESS_DEDICATED_FORCE_OFF=1` en `/etc/default/base-nat` y luego
   `sync-base-nat.py sync egress`.
+
+## Migración de la estructura del 02/12 y marcha atrás
+
+`persist-egress-dedicated-nft.py --apply` detecta los mapas antiguos (`ipv4_addr : ipv4_addr`) y
+los migra en UNA transacción. Vacía la cadena, borra y recrea los mapas con el tipo nuevo y
+repone las reglas; el salto no se toca. Solo lo hace si esos mapas están vacíos; con elementos,
+se niega. En simulacro también valida la transacción en vivo con `nft -c`. El fichero se reescribe
+validado con `nft -c` y queda copia en `/etc/nftables.conf.pre-egress-dedicated`.
+
+Marcha atrás, probada en `test-egress-dedicated-netns.py` §12:
+- `--rollback --apply` quita solo el salto.
+- Volver a un `sync-base-nat.py` anterior sobre los mapas nuevos es seguro: los pools quedan
+  intactos y el mapa dedicado vacío (su `add element` del tipo viejo falla dentro de la parte
+  dedicada, que está aislada).
 
 ## Instalar en una base (activa o nueva)
 

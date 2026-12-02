@@ -1623,6 +1623,31 @@ def _ded_ledger_index(ledger) -> set:
     return out
 
 
+def _vm_ipv4_of(vmid: int) -> str:
+    """IPv4 privada del modelo nuevo (functions: _compute_vm_ipv4)."""
+    return f"10.64.{int(vmid) // 256}.{int(vmid) % 256}"
+
+
+def _ded_owners(ledger, desired: dict[int, dict]) -> dict[str, str]:
+    """IP dedicada -> IPv4 privada de su DUEÑO segun el ledger (ranura
+    `assigned` y su vmid). No sale del estado local: un `sync <vmid> del`
+    (el primer paso de una migracion, ver nat64_sync_trigger) saca la VM del
+    estado sin que la IP cambie de dueño, y no debe cortar sus sesiones."""
+    out: dict[str, str] = {}
+    for slot in (ledger or {}).values():
+        if not isinstance(slot, dict) or slot.get("state") != "assigned":
+            continue
+        try:
+            vmid = int(slot.get("vmid"))
+        except (TypeError, ValueError):
+            continue
+        priv = str((desired.get(vmid) or {}).get("ipv4") or "") or _vm_ipv4_of(vmid)
+        for pub in (slot.get("hel"), slot.get("fsn")):
+            if pub:
+                out[str(pub)] = priv
+    return out
+
+
 def _ded_sanitize(desired: dict[int, dict], ledger) -> int:
     """Quita del estado local todo par dedicado que el ledger no respalde
     (ranura `assigned` con el mismo hel/fsn y el MISMO vmid). Asi una entrada
@@ -1641,9 +1666,28 @@ def _ded_sanitize(desired: dict[int, dict], ledger) -> int:
     return limpiadas
 
 
+_DED_IFNAME_RE = re.compile(r"^tun-[a-z0-9]{1,12}$")
+
+
+def _ded_tunnels(node_id: str) -> list[str]:
+    """Tuneles de ESTA base hacia el nodo de la VM (tun-hp<N> y tun-fp<N>)
+    que existen. [] si el nodo es desconocido o no hay interfaz: entonces la
+    VM no recibe su dedicada (anti-suplantacion: la clave del mapa es
+    privada . tunel, asi que una VM con la misma IPv4 privada en OTRO nodo no
+    puede salir con ella)."""
+    alias = node_short_alias(str(node_id or ""))
+    if not alias:
+        return []
+    return [t for t in (f"tun-h{alias}", f"tun-f{alias}")
+            if _DED_IFNAME_RE.match(t) and _iface_exists(t)]
+
+
 def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
-                   ledger=None, protegidas=()) -> tuple[dict[str, dict[str, str]], list[str], list[str]]:
-    """Puro. ({region: {ipv4 privada: ipv4 dedicada}}, notas, bloques validos).
+                   ledger=None, protegidas=(), tunnels=None):
+    """Puro. ({region: {(ipv4 privada, tunel): ipv4 dedicada}}, notas, bloques validos).
+
+    La clave incluye el tunel del NODO de la VM (`tunnels(nodeId)`, por
+    defecto _ded_tunnels): sin nodo/tunel conocido, no hay dedicada.
 
     Los bloques se devuelven con la config valida aunque este apagada (rutas
     nulas). Ante cualquier duda: mapas vacios. En concreto, vacios con config
@@ -1701,8 +1745,9 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
     except ValueError:
         return vacio, notas + [f"VM_V4_PREFIX {VM_V4_PREFIX!r} ilegible: dedicada apagada"], cidrs
     validos = _ded_ledger_index(ledger)
-    pares: dict[str, list[tuple[str, str]]] = {r: [] for r in EGRESS_REGIONS}
-    fuera = sin_ranura = 0
+    tunnels = tunnels or _ded_tunnels
+    pares: dict[str, list[tuple[str, str, list]]] = {r: [] for r in EGRESS_REGIONS}
+    fuera = sin_ranura = sin_tunel = 0
     for vmid in sorted(desired):
         if not fleet and vmid not in canary:
             continue
@@ -1719,6 +1764,10 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
         if (hel, fsn, vmid) not in validos:
             sin_ranura += 1
             continue
+        tuns = [t for t in (tunnels(ent.get("nodeId") or "") or []) if _DED_IFNAME_RE.match(str(t))]
+        if not tuns:
+            sin_tunel += 1
+            continue
         for r in propios:
             pub = hel if r == "hel" else fsn
             if not pub:
@@ -1726,26 +1775,29 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
             if pub not in pools[r][1]:
                 fuera += 1
                 continue
-            pares[r].append((priv, pub))
+            pares[r].append((priv, pub, tuns))
     plan = {r: {} for r in EGRESS_REGIONS}
     for r in EGRESS_REGIONS:
         n_priv: dict[str, int] = {}
         n_pub: dict[str, int] = {}
-        for priv, pub in pares[r]:
+        for priv, pub, _t in pares[r]:
             n_priv[priv] = n_priv.get(priv, 0) + 1
             n_pub[pub] = n_pub.get(pub, 0) + 1
-        for priv, pub in pares[r]:
+        for priv, pub, tuns in pares[r]:
             if n_pub[pub] > 1:
                 notas.append(f"IP dedicada {pub} en {n_pub[pub]} VMs: NO se aplica a ninguna")
                 continue
             if n_priv[priv] > 1:
                 notas.append(f"IPv4 privada {priv} en {n_priv[priv]} VMs: NO se aplica a ninguna")
                 continue
-            plan[r][priv] = pub
+            for t in tuns:
+                plan[r][(priv, t)] = pub
     if fuera:
         notas.append(f"{fuera} IP(s) dedicada(s) fuera de su bloque o excluida(s): ignoradas")
     if sin_ranura:
         notas.append(f"{sin_ranura} par(es) sin ranura assigned en el ledger: ignorados")
+    if sin_tunel:
+        notas.append(f"{sin_tunel} VM(s) sin tunel conocido hacia su nodo: sin dedicada")
     return plan, sorted(set(notas), key=notas.index), cidrs
 
 
@@ -1766,6 +1818,29 @@ def _nft_map_elements(nombre: str) -> dict[str, str]:
         for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
             if isinstance(elem, list) and len(elem) == 2 and all(isinstance(x, str) for x in elem):
                 out[elem[0]] = elem[1]
+    return out
+
+
+def _nft_ded_elements(nombre: str) -> dict[tuple[str, str], str]:
+    """Elementos vivos de un mapa dedicado (privada . tunel -> dedicada)."""
+    r = subprocess.run(
+        ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0:
+        return {}
+    try:
+        datos = json.loads(r.stdout)
+    except ValueError:
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    for obj in datos.get("nftables", []):
+        for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
+            if not (isinstance(elem, list) and len(elem) == 2 and isinstance(elem[1], str)):
+                continue
+            k = elem[0]
+            if isinstance(k, dict) and isinstance(k.get("concat"), list) and len(k["concat"]) == 2:
+                out[(str(k["concat"][0]), str(k["concat"][1]))] = elem[1]
     return out
 
 
@@ -1971,11 +2046,12 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
     _ensure_blackholes(cidrs)
     if fresca and cidrs:
         _ded_sync_blackholes(cidrs)
-    antes = {r: _nft_map_elements(m) for r, m in EGRESS_DED_MAPS.items()}
+    antes = {r: _nft_ded_elements(m) for r, m in EGRESS_DED_MAPS.items()}
     lineas = [f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}" for m in EGRESS_DED_MAPS.values()]
     lineas += [
-        f"add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} {{ {priv} : {pub} }}"
-        for r in EGRESS_REGIONS for priv, pub in sorted(plan[r].items())
+        f'add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} '
+        f'{{ {priv} . "{tun}" : {pub} }}'
+        for r in EGRESS_REGIONS for (priv, tun), pub in sorted(plan[r].items())
     ]
     _apply_nft_transaction(lineas)
     if fresca:
@@ -1987,19 +2063,18 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
     # revocado, FORCE_OFF) no se toca: es el mismo cliente.
     retirar = []
     if ledger is not None:
-        dueno = {}
-        for ent in desired.values():
-            for pub in (ent.get("egressDedHel"), ent.get("egressDedFsn")):
-                if pub:
-                    dueno[str(pub)] = str(ent.get("ipv4") or "")
+        dueno = _ded_owners(ledger, desired)
         for r in EGRESS_REGIONS:
-            for priv, pub in antes[r].items():
-                if plan[r].get(priv) == pub or dueno.get(pub) == priv:
+            for (priv, tun), pub in antes[r].items():
+                # Mismo dueño (otro tunel tras una migracion, o solo dejo de
+                # aplicarse): no se toca conntrack.
+                if plan[r].get((priv, tun)) == pub or dueno.get(pub) == priv:
                     continue
-                retirar.append((priv, pub))
+                if (priv, pub) not in retirar:
+                    retirar.append((priv, pub))
     _DED_PENDING["flush"].extend(retirar)
     if fresca and ledger is not None:
-        vivos = {pub for m in EGRESS_DED_MAPS.values() for pub in _nft_map_elements(m).values()}
+        vivos = {pub for m in EGRESS_DED_MAPS.values() for pub in _nft_ded_elements(m).values()}
         en_estado = {str(p) for ent in desired.values()
                      for p in (ent.get("egressDedHel"), ent.get("egressDedFsn")) if p}
         _DED_PENDING["acks"] = (vivos | en_estado, ledger)
@@ -2318,6 +2393,13 @@ def sync_single_vmid(
             if node_override:
                 ent["nodeId"] = node_override
 
+        # La dedicada necesita el nodo (su clave lleva el tunel). Solo rellena
+        # un nodeId VACIO (modelo viejo / via rapida); el de las VMs IDENT ya
+        # lo ha fijado el bloque de arriba y no se toca.
+        if ent is not None and not ent.get("nodeId"):
+            fuente = server if (server is not None and not ipv6_override) else previo
+            if isinstance(fuente, dict) and fuente.get("nodeId"):
+                ent["nodeId"] = str(fuente.get("nodeId"))
         reconcile_dynamic_dnat_rules(desired)
         reconcile_vm_routes(desired)
         reconcile_sin_internet(desired)

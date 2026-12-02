@@ -4,16 +4,23 @@
 Requiere la estructura de los pools (persist-egress-pools-nft.py) ya aplicada.
 Añade a `table ip nat`, SIN `flush` (hay clientes encima):
 
-    map egress_ded_hel4 { type ipv4_addr : ipv4_addr; }   # privada -> dedicada
-    map egress_ded_fsn4 { type ipv4_addr : ipv4_addr; }
+    # privada . tunel del NODO de la VM -> dedicada (anti-suplantacion: una VM
+    # con la misma IPv4 privada en otro nodo entra por otro tunel y no casa)
+    map egress_ded_hel4 { type ipv4_addr . ifname : ipv4_addr; }
+    map egress_ded_fsn4 { type ipv4_addr . ifname : ipv4_addr; }
     chain egress_dedicated {
-        iifname "tun-hp*" ip saddr @egress_ded_hel4 snat to ip saddr map @egress_ded_hel4
-        iifname "tun-fp*" ip saddr @egress_ded_fsn4 snat to ip saddr map @egress_ded_fsn4
-        iifname "tun-hp*" ip saddr @egress_ded_fsn4 snat to ip saddr map @egress_ded_fsn4
-        iifname "tun-fp*" ip saddr @egress_ded_hel4 snat to ip saddr map @egress_ded_hel4
+        iifname "tun-hp*" ip saddr . iifname @egress_ded_hel4 snat to ip saddr . iifname map @egress_ded_hel4
+        iifname "tun-fp*" ip saddr . iifname @egress_ded_fsn4 snat to ip saddr . iifname map @egress_ded_fsn4
+        iifname "tun-hp*" ip saddr . iifname @egress_ded_fsn4 snat to ip saddr . iifname map @egress_ded_fsn4
+        iifname "tun-fp*" ip saddr . iifname @egress_ded_hel4 snat to ip saddr . iifname map @egress_ded_hel4
     }
     # en postrouting, JUSTO ANTES del salto a egress_pools:
     ip saddr 10.64.0.0/16 iifname "tun-*" oifname "<UP>" jump egress_dedicated
+
+Si encuentra la estructura del 02/12 (mapas `ipv4_addr : ipv4_addr`), la
+migra en UNA transaccion (vacia la cadena, borra y recrea los mapas con el
+tipo nuevo, repone las reglas; el salto no se toca) y SOLO si esos mapas estan
+vacios: con elementos se niega.
 
 Con los mapas VACIOS esto no cambia ni un paquete: el salto no casa nada,
 vuelve, y siguen `egress_pools` y la regla general como siempre.
@@ -48,11 +55,12 @@ MARK = "# --- egress-dedicated (IP dedicada MT)"
 POOLS_MARK = "# --- egress-pools (IPv4 de salida por VM)"
 
 MAPS = ("egress_ded_hel4", "egress_ded_fsn4")
+MAP_TYPE = "ipv4_addr . ifname : ipv4_addr"
 CHAIN_RULES = (
-    'iifname "tun-hp*" ip saddr @egress_ded_hel4 snat to ip saddr map @egress_ded_hel4',
-    'iifname "tun-fp*" ip saddr @egress_ded_fsn4 snat to ip saddr map @egress_ded_fsn4',
-    'iifname "tun-hp*" ip saddr @egress_ded_fsn4 snat to ip saddr map @egress_ded_fsn4',
-    'iifname "tun-fp*" ip saddr @egress_ded_hel4 snat to ip saddr map @egress_ded_hel4',
+    'iifname "tun-hp*" ip saddr . iifname @egress_ded_hel4 snat to ip saddr . iifname map @egress_ded_hel4',
+    'iifname "tun-fp*" ip saddr . iifname @egress_ded_fsn4 snat to ip saddr . iifname map @egress_ded_fsn4',
+    'iifname "tun-hp*" ip saddr . iifname @egress_ded_fsn4 snat to ip saddr . iifname map @egress_ded_fsn4',
+    'iifname "tun-fp*" ip saddr . iifname @egress_ded_hel4 snat to ip saddr . iifname map @egress_ded_hel4',
 )
 POOLS_JUMP_RE = re.compile(
     r'^([ \t]*)ip saddr 10\.64\.0\.0/16 iifname "tun-\*" oifname "([^"]+)" jump egress_pools[ \t]*$', re.M)
@@ -68,6 +76,20 @@ def jump_rule(up: str) -> str:
 
 # --- en vivo -----------------------------------------------------------------
 
+def map_state(m: str) -> tuple[str | None, int]:
+    """("new"|"old"|None si no existe, numero de elementos)."""
+    r = sh("nft", "-j", "list", "map", "ip", "nat", m)
+    if r.returncode != 0:
+        return None, 0
+    import json
+    for obj in json.loads(r.stdout).get("nftables", []):
+        mp = obj.get("map")
+        if isinstance(mp, dict):
+            kind = "new" if mp.get("type") == ["ipv4_addr", "ifname"] else "old"
+            return kind, len(mp.get("elem") or [])
+    return None, 0
+
+
 def live_plan() -> tuple[list[str], str]:
     """(transaccion nft, interfaz de subida). Vacia si ya esta aplicado."""
     listing = sh("nft", "-a", "list", "chain", "ip", "nat", "postrouting")
@@ -79,15 +101,29 @@ def live_plan() -> tuple[list[str], str]:
         sys.exit(f"ABORTO: esperaba UN salto a egress_pools en postrouting, hay {len(pools)} "
                  "(aplica antes persist-egress-pools-nft.py)")
     up, handle = pools[0]
-    if "jump egress_dedicated" in listing.stdout:
-        return [], up
-    tx = [f"add map ip nat {m} {{ type ipv4_addr : ipv4_addr; }}" for m in MAPS]
-    tx.append("add chain ip nat egress_dedicated")
-    existing = sh("nft", "list", "chain", "ip", "nat", "egress_dedicated")
-    if existing.returncode != 0 or "snat to" not in existing.stdout:
+    have_jump = "jump egress_dedicated" in listing.stdout
+    states = {m: map_state(m) for m in MAPS}
+    chain = sh("nft", "list", "chain", "ip", "nat", "egress_dedicated")
+    chain_exists = chain.returncode == 0
+    rules_ok = chain_exists and all(r in chain.stdout for r in CHAIN_RULES)
+    old = [m for m, (kind, _n) in states.items() if kind == "old"]
+    for m in old:
+        if states[m][1]:
+            sys.exit(f"ABORTO: {m} tiene {states[m][1]} elemento(s) con el tipo antiguo; vacialo "
+                     "(config/egressDedicated.enabled=false + sync egress) antes de migrar")
+    tx: list[str] = []
+    if chain_exists and (old or not rules_ok):
+        tx.append("flush chain ip nat egress_dedicated")
+    tx += [f"delete map ip nat {m}" for m in old]
+    tx += [f"add map ip nat {m} {{ type {MAP_TYPE}; }}" for m in MAPS
+           if states[m][0] != "new"]
+    if not chain_exists:
+        tx.append("add chain ip nat egress_dedicated")
+    if not rules_ok:
         tx += [f"add rule ip nat egress_dedicated {r}" for r in CHAIN_RULES]
-    # `insert ... position H` inserta ANTES de la regla H: justo antes de pools.
-    tx.append(f"insert rule ip nat postrouting position {handle} {jump_rule(up)}")
+    if not have_jump:
+        # `insert ... position H` inserta ANTES de la regla H: justo antes de pools.
+        tx.append(f"insert rule ip nat postrouting position {handle} {jump_rule(up)}")
     return tx, up
 
 
@@ -113,9 +149,30 @@ def rollback_live() -> None:
 
 # --- fichero -----------------------------------------------------------------
 
+_BLOCK_RE = re.compile(r"^    " + re.escape(MARK) + r"\n(?:.*\n)*?    chain egress_dedicated \{\n"
+                       r"(?:        .*\n)*    \}\n\n", re.M)
+
+
+def _block() -> str:
+    return (f"    {MARK}\n"
+            "    # privada . tunel del NODO de la VM -> su IP dedicada (exclusiva) de cada\n"
+            "    # region. Los puebla sync-base-nat.py SOLO en la base a la que Hetzner enruta\n"
+            "    # el bloque y SIN persistir elementos (arrancan vacios). Vacios = como siempre.\n"
+            + "".join(f"    map {m} {{\n        type {MAP_TYPE}\n    }}\n" for m in MAPS)
+            + "    # Mismo patron que egress_pools: region por tunel y reserva cruzada.\n"
+              "    chain egress_dedicated {\n"
+            + "".join(f"        {r}\n" for r in CHAIN_RULES)
+            + "    }\n\n")
+
+
 def file_edit(src: str, up: str) -> str:
     if MARK in src:
-        return src
+        m = _BLOCK_RE.search(src)
+        if m is None:
+            sys.exit(f"ABORTO: marca presente en {CONF} pero no reconozco el bloque dedicado")
+        if m.group(0) == _block():
+            return src
+        return src[:m.start()] + _block() + src[m.end():]
     if src.count(POOLS_MARK + "\n") < 2:
         sys.exit(f"ABORTO: {CONF} no tiene persistida la estructura de los pools")
     hits = list(POOLS_JUMP_RE.finditer(src))
@@ -125,15 +182,7 @@ def file_edit(src: str, up: str) -> str:
         sys.exit(f"ABORTO: interfaz del salto en fichero ({hits[0].group(2)}) != en vivo ({up})")
     if src.count("    chain egress_pools {\n") != 1:
         sys.exit("ABORTO: no encuentro una vez `chain egress_pools {` en el fichero")
-    block = (f"    {MARK}\n"
-             "    # IPv4 privada de la VM -> su IP dedicada (exclusiva) de cada region. Los\n"
-             "    # puebla sync-base-nat.py SOLO en la base a la que Hetzner enruta el bloque\n"
-             "    # y SIN persistir elementos (arrancan vacios). Vacios = como siempre.\n"
-             + "".join(f"    map {m} {{\n        type ipv4_addr : ipv4_addr\n    }}\n" for m in MAPS)
-             + "    # Mismo patron que egress_pools: region por tunel y reserva cruzada.\n"
-               "    chain egress_dedicated {\n"
-             + "".join(f"        {r}\n" for r in CHAIN_RULES)
-             + "    }\n\n")
+    block = _block()
     out = src.replace("    chain egress_pools {\n", block + "    chain egress_pools {\n", 1)
     m = POOLS_JUMP_RE.search(out)
     indent = m.group(1)
@@ -192,6 +241,11 @@ def main() -> None:
         print(f"  nft> {line}")
     new = file_edit(src, up)
     path = validate(new) if new != src else None
+    if tx:
+        chk = sh("nft", "-c", "-f", "-", stdin="\n".join(tx) + "\n")
+        if chk.returncode != 0:
+            sys.exit(f"ABORTO: nft -c rechaza la transaccion en vivo (no se ha tocado nada):\n{chk.stderr}")
+        print("  vivo: transaccion validada con nft -c")
     if not args.apply:
         print("  fichero: " + ("ya persistido (marca presente)" if path is None
                                else f"valida con nft -c (simulacro, {path} para revisar)"))
@@ -203,8 +257,7 @@ def main() -> None:
     else:
         print("  fichero: ya persistido (marca presente)")
     for m in MAPS:
-        n = len(re.findall(r"\d+\.\d+\.\d+\.\d+ : \d+\.\d+\.\d+\.\d+",
-                           sh("nft", "list", "map", "ip", "nat", m).stdout))
+        n = map_state(m)[1]
         print(f"  {m}: {n} elementos (vacio hasta config/egressDedicated.enabled)")
 
 

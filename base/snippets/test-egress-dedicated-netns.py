@@ -21,6 +21,12 @@ sync-base-nat.py. Each line is an assert:
   9. sync entry points carry the dedicated pair through state.json; a
      Firestore read takes the IP away from the stale owner (rebind)
  10. EGRESS_DEDICATED_FORCE_OFF; --rollback removes only the dedicated jump
+ 11. ANTI-SPOOFING (key = private . node tunnel): a VM with the SAME private
+     IPv4 behind ANOTHER node's tunnel never leaves with the dedicated IP;
+     the cross-region reserve still works
+ 12. upgrade from the 02/12 structure (old map type): refused while an old map
+     has elements, atomic migration when empty; rollback of sync-base-nat.py
+     alone (old version on the new maps) leaves the pools intact
 
 Run: python3 base/snippets/test-egress-dedicated-netns.py      (~15 s)
 """
@@ -128,6 +134,8 @@ def run_inside():
         sh(sys.executable, str(HERE / "persist-egress-pools-nft.py"), "--apply", env=env)
         mod = P.load_sync_module(tmp, inc)
         mod.MAIN_IPV4 = MAIN
+        # /sys/class/net shows the HOST in this namespace: ask ip(8) instead.
+        mod._iface_exists = lambda i: sh("ip", "link", "show", "dev", i, check=False).returncode == 0
         mod.EGRESS_DED_CONFIG_CACHE = tmp / "egress-dedicated.json"
         mod.EGRESS_DED_BLACKHOLES_FILE = tmp / "egress-dedicated-blackholes.json"
         d = desired(mod)
@@ -222,7 +230,7 @@ def run_inside():
         ded_rec(mod, dup, ded_config(fleet=True))
         check("vm1096", seen(topo, VM_A), POOL_A[0])
         check("vm1097", seen(topo, VM_B), MAIN)
-        check("map empty", mod._nft_map_elements("egress_ded_hel4"), {})
+        check("map empty", mod._nft_ded_elements("egress_ded_hel4"), {})
 
         print("6) release and move flush conntrack of the old pair")
         ded_rec(mod, d, ded_config(fleet=True))
@@ -235,13 +243,13 @@ def run_inside():
         check("vm1097 now leaves by the moved IP", seen(topo, VM_B), A_DED[0])
         check("vm1096 back to its pool", seen(topo, VM_A), POOL_A[0])
         check("one VM per IP in the map",
-              mod._nft_map_elements("egress_ded_hel4"), {VM_B: A_DED[0]})
+              mod._nft_ded_elements("egress_ded_hel4"), {(VM_B, "tun-hp238"): A_DED[0], (VM_B, "tun-fp238"): A_DED[0]})
 
         print("8) reboot: dedicated maps come back EMPTY, pools keep theirs")
         ded_rec(mod, d, ded_config(fleet=True))
         check("before reboot", seen(topo, VM_A), A_DED[0])
         sh("nft", "-f", str(conf))
-        check("dedicated map empty after `nft -f`", mod._nft_map_elements("egress_ded_hel4"), {})
+        check("dedicated map empty after `nft -f`", mod._nft_ded_elements("egress_ded_hel4"), {})
         check("jump survived", "jump egress_dedicated" in sh("nft", "list", "chain", "ip", "nat",
                                                               "postrouting").stdout, True)
         check("vm1096 on its pool until the first sync", seen(topo, VM_A), POOL_A[0])
@@ -276,7 +284,7 @@ def run_inside():
         mod.load_dedicated_config = lambda: mod._FromCache(ded_config(fleet=True))
         mod.sync_single_vmid(1097, mod._server_entry("2a01:4f9:c01f:e::449", rdp=True, samba=True),
                              delete_only=False, ipv6_override=True)
-        check("cache config: map empty", mod._nft_map_elements("egress_ded_hel4"), {})
+        check("cache config: map empty", mod._nft_ded_elements("egress_ded_hel4"), {})
         mod.load_dedicated_config = lambda: ded_config(fleet=True)
         mod._ded_ledger_all = lambda: L({1097: fresh})
         mod.sync_single_vmid(1097, mod._server_entry("2a01:4f9:c01f:e::449", rdp=True, samba=True),
@@ -287,7 +295,7 @@ def run_inside():
         check("vm1097 has it", seen(topo, VM_B), A_DED[0])
         check("vm1096 back to its pool", seen(topo, VM_A), POOL_A[0])
         mod.sync_single_vmid(1097, None, delete_only=True)
-        check("deleted vm1097: map empty", mod._nft_map_elements("egress_ded_hel4"), {})
+        check("deleted vm1097: map empty", mod._nft_ded_elements("egress_ded_hel4"), {})
 
         print("10) FORCE_OFF and rollback")
         mod.write_state(mod._state_payload(d))
@@ -305,6 +313,142 @@ def run_inside():
         check("rolled-back file validates", sh("nft", "-c", "-f", str(conf), check=False).returncode, 0)
         check("ded jump gone from file", "jump egress_dedicated" in conf.read_text(), False)
         check("pools jump still in file", "jump egress_pools" in conf.read_text(), True)
+        print("11) anti-spoofing: same private IPv4 from another node's tunnel")
+        sh(*persist, "--apply", env=env)                     # jump back
+        mod.write_state(mod._state_payload(d))
+        ded_rec(mod, d, ded_config(fleet=True))
+        check("legit vm1096 (node 238)", seen(topo, VM_A), A_DED[0])
+        spoof = topo._ns()
+        topo.ns(spoof, "ip", "link", "set", "lo", "up")
+        sh("ip", "link", "add", "tun-hp239", "type", "veth", "peer", "name", "g-hp239", "netns", str(spoof))
+        sh("ip", "link", "set", "tun-hp239", "up")
+        sh("sysctl", "-qw", "net.ipv4.conf.tun-hp239.rp_filter=0")
+        sh("sysctl", "-qw", "net.ipv4.conf.tun-hp239.proxy_arp=1")
+        topo.ns(spoof, "ip", "link", "set", "g-hp239", "up")
+        topo.ns(spoof, "ip", "addr", "add", f"{VM_A}/32", "dev", "g-hp239")
+        topo.ns(spoof, "ip", "route", "add", "default", "dev", "g-hp239")
+        udp_log = tmp / "udp.log"
+        udp = subprocess.Popen(["nsenter", "-t", str(topo.inet), "-n", "python3", "-c",
+                                "import socket,sys\n"
+                                "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(('%s',9100))\n"
+                                "f=open(sys.argv[1],'a')\n"
+                                "while True:\n d,a=s.recvfrom(64);f.write(d.decode()+' '+a[0]+'\\n');f.flush()\n"
+                                % ECHO[0], str(udp_log)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.4)
+        send = ("import socket,sys\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
+                "s.bind((sys.argv[1],0));s.sendto(sys.argv[2].encode(),('%s',9100))" % ECHO[0])
+        def wait_log(tag):
+            g = {}
+            for _ in range(30):
+                g = dict(line.split() for line in udp_log.read_text().splitlines()) if udp_log.exists() else {}
+                if tag in g:
+                    return g
+                time.sleep(0.1)
+            return g
+
+        topo.ns(topo.guest, "python3", "-c", send, VM_A, "legit")
+        topo.ns(spoof, "python3", "-c", send, VM_A, "spoof")
+        wait_log("legit")
+        got = wait_log("spoof")
+        print("    seen by the broker:", got)
+        check("legit datagram leaves by the dedicated IP", got.get("legit"), A_DED[0])
+        check("SPOOFER (same 10.64 IP, other node tunnel) does NOT get the dedicated IP",
+              got.get("spoof") != A_DED[0] and got.get("spoof") in (POOL_A[0], MAIN), True)
+        ded_rec(mod, d, ded_config(fleet=True, hel_owner=OTHER_BASE, fsn_owner=MAIN))
+        topo.ns(spoof, "python3", "-c", send, VM_A, "spoof2")
+        got = wait_log("spoof2")
+        print("    seen by the broker:", got)
+        check("cross reserve: legit still gets the FSN dedicated IP", seen(topo, VM_A), A_DED[1])
+        check("cross reserve: spoofer still does not", got.get("spoof2") in (POOL_A[0], MAIN), True)
+        udp.kill()
+
+        print("12) upgrade from the 02/12 structure and rollback of sync-base-nat.py alone")
+        root = HERE.parents[1]
+        old_persist = tmp / "persist-old.py"
+        old_persist.write_text(sh("git", "-C", str(root), "show",
+                                  "a324214:base/snippets/persist-egress-dedicated-nft.py").stdout)
+        check("old persist script fetched", len(old_persist.read_text()) > 1000, True)
+        sh(*persist, "--rollback", "--apply", env=env)
+        sh("nft", "-f", "-", stdin="flush chain ip nat egress_dedicated\n"
+                                    "delete map ip nat egress_ded_hel4\ndelete map ip nat egress_ded_fsn4\n"
+                                    "delete chain ip nat egress_dedicated\n")
+        conf.write_text(conf.read_text())  # unchanged file still has the new block: restore old one
+        bak = Path(str(conf) + ".pre-egress-dedicated")
+        conf.write_text(bak.read_text())   # the file as it was before the first dedicated --apply
+        sh(sys.executable, str(old_persist), "--apply", env=env)
+        check("old structure installed",
+              "type ipv4_addr : ipv4_addr" in sh("nft", "list", "map", "ip", "nat", "egress_ded_hel4").stdout, True)
+        sh("nft", "add", "element", "ip", "nat", "egress_ded_hel4", f"{{ {VM_A} : {A_DED[0]} }}")
+        r = sh(*persist, "--apply", env=env, check=False)
+        check("migration REFUSED while an old map has elements", r.returncode != 0 and "ABORTO" in r.stdout + r.stderr, True)
+        check("refused migration left the old map", "type ipv4_addr : ipv4_addr" in
+              sh("nft", "list", "map", "ip", "nat", "egress_ded_hel4").stdout, True)
+        sh("nft", "flush", "map", "ip", "nat", "egress_ded_hel4")
+        dry = sh(*persist, env=env).stdout
+        check("dry run shows the atomic migration", "delete map ip nat egress_ded_hel4" in dry
+              and "transaccion validada" in dry, True)
+        sh(*persist, "--apply", env=env)
+        lst = sh("nft", "list", "map", "ip", "nat", "egress_ded_hel4").stdout
+        check("migrated to private . ifname", "type ipv4_addr . ifname : ipv4_addr" in lst, True)
+        txt = conf.read_text()
+        check("file migrated (new type, old type gone, one block)",
+              txt.count("type ipv4_addr . ifname : ipv4_addr") == 2
+              and "egress_ded_hel4 {\n        type ipv4_addr : ipv4_addr" not in txt
+              and txt.count("chain egress_dedicated {") == 1, True)
+        check("nft -c of migrated file", sh("nft", "-c", "-f", str(conf), check=False).returncode, 0)
+        check("second --apply is a no-op", "ya aplicado" in sh(*persist, "--apply", env=env).stdout, True)
+        ded_rec(mod, d, ded_config(fleet=True))
+        check("dedicated works after migration", seen(topo, VM_A), A_DED[0])
+        # rollback of the SCRIPT only: the previous sync-base-nat.py on the new maps
+        old_sbn = tmp / "sbn_old" / "sync-base-nat.py"
+        old_sbn.parent.mkdir()
+        old_sbn.write_text(sh("git", "-C", str(root), "show", "82e367a:base/snippets/sync-base-nat.py").stdout)
+        check("old sync-base-nat fetched", len(old_sbn.read_text()) > 10000, True)
+        spec_old = importlib.util.spec_from_file_location("sbn_old", old_sbn)
+        old = importlib.util.module_from_spec(spec_old)
+        real_exists = Path.exists
+        Path.exists = lambda p_: False if str(p_) == "/var/log/sync-base-nat.log" else real_exists(p_)
+        spec_old.loader.exec_module(old)
+        Path.exists = real_exists
+        old.STATE_DIR, old.MAIN_IPV4 = tmp, MAIN
+        old.EGRESS_DED_CONFIG_CACHE = tmp / "old-cache.json"
+        old.ensure_firebase = lambda: False
+        pools_before = mod._nft_map_elements("egress_hel4")
+        old.reconcile_egress_pools(d, P.config())
+        old.reconcile_egress_dedicated(d, None, P.config())                # config absent
+        old.reconcile_egress_dedicated(d, ded_config(fleet=True), P.config())  # wrong element type
+        check("old script on new maps: pools intact", mod._nft_map_elements("egress_hel4"), pools_before)
+        check("old script on new maps: vm1096 by its pool (dedicated empty, never wrong)",
+              seen(topo, VM_A), POOL_A[0])
+        check("old script on new maps: dedicated map empty", mod._nft_ded_elements("egress_ded_hel4"), {})
+        print("13) migration as the trigger does it: `sync <vmid> del` then the new node")
+        mod.write_state(mod._state_payload(d))
+        mod.load_dedicated_config = lambda: ded_config(fleet=True)
+        mod._ded_ledger_all = lambda: L(d)
+        ded_rec(mod, d, ded_config(fleet=True))
+        long_mig = Long(topo, VM_A)
+        check("session before the move", long_mig.ask(), A_DED[0])
+        ctlog.write_text("")
+        mod.sync_single_vmid(1096, None, delete_only=True)
+        check("del step: no conntrack delete (same owner per ledger)",
+              any(f"-s {VM_A}" in l for l in ctlog.read_text().splitlines()), False)
+        check("del step: established session keeps the dedicated IP", long_mig.ask(), A_DED[0])
+        # The del step also removes the VM from the POOL map (behaviour of the
+        # pools since 09/2026): a new connection leaves by the base main IP for
+        # those seconds. Never by anybody's dedicated IP.
+        check("del step: a NEW connection leaves by the shared path meanwhile",
+              seen(topo, VM_A) in (POOL_A[0], MAIN), True)
+        moved_entry = mod._server_entry("2a01:4f9:c01f:e::448", node_id="0000238-AX162-2-LTD", ipv4=VM_A,
+                                        egress_hel=POOL_A[0], egress_fsn=POOL_A[1],
+                                        ded_hel=A_DED[0], ded_fsn=A_DED[1])
+        mod.firestore = NoFS()
+        mod.ensure_firebase = lambda: True
+        mod.sync_single_vmid(1096, None, delete_only=False, server_loader=lambda: moved_entry)
+        mod.ensure_firebase = lambda: False
+        check("after the move: dedicated again", seen(topo, VM_A), A_DED[0])
+        check("after the move: session still alive on the dedicated IP", long_mig.ask(), A_DED[0])
+        long_mig.close()
         for s in (long_pool, long_ded):
             s.close()
         print("ALL OK")

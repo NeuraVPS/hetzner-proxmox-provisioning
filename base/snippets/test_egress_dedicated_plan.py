@@ -14,6 +14,23 @@ import pytest
 MAIN = "95.216.102.179"     # b1 (owns HEL)
 OTHER = "116.202.118.221"   # b0
 DED_HEL, DED_FSN = "198.51.100.0/25", "203.0.113.0/25"
+NODE = "0000006-AX162-R"           # tunnels tun-hp6 / tun-fp6 on the base
+TUNS = ("tun-hp6", "tun-fp6")
+
+
+def F(plan):
+    """{region: {(priv, tunnel): pub}} -> {region: {priv: pub}}, checking that
+    every VM got BOTH tunnels of its node with the same address."""
+    out = {}
+    for r, m in plan.items():
+        flat = {}
+        for (priv, tun), pub in m.items():
+            flat.setdefault(priv, set()).add((tun, pub))
+        out[r] = {}
+        for priv, tp in flat.items():
+            assert {t for t, _ in tp} == set(TUNS) and len({p for _, p in tp}) == 1, tp
+            out[r][priv] = next(iter(tp))[1]
+    return out
 POOL_HEL, POOL_FSN = "192.0.2.0/26", "192.0.2.64/26"
 
 
@@ -32,6 +49,11 @@ def sbn(tmp_path, monkeypatch):
     mod.EGRESS_DED_CONFIG_CACHE = tmp_path / "egress-dedicated.json"
     mod.EGRESS_DED_BLACKHOLES_FILE = tmp_path / "egress-dedicated-blackholes.json"
     mod._DED_PENDING.update(flush=[], acks=None)
+
+    def fake_tunnels(node_id):
+        alias = mod.node_short_alias(str(node_id or ""))
+        return [f"tun-h{alias}", f"tun-f{alias}"] if alias else []
+    mod._ded_tunnels = fake_tunnels
     mod.EGRESS_DEDICATED_FORCE_OFF = False
     mod.MAIN_IPV4 = MAIN
     return mod
@@ -55,7 +77,7 @@ def desired(sbn, **vms):
     out = {}
     for name, (ipv4, h, f) in vms.items():
         vmid = int(name[2:])
-        out[vmid] = sbn._server_entry(f"2a01:4f9:c01f:e::{vmid:x}", ipv4=ipv4,
+        out[vmid] = sbn._server_entry(f"2a01:4f9:c01f:e::{vmid:x}", ipv4=ipv4, node_id=NODE,
                                       egress_hel="192.0.2.5", egress_fsn="192.0.2.69",
                                       ded_hel=h, ded_fsn=f)
     return out
@@ -74,10 +96,10 @@ def L(d):
 def test_plan_owner_only_and_blackhole_cidrs(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
     plan, notes, cidrs = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert plan == {"hel": {"10.64.0.1": "198.51.100.1"}, "fsn": {}}
+    assert F(plan) == {"hel": {"10.64.0.1": "198.51.100.1"}, "fsn": {}}
     assert cidrs == [DED_HEL, DED_FSN]
     plan, _, _ = sbn.dedicated_plan(d, ded(), pools(), OTHER, L(d))
-    assert plan == {"hel": {}, "fsn": {"10.64.0.1": "203.0.113.1"}}
+    assert F(plan) == {"hel": {}, "fsn": {"10.64.0.1": "203.0.113.1"}}
     plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), "192.0.2.250", L(d))
     assert plan == {"hel": {}, "fsn": {}} and "ninguno" in notes[0]
 
@@ -95,7 +117,7 @@ def test_plan_off_states_keep_blackholes_but_empty_maps(sbn):
     plan, _, _ = sbn.dedicated_plan(d, ded(fleetWide=False, canaryVmids=[2]), pools(), MAIN, L(d))
     assert plan == empty
     plan, _, _ = sbn.dedicated_plan(d, ded(fleetWide=False, canaryVmids=[1]), pools(), MAIN, L(d))
-    assert plan["hel"] == {"10.64.0.1": "198.51.100.1"}
+    assert F(plan)["hel"] == {"10.64.0.1": "198.51.100.1"}
 
 
 @pytest.mark.parametrize("mutate", [
@@ -118,7 +140,7 @@ def test_duplicate_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.2", "198.51.100.1", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
     plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert plan["hel"] == {"10.64.0.3": "198.51.100.3"}
+    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
     assert any("198.51.100.1 en 2 VMs" in n for n in notes)
 
 
@@ -127,7 +149,7 @@ def test_outside_block_masked_and_shared_pool_ip_are_ignored(sbn):
                 vm3=("10.64.0.3", "198.51.100.200", ""), vm4=("10.99.0.4", "198.51.100.4", ""))
     r = ded()
     r["pools"]["hel"]["exclude"] = ["198.51.100.9"]
-    d[5] = sbn._server_entry("2a01::5", ipv4="10.64.0.5", ded_hel="198.51.100.9")
+    d[5] = sbn._server_entry("2a01::5", ipv4="10.64.0.5", ded_hel="198.51.100.9", node_id=NODE)
     plan, notes, _ = sbn.dedicated_plan(d, r, pools(), MAIN, L(d))
     assert plan["hel"] == {}
     assert any("4 IP(s) dedicada(s) fuera" in n for n in notes)
@@ -231,11 +253,14 @@ class _Proc:
 
 
 def _nft_json(elems):
-    return json.dumps({"nftables": [{"metainfo": {}}, {"map": {"name": "m", "elem": [list(e) for e in elems]}}]})
+    return json.dumps({"nftables": [{"metainfo": {}}, {"map": {"name": "m", "elem": [
+        [{"concat": list(k)}, v] for k, v in elems]}}]})
 
 
 def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch):
-    live = {"egress_ded_hel4": {"10.64.0.1": "198.51.100.1", "10.64.0.9": "198.51.100.9"},
+    live = {"egress_ded_hel4": {("10.64.0.1", "tun-hp6"): "198.51.100.1",
+                                ("10.64.0.1", "tun-fp6"): "198.51.100.1",
+                                ("10.64.0.9", "tun-hp6"): "198.51.100.9"},
             "egress_ded_fsn4": {}}
     calls = []
 
@@ -250,7 +275,7 @@ def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch
             for line in kw["input"].splitlines():
                 if line.startswith("add element"):
                     parts = line.split()
-                    new[parts[4]][parts[6]] = parts[8]
+                    new[parts[4]][(parts[6], parts[8].strip('"'))] = parts[10]
             live.update(new)
             return _Proc(0)
         return _Proc(1)
@@ -260,7 +285,8 @@ def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch
     d = desired(sbn, vm2=("10.64.0.2", "198.51.100.1", ""))
     monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: L(d))
     sbn.reconcile_egress_dedicated(d, ded(), pools())
-    assert live["egress_ded_hel4"] == {"10.64.0.2": "198.51.100.1"}
+    assert live["egress_ded_hel4"] == {("10.64.0.2", "tun-hp6"): "198.51.100.1",
+                                       ("10.64.0.2", "tun-fp6"): "198.51.100.1"}
     assert not [c for c in calls if c[0] == "conntrack"]      # deferred: never under the lock
     sbn.ded_after_lock()
     ct = [c for c in calls if c[0] == "conntrack"]
@@ -279,7 +305,7 @@ def test_reconcile_never_raises_and_skips_without_structure(sbn, monkeypatch):
     def boom(*a, **k):
         raise SystemExit(1)
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {})
     monkeypatch.setattr(sbn, "_apply_nft_transaction", boom)
     sbn.reconcile_egress_dedicated({}, ded(), pools())  # swallowed
 
@@ -405,7 +431,7 @@ def test_ack_respects_the_time_budget(sbn, monkeypatch):
 
 def _structure(sbn, monkeypatch, apply_ok=True):
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     acks = []
     monkeypatch.setattr(sbn, "_ded_ack_releases", lambda b, l, dl: acks.append(1) or 0)
@@ -495,7 +521,7 @@ def test_no_firestore_no_cache_is_off_and_not_cached(sbn, monkeypatch):
 def test_dedicated_failure_flushes_dedicated_maps_and_never_raises(sbn, monkeypatch):
     calls = []
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {})
 
     def boom(*a, **k):
         raise RuntimeError("bug in the dedicated plan")
@@ -640,14 +666,14 @@ def test_review_scenario_stale_state_with_reassigned_slot_never_maps(sbn, monkey
     an unrelated VM 2000 must NOT render 10.64.3.232 -> H5, and the stale pair
     is removed from the local state."""
     state = {
-        1000: sbn._server_entry("2a01::3e8", ipv4="10.64.3.232", ded_hel=H5, ded_fsn=F5),
-        3000: sbn._server_entry("2a01::bb8", ipv4="10.64.11.184", ded_hel=H5, ded_fsn=F5),
+        1000: sbn._server_entry("2a01::3e8", ipv4="10.64.3.232", ded_hel=H5, ded_fsn=F5, node_id=NODE),
+        3000: sbn._server_entry("2a01::bb8", ipv4="10.64.11.184", ded_hel=H5, ded_fsn=F5, node_id=NODE),
     }
     sbn.write_state(sbn._state_payload(state))
     ledger = {"5": {"state": "assigned", "hel": H5, "fsn": F5, "vmid": 3000, "orderId": "oY"}}
     applied = []
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: ledger)
@@ -658,11 +684,11 @@ def test_review_scenario_stale_state_with_reassigned_slot_never_maps(sbn, monkey
                  "reconcile_egress_pools", "reconcile_base_ipv6_policy", "ded_after_lock"):
         monkeypatch.setattr(sbn, name, lambda *a, **k: None)
     monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
-    vm2000 = sbn._server_entry("2a01::7d0", ipv4="10.64.7.208")
+    vm2000 = sbn._server_entry("2a01::7d0", ipv4="10.64.7.208", node_id=NODE)
     sbn.sync_single_vmid(2000, None, delete_only=False, server_loader=lambda: vm2000)
     elems = [l for l in applied[-1] if l.startswith("add element")]
     assert not any("10.64.3.232" in l for l in elems)
-    assert any("10.64.11.184 : 198.51.100.5" in l for l in elems)       # the ledger owner keeps it
+    assert any('10.64.11.184 . "tun-hp6" : 198.51.100.5' in l for l in elems)   # the ledger owner keeps it
     st = json.loads(sbn.STATE_FILE.read_text())
     assert (st["1000"]["egressDedHel"], st["1000"]["egressDedFsn"]) == ("", "")
     assert st["3000"]["egressDedHel"] == H5
@@ -684,7 +710,7 @@ def test_duplicate_private_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.1", "198.51.100.2", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
     plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert plan["hel"] == {"10.64.0.3": "198.51.100.3"}
+    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
     assert any("privada 10.64.0.1" in n for n in notes)
 
 
@@ -710,8 +736,8 @@ def test_no_conntrack_flush_when_the_owner_did_not_change(sbn, monkeypatch):
     still the same VM's -> no conntrack delete (and nothing under the lock)."""
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_map_elements",
-                        lambda m: {"10.64.0.1": "198.51.100.1"} if m == "egress_ded_hel4" else {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements",
+                        lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1"} if m == "egress_ded_hel4" else {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: None)
@@ -747,3 +773,132 @@ def test_blackholes_of_blocks_leaving_the_config_are_removed(sbn, monkeypatch):
     dels = [c for c in calls if c[:4] == ["ip", "-4", "route", "del"]]
     assert dels == [["ip", "-4", "route", "del", "blackhole", "198.18.0.0/25"]]   # env one stays
     assert json.loads(sbn.EGRESS_DED_BLACKHOLES_FILE.read_text()) == sorted([DED_HEL, DED_FSN])
+
+
+# --- (b) key = private . node tunnel (anti-spoofing) ---------------------------
+
+def test_no_known_tunnel_means_no_dedicated(sbn, monkeypatch):
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"),
+                vm2=("10.64.0.2", "198.51.100.2", "203.0.113.2"))
+    d[2]["nodeId"] = ""                                   # unknown node
+    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    assert F(plan)["hel"] == {"10.64.0.1": "198.51.100.1"}
+    assert any("sin tunel" in n for n in notes)
+    plan, _, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d), tunnels=lambda n: [])
+    assert plan == {"hel": {}, "fsn": {}}
+
+
+def test_tunnel_names_are_validated(sbn):
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""))
+    evil = lambda n: ['tun-hp6" ; flush ruleset ; "', "eth0", "tun-fp6"]  # noqa: E731
+    plan, _, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d), tunnels=evil)
+    assert plan["hel"] == {("10.64.0.1", "tun-fp6"): "198.51.100.1"}
+
+
+def test_ded_tunnels_only_existing_interfaces(sbn, monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sbn_tun", Path(__file__).with_name("sync-base-nat.py"))
+    real = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(logging, "FileHandler", lambda *a, **kw: logging.NullHandler())
+    spec.loader.exec_module(real)
+    monkeypatch.setattr(real, "_iface_exists", lambda i: i in {"tun-hp266", "tun-fp266", "tun-hp7"})
+    assert real._ded_tunnels("0000266-KDM-9755") == ["tun-hp266", "tun-fp266"]   # Kademar
+    assert real._ded_tunnels("0000007-EX44") == ["tun-hp7"]
+    assert real._ded_tunnels("0000008-EX44") == []
+    assert real._ded_tunnels("") == [] and real._ded_tunnels("weird") == []
+
+
+def test_migration_moves_the_elements_without_touching_conntrack(sbn, monkeypatch):
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    applied = []
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1",
+                                                             ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
+                        if m == "egress_ded_hel4" else {})
+    monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: applied.append(lines))
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: L(d))
+    d[1]["nodeId"] = "0000234-AX162-2-LTD"              # migrated 6 -> 234
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    elems = [l for l in applied[0] if l.startswith("add element")]
+    assert 'add element ip nat egress_ded_hel4 { 10.64.0.1 . "tun-hp234" : 198.51.100.1 }' in elems
+    assert not any("tun-hp6" in l or "tun-fp6" in l for l in elems)
+    assert sbn._DED_PENDING["flush"] == []              # same owner: no conntrack
+
+
+def test_nft_ded_elements_parses_concat_json(sbn, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _Proc(0, _nft_json(
+        [(("10.64.0.1", "tun-hp6"), "198.51.100.1")])))
+    assert sbn._nft_ded_elements("egress_ded_hel4") == {("10.64.0.1", "tun-hp6"): "198.51.100.1"}
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _Proc(1))
+    assert sbn._nft_ded_elements("egress_ded_hel4") == {}
+
+
+def test_fast_path_keeps_the_node_of_a_non_ident_vm(sbn, monkeypatch):
+    """The override path (sync <vmid> <ipv6>) used to leave nodeId empty for a
+    non-IDENT VM; the dedicated key needs it, so it is kept from the state."""
+    old = {7: sbn._server_entry("2a01:4f8::7", ipv4="10.64.0.7", node_id=NODE,
+                                ded_hel="198.51.100.7", ded_fsn="203.0.113.7")}
+    sbn.write_state(sbn._state_payload(old))
+    seen = {}
+    for name in ("reconcile_dynamic_dnat_rules", "reconcile_vm_routes", "reconcile_sin_internet",
+                 "reconcile_egress_pools", "reconcile_base_ipv6_policy", "ded_after_lock"):
+        monkeypatch.setattr(sbn, name, lambda *a, **k: None)
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated",
+                        lambda desired, raw, p: seen.update(node=desired[7]["nodeId"]))
+    sbn.sync_single_vmid(7, sbn._server_entry("2a01:4f8::7"), delete_only=False, ipv6_override=True)
+    assert seen["node"] == NODE
+
+
+def test_migration_del_step_does_not_flush_conntrack(sbn, monkeypatch):
+    """nat64_sync_trigger on a nodeId change runs `sync <vmid> del` then
+    `sync <vmid> <ipv6>`: the del step removes the VM from the state, but the
+    ledger still says the IP is its own -> no conntrack delete."""
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = L(d)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1",
+                                                             ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
+                        if m == "egress_ded_hel4" else {})
+    monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: None)
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: ledger)
+    sbn.reconcile_egress_dedicated({}, ded(), pools())        # VM gone from the state (del)
+    assert sbn._DED_PENDING["flush"] == []
+    # derived owner IP when the VM is not in the state: 10.64.<vmid//256>.<vmid%256>
+    assert sbn._ded_owners({"5": {"state": "assigned", "hel": "h", "fsn": "f", "vmid": 1000}}, {}) == \
+        {"h": "10.64.3.232", "f": "10.64.3.232"}
+    # released in the ledger -> now it IS flushed
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: {"1": dict(ledger["1"], state="releasing")})
+    sbn.reconcile_egress_dedicated({}, ded(), pools())
+    assert sbn._DED_PENDING["flush"] == [("10.64.0.1", "198.51.100.1")]
+    sbn._DED_PENDING["flush"] = []
+
+
+def test_migration_paths_resync_the_dedicated_element(sbn, monkeypatch):
+    """(1) migrate_vm.sh: `sync <vmid> <ipv6> node=<dst>` keeps the pair from
+    the state and moves it to the destination node; (2) the trigger's create
+    after the del (`sync <vmid> <ipv6>`, fast path) re-reads Firestore for an
+    IDENT VM and gets the validated pair and the new node."""
+    monkeypatch.setattr(sbn, "IDENT_PREFIX", "2a01:4f9:c01f:e::/64")
+    seen = []
+    for name in ("reconcile_dynamic_dnat_rules", "reconcile_vm_routes", "reconcile_sin_internet",
+                 "reconcile_egress_pools", "reconcile_base_ipv6_policy", "ded_after_lock"):
+        monkeypatch.setattr(sbn, name, lambda *a, **k: None)
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated",
+                        lambda desired, raw, p: seen.append((desired.get(1096, {}).get("nodeId"),
+                                                             desired.get(1096, {}).get("egressDedHel"))))
+    ip6 = "2a01:4f9:c01f:e::448"
+    sbn.write_state(sbn._state_payload({1096: sbn._server_entry(ip6, ipv4="10.64.4.72", node_id=NODE,
+                                                                 ded_hel="198.51.100.5", ded_fsn="203.0.113.5")}))
+    sbn.sync_single_vmid(1096, sbn._server_entry(ip6), delete_only=False, ipv6_override=True,
+                         flags_override={"node": "0000234-AX162-2-LTD"})
+    assert seen[-1] == ("0000234-AX162-2-LTD", "198.51.100.5")
+    sbn.sync_single_vmid(1096, None, delete_only=True)                 # trigger: del ...
+    fresh = sbn._server_entry(ip6, ipv4="10.64.4.72", node_id="0000234-AX162-2-LTD",
+                              ded_hel="198.51.100.5", ded_fsn="203.0.113.5")
+    monkeypatch.setattr(sbn, "firestore_server_for_vmid", lambda vmid: fresh)
+    sbn.sync_single_vmid(1096, sbn._server_entry(ip6), delete_only=False, ipv6_override=True)  # ... create
+    assert seen[-1] == ("0000234-AX162-2-LTD", "198.51.100.5")
