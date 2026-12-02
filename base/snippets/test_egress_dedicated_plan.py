@@ -462,3 +462,142 @@ def test_no_firestore_no_cache_is_off_and_not_cached(sbn, monkeypatch):
     sbn.reconcile_egress_dedicated(desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "")), raw, pools())
     assert not any("add element" in l for l in applied[0])
     assert acks == [] and not sbn.EGRESS_DED_CONFIG_CACHE.exists()
+
+
+# --- isolation: a dedicated failure never touches the pools -------------------
+
+def test_dedicated_failure_flushes_dedicated_maps_and_never_raises(sbn, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_nft_map_elements", lambda m: {})
+
+    def boom(*a, **k):
+        raise RuntimeError("bug in the dedicated plan")
+    monkeypatch.setattr(sbn, "dedicated_plan", boom)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw.get("input"))) or _Proc(0))
+    sbn.reconcile_egress_dedicated({}, ded(), pools())
+    flushes = [inp for cmd, inp in calls if cmd[:2] == ["nft", "-f"]]
+    assert flushes and "flush map ip nat egress_ded_hel4" in flushes[0] \
+        and "flush map ip nat egress_ded_fsn4" in flushes[0]
+    assert "egress_hel4\n" not in flushes[0] and "egress_fsn4\n" not in flushes[0]
+
+
+def test_ack_failure_does_not_flush_a_good_map(sbn, monkeypatch):
+    acks = _structure(sbn, monkeypatch)
+    monkeypatch.setattr(sbn, "_ded_ack_releases", lambda v: (_ for _ in ()).throw(RuntimeError("x")))
+    flushed = []
+    monkeypatch.setattr(sbn, "_ded_flush_maps_best_effort", lambda: flushed.append(1))
+    sbn.reconcile_egress_dedicated({}, ded(), pools())
+    assert flushed == []
+
+
+class _ServersFS:
+    """Firestore for sync_egress: config docs + servers + slots."""
+    def __init__(self, servers, slots=None, fail_slots=False):
+        self.servers, self.slots, self.fail_slots = servers, slots or {}, fail_slots
+
+    def client(self):
+        return self
+
+    def collection(self, name):
+        self.name = name
+        return self
+
+    def document(self, _):
+        return self
+
+    def get(self):
+        class S:
+            exists = False
+
+            def to_dict(self):
+                return None
+        return S()
+
+    def select(self, _):
+        return self
+
+    def stream(self):
+        if self.name == "egressDedicatedSlots" and self.fail_slots:
+            raise RuntimeError("ledger down")
+        src = self.servers if self.name == "servers" else self.slots
+
+        class D:
+            def __init__(self, i, d):
+                self.id, self._d = i, d
+
+            def to_dict(self):
+                return dict(self._d)
+        return [D(i, d) for i, d in src.items()]
+
+
+def _sync_egress_world(sbn, monkeypatch, fs, pools_raw, ded_raw):
+    monkeypatch.setattr(sbn, "firestore", fs, raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    monkeypatch.setattr(sbn, "load_egress_config", lambda: pools_raw)
+    monkeypatch.setattr(sbn, "load_dedicated_config", lambda: ded_raw)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    seen = {}
+    monkeypatch.setattr(sbn, "reconcile_egress_pools",
+                        lambda d, raw: seen.update(pools={k: (v["egressHel"], v["egressFsn"]) for k, v in d.items()}))
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated",
+                        lambda d, raw, p: seen.update(ded={k: v["egressDedHel"] for k, v in d.items()}))
+    sbn.write_state(sbn._state_payload(desired(sbn, vm5=("10.64.0.5", "", ""))))
+    return seen
+
+
+def test_sync_egress_pools_survive_a_broken_dedicated_validation(sbn, monkeypatch):
+    servers = {"s0": {"proxmoxId": 5, "ipv4": "10.64.0.5",
+                      "egressIpv4": {"hel": "192.0.2.9", "fsn": "192.0.2.73"},
+                      "egressDedicatedIpv4": MIRROR}}
+    seen = _sync_egress_world(sbn, monkeypatch, _ServersFS(servers, fail_slots=True),
+                              dict(pools(), enabled=True), ded())
+    monkeypatch.setattr(sbn, "_ded_validated_raw", lambda *a: (_ for _ in ()).throw(RuntimeError("bug")))
+    sbn.sync_egress()
+    assert seen["pools"][5] == ("192.0.2.9", "192.0.2.73")    # pools got the fresh pair
+    assert seen["ded"][5] == ""                               # dedicated: nothing
+
+
+def test_sync_egress_without_firebase_and_pools_off_does_not_abort(sbn, monkeypatch):
+    seen = _sync_egress_world(sbn, monkeypatch, _ServersFS({}), {"enabled": False},
+                              sbn._FromCache(ded()))
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    sbn.sync_egress()                       # used to sys.exit(1) before the pools re-render
+    assert "pools" in seen and "ded" in seen
+
+
+def test_single_vm_loader_survives_a_broken_dedicated_validation(sbn, monkeypatch):
+    doc = {"proxmoxId": 5, "ipv6": "2a01::5", "ipv4": "10.64.0.5", "egressDedicatedIpv4": MIRROR,
+           "egressIpv4": {"hel": "192.0.2.9", "fsn": "192.0.2.73"}}
+
+    class Q:
+        def __init__(self, docs):
+            self.docs = docs
+
+        def where(self, *a, **k):
+            return self
+
+        def limit(self, _):
+            return self
+
+        def stream(self):
+            class D:
+                id = "s0"
+
+                def to_dict(self):
+                    return dict(doc)
+            return [D()]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, _):
+            return Q([doc])
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    monkeypatch.setattr(sbn, "FIELD_FILTER_AVAILABLE", False)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_validated_raw", lambda *a: (_ for _ in ()).throw(RuntimeError("bug")))
+    ent = sbn.firestore_server_for_vmid(5)
+    assert ent["egressHel"] == "192.0.2.9" and ent["egressDedHel"] == ""

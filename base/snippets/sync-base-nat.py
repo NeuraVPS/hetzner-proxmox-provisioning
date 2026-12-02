@@ -425,6 +425,30 @@ def _ded_ledger_all() -> dict[str, dict] | None:
 
 
 def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
+    """Como _ded_validated_raw, pero NUNCA lanza: un fallo de la dedicada no
+    puede abortar el reparto de los pools ni el DNAT (sin dedicada, sin mas)."""
+    try:
+        return _ded_validated_raw(doc_id, doc, claims, ledger)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: validacion de servers/%s fallida (sin dedicada): %r", doc_id, e)
+        return "", ""
+
+
+def _ded_claims(docs) -> dict[int, int]:
+    """vmid -> numero de docs vivos que lo reclaman. Nunca lanza."""
+    claims: dict[int, int] = {}
+    for doc in docs:
+        try:
+            d = doc.to_dict() or {}
+            if _ded_live(d):
+                v = int(d.get("proxmoxId"))
+                claims[v] = claims.get(v, 0) + 1
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("dedicada: no pude contar dueños de un doc: %r", e)
+    return claims
+
+
+def _ded_validated_raw(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
     """Par dedicado aplicable de un doc: vivo, unico dueño de su vmid y
     conforme al ledger. `ledger` es {id: ranura} o un callable(index)."""
     hel, fsn = _ded_pair(doc)
@@ -705,13 +729,8 @@ def firestore_list_configured_servers() -> dict[int, dict]:
     db = firestore.client()
     out: dict[int, dict] = {}
     docs = list(db.collection("servers").stream())
-    claims: dict[int, int] = {}
-    con_espejo = False
-    for doc in docs:
-        d = doc.to_dict() or {}
-        if _ded_live(d):
-            claims[int(d.get("proxmoxId"))] = claims.get(int(d.get("proxmoxId")), 0) + 1
-            con_espejo = con_espejo or isinstance(d.get("egressDedicatedIpv4"), dict)
+    claims = _ded_claims(docs)
+    con_espejo = any(isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs)
     ledger = _ded_ledger_all() if con_espejo else {}
     for doc in docs:
         d = doc.to_dict() or {}
@@ -783,7 +802,7 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         firewall = d.get("firewall")
         egress_hel, egress_fsn = _egress_pair(d)
         ded_hel, ded_fsn = "", ""
-        if any(_ded_pair(d)):
+        if any(_ded_pair(d)) and _ded_maps_exist():
             # Solo con espejo: un vmid legado guardado como texto tambien
             # cuenta como segundo dueño.
             try:
@@ -1447,12 +1466,21 @@ def sync_egress() -> None:
     """Solo la salida IPv4 (pools compartidos + IP dedicada MT): config y pares
     desde Firestore, sin tocar DNAT ni rutas."""
     raw = load_egress_config()
-    ded_raw = load_dedicated_config() if _ded_maps_exist() else None
+    try:
+        ded_raw = load_dedicated_config() if _ded_maps_exist() else None
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: no pude leer su config (mapas dedicados vacios): %r", e)
+        ded_raw = None
     pools_on = isinstance(raw, dict) and raw.get("enabled") is True and not EGRESS_POOLS_FORCE_OFF
     # La dedicada lee los espejos SIEMPRE que su config exista (aunque este
     # apagada): una retirada tiene que verse para poder confirmarla (ack).
+    # Pero nunca a costa de los pools: sin Firebase, solo los pools deciden si
+    # se aborta (como siempre); la dedicada se queda con el estado local.
     ded_on = isinstance(ded_raw, dict)
     pares: dict[int, tuple[str, str, str, str, str]] | None = None
+    if ded_on and not pools_on and not ensure_firebase():
+        logger.warning("dedicada: sin Firebase no leo espejos; uso el estado local")
+        ded_on = False
     if pools_on or ded_on:
         if not ensure_firebase():
             logger.error("egress: Firebase requerido para leer los pares")
@@ -1460,11 +1488,7 @@ def sync_egress() -> None:
         pares = {}
         cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4", "deletionStatus"]
         docs = list(firestore.client().collection("servers").select(cols).stream())
-        claims: dict[int, int] = {}
-        for doc in docs:
-            d = doc.to_dict() or {}
-            if _ded_live(d):
-                claims[int(d.get("proxmoxId"))] = claims.get(int(d.get("proxmoxId")), 0) + 1
+        claims = _ded_claims(docs) if ded_on else {}
         ledger = (_ded_ledger_all() if ded_on and any(
             isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs) else {})
         for doc in docs:
@@ -1819,20 +1843,47 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
         # cache: sin Firestore no hay garantia de que la config sea la vigente.
         notas.append("config de la cache local: sin acks")
     elif (isinstance(raw, dict) and not isinstance(raw, _NoConfig)) or any(antes.values()):
-        acks = _ded_ack_releases(vivos)
+        try:
+            acks = _ded_ack_releases(vivos)
+        except Exception as e:  # pylint: disable=broad-except
+            # Un fallo al confirmar no debe vaciar un mapa que SI se aplico bien.
+            logger.error("dedicada: fallo confirmando liberaciones (sin acks): %r", e)
     logger.info("dedicada reconcile: hel=%d fsn=%d, %d par(es) retirados (conntrack), "
                 "%d liberacion(es) confirmada(s) | %s",
                 len(plan["hel"]), len(plan["fsn"]), cortadas, acks, "; ".join(notas))
 
 
+def _ded_flush_maps_best_effort() -> None:
+    """Vacia los mapas dedicados sin lanzar nunca (las VMs caen a su par
+    compartido). Sin sys.exit: no usa _apply_nft_transaction."""
+    try:
+        tx = "".join(f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}\n"
+                     for m in EGRESS_DED_MAPS.values())
+        r = subprocess.run(["nft", "-f", "-"], input=tx, capture_output=True, text=True,
+                           check=False, timeout=30)
+        if r.returncode != 0:
+            logger.error("dedicada: no pude vaciar los mapas tras el fallo: %s", r.stderr.strip())
+        else:
+            logger.error("dedicada: mapas dedicados VACIADOS tras el fallo (salida por el par compartido)")
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: no pude vaciar los mapas tras el fallo: %r", e)
+
+
 def reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
     """Repuebla los dos mapas dedicados en UNA transaccion, retira conntrack y
-    confirma liberaciones. Nunca rompe el sync que la llama: un fallo deja los
-    mapas como estaban (transaccion atomica) y sin confirmar nada."""
+    confirma liberaciones. Nunca rompe el sync que la llama y siempre corre
+    DESPUES de los pools: un fallo vacia los mapas dedicados (las VMs salen por
+    su par compartido), no confirma nada, y deja los pools intactos."""
     try:
         _reconcile_egress_dedicated(desired, raw, pools_raw)
     except (Exception, SystemExit) as e:  # pylint: disable=broad-except
-        logger.error("dedicada: reconcile fallido (sin acks; la transaccion nft es atomica): %r", e)
+        logger.error("dedicada: reconcile fallido (sin acks): %r", e)
+        try:
+            existe = _ded_maps_exist()
+        except Exception:  # pylint: disable=broad-except
+            existe = False
+        if existe:
+            _ded_flush_maps_best_effort()
 
 
 def _state_payload(desired: dict[int, dict]) -> dict:
