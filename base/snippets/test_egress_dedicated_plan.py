@@ -252,6 +252,21 @@ def test_bulk_loader_applies_only_validated_mirrors(sbn, monkeypatch):
     assert out[6]["egressDedHel"] == "" and out[7]["egressDedHel"] == "" and out[8]["egressDedHel"] == ""
 
 
+def test_mirror_bindingid_is_ignored_by_the_bases(sbn, monkeypatch):
+    """functions writes `bindingId` in the mirror (for the panel). The bases
+    validate the mirror against the ledger by hel/fsn/orderId/serverId/index
+    only: the extra field (current, stale or missing) changes nothing."""
+    for extra in ({"bindingId": "b1"}, {"bindingId": "stale"}, {"bindingId": None}, {}):
+        servers = {"s0": {"proxmoxId": 5, "ipv6": "2a01::5", "ipv4": "10.64.0.5",
+                          "egressDedicatedIpv4": dict(MIRROR, **extra)}}
+        monkeypatch.setattr(sbn, "firestore", _FS(servers, {"1": dict(SLOT, bindingId="b1")}),
+                            raising=False)
+        monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+        out = sbn.firestore_list_configured_servers()
+        assert (out[5]["egressDedHel"], out[5]["egressDedFsn"]) == ("198.51.100.1", "203.0.113.1")
+        assert sbn._ded_matches_slot("s0", servers["s0"], dict(SLOT, bindingId="b1"))
+
+
 class _Proc:
     def __init__(self, rc=0, out="", err=""):
         self.returncode, self.stdout, self.stderr = rc, out, err

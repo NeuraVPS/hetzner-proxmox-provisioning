@@ -635,8 +635,9 @@ def esperado_ded(ded_cfg: dict, region: str, main: str | None) -> str | None:
 def estado_ded(slot, server_id: str, vmid: int, espejo, main: str | None, esperado: str | None) -> str | None:
     """Si una VM con espejo debe juzgarse como dedicada: "activa", "activandose"
     (ranura assigned pero ESTA base, que es duena, aun no acuso aplicar este
-    binding) o None (el ledger no la respalda: handover, liberacion, otro
-    servidor u otro vmid -> se juzga como una VM sin dedicada)."""
+    binding) o None (el ledger no la respalda: liberacion, otro servidor u
+    otro vmid -> se juzga como una VM sin dedicada). El `bindingId` del espejo
+    (para el panel) no se mira: manda el de la ranura."""
     if not isinstance(slot, dict) or not isinstance(espejo, dict):
         return None
     if (slot.get("state") != "assigned" or slot.get("serverId") != server_id

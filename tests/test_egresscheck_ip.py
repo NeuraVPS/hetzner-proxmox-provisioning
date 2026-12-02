@@ -148,7 +148,12 @@ class DedicadaRonda2(unittest.TestCase):
         self.assertEqual(e(dict(slot, applied={}), "s1", 645, m, B1, "propia"), "activandose")
         self.assertEqual(e(dict(slot, applied={key: "old"}), "s1", 645, m, B1, "propia"), "activandose")
         self.assertEqual(e(dict(slot, applied={}), "s1", 645, m, B1, None), "activa")   # not an owner
-        self.assertIsNone(e(dict(slot, state="handover"), "s1", 645, m, B1, "propia"))
+        self.assertIsNone(e(dict(slot, state="releasing"), "s1", 645, m, B1, "propia"))
+        # the mirror's bindingId (for the panel) is ignored: the ledger decides
+        self.assertEqual(e(slot, "s1", 645, dict(m, bindingId="b1"), B1, "propia"), "activa")
+        self.assertEqual(e(slot, "s1", 645, dict(m, bindingId="stale"), B1, "propia"), "activa")
+        self.assertEqual(e(dict(slot, applied={}), "s1", 645, dict(m, bindingId="b1"), B1, "propia"),
+                         "activandose")
         self.assertIsNone(e(slot, "s2", 645, m, B1, "propia"))
         self.assertIsNone(e(slot, "s1", 646, m, B1, "propia"))
         self.assertIsNone(e(slot, "s1", 645, dict(m, orderId="o2"), B1, "propia"))
