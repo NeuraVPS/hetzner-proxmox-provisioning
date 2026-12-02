@@ -1318,7 +1318,9 @@ def test_retiring_query_is_releasing_only(sbn, monkeypatch):
     class Q:
         def where(self, *a, **kw):
             f = kw.get("filter")
-            seen["q"] = (f.field_path, f.op_string, f.value) if f is not None else a
+            seen.setdefault("all", []).append(
+                (f.field_path, f.op_string, f.value) if f is not None else a)
+            seen["q"] = seen["all"][0]
             return self
 
         def stream(self):
@@ -1824,3 +1826,67 @@ def test_a_slot_in_persistent_conflict_is_the_only_one_done_alone(sbn, monkeypat
     monkeypatch.setattr(sbn, "DED_INVALIDATE_SINGLE_BUDGET_S", -1.0)
     assert sbn._ded_write_applied(items[:5], time.monotonic() + 10.0) == 0
     assert singles == [] and fs.updates == []
+
+
+def test_small_query_also_returns_slots_this_base_still_acks(sbn, monkeypatch):
+    """Codex r6 #6: the last dedicated element left during an incomplete read;
+    once Firestore is back the state has no dedicated pair and the maps are
+    empty, so the pass uses the small query. It must also bring the `assigned`
+    slots that still carry applied.<this base>, so the FIRST good pass
+    withdraws the ack (I3) even with the map empty."""
+    key = MAIN.replace(".", "-")
+    queries = []
+    slots = {"1": {"state": "assigned", "bindingId": "bX", "vmid": 1, "applied": {key: "bX"},
+                   "hel": "198.51.100.1", "fsn": "203.0.113.1"},
+             "2": {"state": "releasing", "releaseId": "r2"},
+             "3": {"state": "assigned", "bindingId": "b3", "vmid": 3}}
+
+    class Snap:
+        def __init__(self, i):
+            self.id = i
+
+        def to_dict(self):
+            return dict(slots[self.id])
+
+    class Q:
+        def __init__(self, f=None):
+            self.f = f
+
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            f = (f.field_path, f.op_string, f.value) if f is not None else a
+            queries.append(f)
+            return Q(f)
+
+        def stream(self):
+            field, op, value = self.f
+            if op == "in":
+                return [Snap(i) for i, d in slots.items() if d.get("state") in value]
+            assert (field, op, value) == (f"applied.`{key}`", ">", "")
+            return [Snap(i) for i, d in slots.items() if (d.get("applied") or {}).get(key)]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, _):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    got = sbn._ded_ledger_releasing()
+    assert sorted(got) == ["1", "2"] and len(queries) == 2
+    # unreadable MAIN_IPV4: only the releasing query (cannot name the key)
+    queries.clear()
+    monkeypatch.setattr(sbn, "MAIN_IPV4", "nope")
+    assert sorted(sbn._ded_ledger_releasing()) == ["2"] and len(queries) == 1
+    monkeypatch.setattr(sbn, "MAIN_IPV4", MAIN)
+
+    # the first good pass withdraws applied of slot 1 with the map EMPTY
+    events = []
+    ledger = {"1": dict(slots["1"])}
+    _applied_world(sbn, monkeypatch, ledger, events)
+    monkeypatch.setattr(sbn, "_ded_ledger_releasing", lambda: {k: dict(v) for k, v in ledger.items()})
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: (_ for _ in ()).throw(AssertionError("all")))
+    nobody = {7: sbn._server_entry("2a01::7", ipv4="10.64.0.7", node_id=NODE)}
+    sbn.reconcile_egress_dedicated(nobody, ded(), pools())
+    assert ("applied-del", "1") in events
+    assert ledger["1"]["applied"] == {}

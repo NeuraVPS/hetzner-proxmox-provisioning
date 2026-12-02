@@ -441,17 +441,38 @@ DED_RETIRING_STATES = ("releasing",)
 
 
 def _ded_ledger_releasing() -> dict[str, dict] | None:
-    """Solo las ranuras que esperan acks de retirada (`releasing`), o None si
-    no se pudo leer."""
+    """Consulta pequeña: las ranuras que esperan acks de retirada
+    (`releasing`) MAS las que todavia llevan `applied.<esta base>` (Codex r6
+    #6): si el ultimo elemento dedicado salio en una pasada con lectura
+    incompleta, el acuse de esa `assigned` quedo afirmativo con el mapa vacio,
+    y las pasadas buenas siguientes (estado sin dedicada, mapas vacios) solo
+    miraban `releasing`. Asi la primera pasada buena lo retira. None si
+    cualquiera de las dos consultas falla (sin acks ni acuses en esa pasada)."""
     try:
         coll = firestore.client().collection("egressDedicatedSlots")
         estados = list(DED_RETIRING_STATES)
         q = (coll.where(filter=FieldFilter("state", "in", estados)) if FIELD_FILTER_AVAILABLE
              else coll.where("state", "in", estados))
-        return {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+        out = {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+        key = _ded_main_key()
+        if key:
+            campo = _ack_field_path(key, "applied")
+            q2 = (coll.where(filter=FieldFilter(campo, ">", "")) if FIELD_FILTER_AVAILABLE
+                  else coll.where(campo, ">", ""))
+            for snap in q2.stream():
+                out.setdefault(snap.id, snap.to_dict() or {})
+        return out
     except Exception as e:  # pylint: disable=broad-except
         logger.warning("dedicada: no pude leer las liberaciones pendientes: %s", e)
         return None
+
+
+def _ded_main_key() -> str:
+    """Clave de esta base en applied/baseAck (`1-2-3-4`), o "" si MAIN_IPV4 no es valida."""
+    try:
+        return str(ipaddress.IPv4Address(MAIN_IPV4)).replace(".", "-")
+    except ValueError:
+        return ""
 
 
 def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
