@@ -35,6 +35,10 @@ A las 24 h, una unidad transitoria (`systemd-run --on-active=24h`,
 
 - `nv-spoof4` / `nv-spoof4-arp`: paquetes que habrían caído con drop.
 - `hit4` / `hitarp`: qué tap (= vmid) usó qué IP ajena.
+- `nv-spoof4-total`: todo el 10.64 que entra por un tap. Es el control positivo: si es > 0 y
+  `nv-spoof4` es 0, la cadena ve el tráfico y no hay suplantación. Se añadió el 03/12 en los 3
+  pilotos como una regla suelta (`nft add rule ... comment "nv-spoof4-total"`), sin recargar la
+  tabla, para conservar los contadores.
 - Falsos positivos que hay que descartar antes de un drop:
   - una VM con una IP secundaria fija en 10.64;
   - una NIC `i4+` o un vmid fuera de 100–9999;

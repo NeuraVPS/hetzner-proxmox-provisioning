@@ -13,6 +13,7 @@ nodes) and two guests behind `tap229i0` / `tap230i0`. Proves:
 Run: python3 base/snippets/test-spoof4-netns.py
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -73,6 +74,8 @@ def run_inside():
         ok("vm230 own IP passes", g(230, "ping", "-c1", "-W1", "10.64.255.1", check=False).returncode == 0)
         est = sh(*SCRIPT, "estado").stdout
         ok("nothing counted for own IPs", "nv-spoof4: paquetes=0" in est and "nv-spoof4-arp: paquetes=0" in est)
+        m = re.search(r"nv-spoof4-total: paquetes=(\d+)", est)
+        ok("positive control: the total counts own-IP traffic", bool(m) and int(m.group(1)) >= 2)
 
         print("3) vm230 takes vm229's IP: counted, NOT dropped")
         g(230, "ip", "addr", "flush", "dev", "eth0")

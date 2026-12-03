@@ -18,7 +18,9 @@ DHCP 0.0.0.0, APIPA, 10.0/16 e IPv6 no se tocan.
 
 MODO COUNT (el unico que este script aplica): NO descarta nada. Cuenta, y
 apunta en los sets dinamicos `hit4`/`hitarp` cada par tap . IP que habria
-caido, con su propio contador (caducan a las 26 h).
+caido, con su propio contador (caducan a las 26 h). `nv-spoof4-total` cuenta
+TODO el 10.64 que entra por un tap (control positivo: demuestra que la cadena
+evalua el trafico de las VMs; añadida el 03/12 en los 3 pilotos).
 El modo DROP NO esta implementado aqui a proposito: requiere el OK de Ivan.
 
 NO persiste: no toca /etc/nftables.conf ni crea unidades. Un reinicio la quita
@@ -80,6 +82,7 @@ def render(stamp: str) -> str:
         type filter hook prerouting priority -300; policy accept;
         iifname "tap*" ether type ip ip saddr 10.64.0.0/16 iifname . ip saddr != @own4 add @hit4 {{ iifname . ip saddr }} counter comment "nv-spoof4"
         iifname "tap*" ether type arp arp saddr ip 10.64.0.0/16 iifname . arp saddr ip != @own4 add @hitarp {{ iifname . arp saddr ip }} counter comment "nv-spoof4-arp"
+        iifname "tap*" ether type ip ip saddr 10.64.0.0/16 counter comment "nv-spoof4-total"
     }}
 }}
 """
@@ -110,7 +113,7 @@ def estado() -> str:
     lines = [f"TABLA=presente {datetime.now(timezone.utc).isoformat()}"]
     m = re.search(r'comment "([^"]+)"', out)
     lines.append(f"MODO={m.group(1) if m else '?'}")
-    for tag in ("nv-spoof4", "nv-spoof4-arp"):
+    for tag in ("nv-spoof4", "nv-spoof4-arp", "nv-spoof4-total"):
         c = re.search(r'counter packets (\d+) bytes (\d+) comment "' + re.escape(tag) + '"', out)
         lines.append(f"{tag}: paquetes={c.group(1) if c else '?'} bytes={c.group(2) if c else '?'}")
     if "drop" in re.sub(r'comment "[^"]*"', "", out):
