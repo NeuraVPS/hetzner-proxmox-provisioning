@@ -26,15 +26,15 @@ set -euo pipefail
 #   curl -fsSL "$U" | bash -s -- --list
 #
 #   # ONE write mode (03/12/2026): INTO an existing, STOPPED VM whose servers doc
-#   # is the one named. First the dry run (checks + mapping + config sha256):
+#   # is the one named. First the dry run (checks + mapping + approval sha256):
 #   curl -fsSL "$U" | bash -s -- 20260518_103000_node1_749_MT-x --into 749 --expect-server <serverId> --dry-run
 #   # then the real run with the sha it printed:
 #   curl -fsSL "$U" | bash -s -- 20260518_103000_node1_749_MT-x --into 749 --expect-server <serverId> \
-#        --expect-config-sha256 <sha>
+#        --expect-sha256 <sha>
 #   # New instance (re-opened order): create it by the normal path first, then
 #   # restore into it with the backup's identity/specs and its new disks kept aside:
 #   curl -fsSL "$U" | bash -s -- <backup> --into <new vmid> --expect-server <new serverId> \
-#        --expect-config-sha256 <sha> --config backup --keep-old-disks pre-restore-<date>
+#        --expect-sha256 <sha> --config backup --keep-old-disks pre-restore-<date>
 #
 # Backup folders are written by NeuraVPS functions/proxmox_client.py::backup_vm_to_storagebox:
 #   <STORAGE_BOX_BACKUP_PATH>/<YYYYmmdd_HHMMSS>_<node>_<vmid>_<name>/
@@ -204,30 +204,59 @@ def rewrite(config, remote_vmid, next_vmid, name, token_to_local_leaf, regen):
     return "\n".join(lines) + "\n"
 
 
-def rewrite_keys(config, keymap, name, lock):
+# PVE 8 qemu-server keys (qm.conf). Anything else in a backup config is
+# refused: the restore would write a config PVE may reject or misread.
+KNOWN_KEYS = re.compile(
+    r"(acpi|affinity|agent|amd-sev|arch|args|audio0|autostart|balloon|bios|boot|bootdisk|cdrom"
+    r"|cicustom|cipassword|citype|ciupgrade|ciuser|cores|cpu|cpulimit|cpuunits|description|efidisk0"
+    r"|freeze|hookscript|hostpci\d+|hotplug|hugepages|ide\d+|ipconfig\d+|ivshmem|keephugepages"
+    r"|keyboard|kvm|localtime|machine|memory|meta|migrate_downtime|migrate_speed|name|nameserver"
+    r"|net\d+|numa|numa\d+|onboot|ostype|parallel\d+|protection|reboot|rng0|sata\d+|scsi\d+|scsihw"
+    r"|searchdomain|serial\d+|shares|smbios1|smp|sockets|spice_enhancements|sshkeys|startdate"
+    r"|startup|tablet|tags|tdf|tpmstate0|usb\d+|vcpus|vga|virtio\d+|virtiofs\d+|vmgenid"
+    r"|vmstatestorage|watchdog)")
+# Run-time / snapshot state of the source: never carried into the target.
+DROP_NOTE = re.compile(r"unused\d+|vmstate|runningmachine|runningcpu")
+
+
+def rewrite_keys(config, keymap, name, lock, target_vmid=None):
     """--into --config backup (Codex r8 #2): each disk KEY of the backup gets
     the target's FULL volume id of the same key (storage:volume, never the
-    backup's storage prefix), options kept. lock / unusedN / snapshot keys
-    dropped; any other key still naming a backup volume -> refuse."""
+    backup's storage prefix), options kept. lock / snapshot keys dropped;
+    unusedN / vmstate / runningmachine / runningcpu dropped with a note.
+    Codex r9: unknown keys and `template` refused; no value of the result may
+    still name a backup volume or vm-<backup vmid>- (unless that is the target)."""
     missing = sorted(set(keymap) - set(config))
     if missing:
         sys.exit(f"backup config lacks disk keys {missing}")
-    backup_vols = set()
+    backup_vols, orig = set(), set()
     for k in keymap:
         vol = config[k].split(",", 1)[0].strip()
         backup_vols.add(vol.split(":", 1)[1] if ":" in vol else vol)
+        m = re.search(r"(?<![\w-])vm-(\d+)-disk-\d+", vol)
+        if m:
+            orig.add(m.group(1))
+    orig.discard(str(target_vmid))
     vol_re = re.compile(r"(?<![\w-])(" + "|".join(re.escape(v) for v in sorted(backup_vols)) + r")(?![\w-])")
+    orig_re = re.compile(r"(?<![\w-])vm-(" + "|".join(sorted(orig)) + r")-") if orig else None
     out = {}
     for k, v in sorted(config.items()):
-        if k in ("parent", "snaptime", "digest", "lock") or re.fullmatch(r"unused\d+", k):
-            if re.fullmatch(r"unused\d+", k):
-                print(f"NOTE: dropped {k}: {v} (a backup volume, not restored)", file=sys.stderr)
+        if k in ("parent", "snaptime", "digest", "lock"):
             continue
+        if DROP_NOTE.fullmatch(k):
+            print(f"NOTE: dropped {k}: {v} (state of the source, not restored)", file=sys.stderr)
+            continue
+        if k == "template":
+            sys.exit(f"the backup config is a TEMPLATE (template: {v}); refusing to turn the target into one")
+        if not KNOWN_KEYS.fullmatch(k):
+            sys.exit(f"unknown key '{k}' in the backup config; refusing to write it into the target")
         if k in keymap:
             rest = v.split(",", 1)[1] if "," in v else ""
             v = keymap[k] + ("," + rest if rest else "")
         elif vol_re.search(v):
             sys.exit(f"key {k} names a backup volume ({v}); refusing to write it into the target")
+        elif orig_re is not None and orig_re.search(v):
+            sys.exit(f"key {k} references the source VM ({v}); refusing to write it into the target")
         if k == "name" and name:
             v = name
         out[k] = v
@@ -252,7 +281,7 @@ def main() -> None:
     if all(ln.startswith("@") and "\t" in ln for ln in lines):
         keymap = {a[1:].strip(): b.strip() for a, b in (ln.split("\t", 1) for ln in lines)}
         lock = sys.argv[6] if len(sys.argv) > 6 else ""
-        out = rewrite_keys(config, keymap, name, lock)
+        out = rewrite_keys(config, keymap, name, lock, next_vmid)
         open(config_path, "w", encoding="utf-8").write(out)
         return
     if all("\t" in ln for ln in lines):
@@ -286,7 +315,8 @@ Usage:
   restore_vm_from_backup.sh --list
   restore_vm_from_backup.sh <backup_folder> --into <vmid> --expect-server <serverId> --dry-run
   restore_vm_from_backup.sh <backup_folder> --into <vmid> --expect-server <serverId> \
-      --expect-config-sha256 <sha256> [--config keep|backup] [--keep-old-disks <suffix>]
+      --expect-sha256 <sha256> [--config keep|backup] [--keep-old-disks <suffix>]
+  restore_vm_from_backup.sh <same arguments> --continue-locked --dry-run | --expect-sha256 <sha256>
 
 There is ONE way to write disks (03/12/2026, Codex r7): INTO an instance that
 already exists, with its servers doc and the VMID the allocator gave it. This
@@ -302,10 +332,19 @@ script never chooses nor creates a VMID.
   --expect-server <id>  the servers doc that owns that VMID: exactly ONE doc with
                         proxmoxId == vmid (int or text), that id, without
                         deletionStatus, nodeId == this node.
-  --dry-run             all checks, print the disk mapping and the config sha256; touch nothing.
-  --expect-config-sha256 <sha>  the sha256 the dry run printed. Rechecked (with the
-                        servers doc and the stopped state) before EVERY zfs receive and
-                        before writing the config: if anything changed, abort.
+  --dry-run             all checks; print the disk mapping, the config --config backup
+                        would write and the approval sha256; touch nothing.
+  --expect-sha256 <sha> the approval sha256 the dry run printed. It covers the target's
+                        config, the mapping key -> storage:volume -> dataset (storage.cfg),
+                        the backup config, the stream names and the final config. The
+                        whole plan is recomputed (with the servers doc, the stopped state,
+                        snapshots and other guests' references) before EVERY zfs
+                        receive/rename and before writing the config: anything changed, abort.
+                        (--expect-config-sha256 is gone: it only covered the config.)
+  --continue-locked     finish a run that was CUT after writing disks (the VM kept
+                        `lock: create` and the state file): same arguments, dry run first;
+                        the approval sha is the interrupted run's. Disks it restored are
+                        not rewritten. See "Interrupted runs" below.
   --config keep         (default) keep the target's config: its identity (MAC,
                         vmgenid, smbios uuid), specs, firewall. Only disk DATA changes.
   --config backup       after the disks, write the BACKUP's config into the target
@@ -322,14 +361,32 @@ tpmstate0); each stream goes to the target's dataset of the same key, which
 must be one of the target's own (<pool>/vm-<vmid>-disk-N). The dataset is
 resolved from the FULL volume id (storage:volume) through /etc/pve/storage.cfg
 (zfspool only), never by the volume name alone. The streams on the storage box
-must be exactly disk0 .. disk{n-1}.stream.zst. A target with snapshots is refused.
+must be exactly disk0 .. disk{n-1}.stream.zst. A target with snapshots (PVE or
+ZFS) is refused: the restore never destroys a snapshot it did not receive, and
+at the end destroys only the producer's @backup snapshots its streams brought.
+A target volume that any other guest config of the cluster references (every
+node, qemu-server and lxc, every section, unusedN included) is refused.
+--config backup: the final config is generated and validated in the dry run
+(known PVE keys only; template refused; lock/unusedN/vmstate/runningmachine/
+runningcpu dropped with a note; no value may still name a backup volume or
+vm-<backup vmid>-).
 
 While it writes (from before the first disk until the config is written) the
 VM holds PVE's config lock `lock: create` (like qmrestore): qm start / destroy
 / migrate and another restore refuse. The stopped check runs AFTER taking it.
 If the run stops before writing any disk the lock is released; if it stops
-after, the VM is LEFT LOCKED so nothing starts a half-restored disk set
-(check, re-run, or `qm unlock <vmid>`). A VM that is already locked is refused.
+after, the VM is LEFT LOCKED so nothing starts a half-restored disk set.
+A VM that is already locked is refused, except by --continue-locked.
+
+Interrupted runs: from the lock on, the run keeps its state in
+$RESTORE_STATE_DIR/<vmid>.state (default /var/lib/neuravps-restore): per disk
+pending / renamed (copy at <dataset>-<suffix>, dataset absent) / receiving /
+received. If it stops after writing a disk it prints that table and the exact
+commands: (a) finish with --continue-locked, still locked; (b) with
+--keep-old-disks, roll back to the copies (zfs destroy -r <dataset>; zfs rename
+<dataset>-<suffix> <dataset>; rm the state; qm unlock LAST). Without
+--keep-old-disks there is no copy: (a) is the only way back. A dry run on a VM
+in that state prints the same diagnosis.
 
 Environment:
   STORAGE_BOX_HOST, STORAGE_BOX_USER, STORAGE_BOX_PORT
@@ -381,12 +438,15 @@ CONFIG_MODE="keep"
 KEEP_OLD=""
 ARG_NODE=""
 LIST=0
+CONTINUE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --list) LIST=1; shift ;;
     --into) INTO="${2:-}"; shift 2 || removed_usage "--into needs a VMID" ;;
     --expect-server) EXPECT_SERVER="${2:-}"; shift 2 || removed_usage "--expect-server needs a serverId" ;;
-    --expect-config-sha256) EXPECT_SHA="${2:-}"; shift 2 || die "--expect-config-sha256 needs a value" ;;
+    --expect-sha256) EXPECT_SHA="${2:-}"; shift 2 || die "--expect-sha256 needs a value" ;;
+    --expect-config-sha256) die "--expect-config-sha256 was replaced by --expect-sha256 (03/12/2026, Codex r9): the approval now covers the disk mapping, the backup and the final config too. Re-run --dry-run and pass the 'approval sha256' it prints." ;;
+    --continue-locked) CONTINUE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --config) CONFIG_MODE="${2:-}"; shift 2 || die "--config needs keep|backup" ;;
     --keep-old-disks) KEEP_OLD="${2:-}"; shift 2 || die "--keep-old-disks needs a suffix" ;;
@@ -415,7 +475,7 @@ if [[ "$LIST" -eq 0 ]]; then
   [[ -z "$KEEP_OLD" || "$KEEP_OLD" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "--keep-old-disks suffix: letters, digits, . _ - only"
   if [[ "$DRY_RUN" -eq 0 ]]; then
     [[ "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]] \
-      || die "Run with --dry-run first and pass the config sha256 it prints: --expect-config-sha256 <sha>"
+      || die "Run with --dry-run first and pass the approval sha256 it prints: --expect-sha256 <sha>"
   fi
 fi
 
@@ -499,9 +559,11 @@ PY
 }
 
 # Target disks by key, resolved through /etc/pve/storage.cfg (Codex r8 #2):
-# "key<TAB>storage:volume<TAB>pool/volume", sorted by key. Only zfspool
-# storages; the dataset must exist, be one of the VM's own (vm-<vmid>-disk-N)
-# and the config must not carry snapshot sections. rc 3 + message otherwise.
+# "key<TAB>storage:volume<TAB>pool/volume<TAB>present|missing", sorted by key.
+# Only zfspool storages; the volume must be one of the VM's own
+# (vm-<vmid>-disk-N) and the config must not carry snapshot sections. rc 3 +
+# message otherwise. A MISSING dataset is reported, not refused: only an
+# interrupted run (its state file) may explain it (Codex r9, section D).
 target_disk_map() {
   python3 - "$@" <<'PY'
 import re, sys
@@ -550,11 +612,67 @@ for raw in open(conf, encoding="utf-8").read().splitlines():
     if not re.fullmatch(rf"vm-{vmid}-disk-\d+", volume):
         die(f"{key} of VM {vmid} is '{volid}', not one of its own volumes (vm-{vmid}-disk-N); refusing")
     ds = f"{pool[storage]}/{volume}"
-    if ds not in datasets:
-        die(f"{key}: {volid} -> {ds} does not exist (zfs list)")
-    out.append((key, volid, ds))
-for key, volid, ds in sorted(out):
-    print(f"{key}\t{volid}\t{ds}")
+    out.append((key, volid, ds, "present" if ds in datasets else "missing"))
+for row in sorted(out):
+    print("\t".join(row))
+PY
+}
+
+# Codex r9 blocker 2: a target volume that ANY other guest config of the
+# cluster (/etc/pve/nodes/*: every node, qemu-server and lxc, every section,
+# snapshots and unusedN included) also references is refused: the restore
+# would overwrite that guest's disk. Matches the zfspool-resolved dataset and
+# the volume name as a whole token (raw /dev/zvol paths, args:, another
+# storage with the same name: refused too, on purpose). Unreadable config ->
+# cannot verify -> refuse. rc 3 + the references.
+foreign_refs() {
+  python3 - "$@" <<'PY'
+import glob, os, re, sys
+vmid, own, scfg = sys.argv[1], sys.argv[2], sys.argv[3]
+targets = [a.split("\t") for a in sys.argv[4:]]          # volid<TAB>dataset
+tgt_ds = {ds for _v, ds in targets}
+leaves = {v.split(":", 1)[1] for v, _ds in targets}
+pool, cur = {}, None
+for line in open(scfg, encoding="utf-8").read().splitlines():
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    if not line[0].isspace():
+        m = re.match(r"^zfspool:\s*(\S+)\s*$", line)
+        cur = m.group(1) if m else None
+        continue
+    parts = line.split(None, 1)
+    if cur and len(parts) == 2 and parts[0] == "pool":
+        pool[cur] = parts[1].strip()
+leaf_re = re.compile(r"(?<![\w-])(" + "|".join(re.escape(l) for l in sorted(leaves)) + r")(?![\w-])")
+hits = []
+paths = sorted(glob.glob("/etc/pve/nodes/*/qemu-server/*.conf") + glob.glob("/etc/pve/nodes/*/lxc/*.conf"))
+for path in paths:
+    if os.path.realpath(path) == os.path.realpath(own):
+        continue
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as e:
+        print(f"cannot read {path} ({e}): cannot verify that no other guest uses the target disks", file=sys.stderr)
+        sys.exit(3)
+    section = "current"
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        for item in re.split(r"[,\s]+", val.strip()):
+            item = item.split("=", 1)[1] if "=" in item else item
+            st, _, vol = item.partition(":")
+            if (vol and st in pool and f"{pool[st]}/{vol}" in tgt_ds) or leaf_re.search(item):
+                hits.append(f"{path} {section} {key.strip()}: {item}")
+if hits:
+    print("target volume(s) of VM %s are ALSO referenced by other guest configs:" % vmid, file=sys.stderr)
+    for h in hits:
+        print("  " + h, file=sys.stderr)
+    sys.exit(3)
 PY
 }
 
@@ -563,12 +681,17 @@ CONF_SHA=""
 LOCK_VALUE="create"     # what qmrestore holds while it writes a VM: start/destroy/migrate refuse
 LOCK_TAKEN=0
 DISKS_TOUCHED=0
+INTERRUPTED=0           # the VM holds our lock and our state file: a run that was cut (section D)
+STATE_DIR="${RESTORE_STATE_DIR:-/var/lib/neuravps-restore}"
+STATE_FILE=""
+PLAN=""
+declare -a STATE=() OWN=()
 
 # Every check that binds this run to the instance the operator named. Runs
 # before the first change, before EVERY zfs receive / rename and before the
 # config is written. Never switches mode: anything unexpected aborts.
 assert_target() {
-  local where="$1" confs other rc=0
+  local where="$1" confs other rc=0 lock_now
   shopt -s nullglob
   confs=(/etc/pve/nodes/*/qemu-server/${VMID}.conf)
   shopt -u nullglob
@@ -576,8 +699,10 @@ assert_target() {
   for other in "${confs[@]}"; do
     [[ "$other" == "$CONF_PATH" ]] || die "[${where}] VMID ${VMID} also has a config on another node: ${other}"
   done
-  if [[ "$LOCK_TAKEN" -eq 0 ]] && grep -q '^lock:' "$CONF_PATH"; then
-    die "[${where}] VM ${VMID} is locked ($(sed -n 's/^lock:[[:space:]]*//p' "$CONF_PATH" | head -n1)): another operation (or restore) owns it"
+  lock_now="$(sed -n 's/^lock:[[:space:]]*//p' "$CONF_PATH" | head -n1)"
+  if [[ "$LOCK_TAKEN" -eq 0 && -n "$lock_now" ]]; then
+    [[ "$INTERRUPTED" -eq 1 && "$lock_now" == "$LOCK_VALUE" ]] \
+      || die "[${where}] VM ${VMID} is locked (${lock_now}): another operation (or restore) owns it"
   fi
   local now_sha
   now_sha="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"
@@ -599,6 +724,187 @@ assert_target() {
   fi
 }
 
+# --- target disks, snapshots, references, final config: the approved plan ---
+# resolve_map: TARGET_MAP (4 columns), MAP3 (the identity: key, volid,
+# dataset) and the per-key arrays, from the CURRENT config, storage.cfg and
+# zfs list.
+resolve_map() {
+  local zl
+  zl="$(zfs list -H -o name 2>/dev/null || true)"
+  [[ -n "$zl" ]] || die "'zfs list' returned nothing"
+  printf '%s\n' "$zl" >"$ZFS_LIST_TMP"
+  TARGET_MAP="$(target_disk_map "$CONF_PATH" /etc/pve/storage.cfg "$VMID" "$ZFS_LIST_TMP")" \
+    || die "${1:+[$1] }cannot resolve the disks of VM ${VMID} (see above); refusing"
+  MAP3="$(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f1-3)"
+  mapfile -t TARGET_KEYS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f1)
+  mapfile -t TARGET_VOLIDS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f2)
+  mapfile -t TARGET_DS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f3)
+  mapfile -t TARGET_PRESENT < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f4)
+}
+
+ds_exists() { grep -qxF "$1" "$ZFS_LIST_TMP"; }
+
+# snapshot names (the part after @) of one dataset
+ds_snaps() {
+  local l
+  while IFS= read -r l; do
+    l="${l//[$'\r']}"
+    [[ "$l" == "$1@"* ]] && printf '%s\n' "${l#"$1@"}"
+  done < <(zfs list -H -o name -t snapshot -r "$1" 2>/dev/null || true)
+}
+
+# The config --config backup writes (without the lock line): generated and
+# validated in the dry run, part of the approved sha, regenerated and compared
+# before every disk and before it is written (Codex r9).
+gen_final() {
+  local tk err i
+  tk="$(mktemp)"
+  for ((i = 0; i < n; i++)); do
+    printf '@%s\t%s\n' "${BACKUP_KEYS[i]}" "${TARGET_VOLIDS[i]}" >>"$tk"
+  done
+  cp "$CONFIG_TMP" "$FINAL_TMP"
+  TARGET_NAME="$(sed -nE 's/^name:[[:space:]]*//p' "$CONF_PATH" | head -n1)"
+  if ! err="$(rewrite_backup_vm_config "$FINAL_TMP" "$VMID" "$TARGET_NAME" "$tk" 0 "" 2>&1)"; then
+    rm -f "$tk"
+    printf '%s\n' "$err" >&2
+    return 1
+  fi
+  rm -f "$tk"
+  FINAL_NOTES="$err"
+}
+
+compute_plan() {
+  {
+    printf 'vmid %s\nserver %s\nfolder %s\nmode %s\nkeep %s\n' \
+      "$VMID" "$EXPECT_SERVER" "$ARG_FOLDER" "$CONFIG_MODE" "${KEEP_OLD:--}"
+    printf 'conf %s\n' "$(grep -vx "lock: ${LOCK_VALUE}" "$CONF_PATH" | sha256sum | cut -d' ' -f1)"
+    printf 'backup %s\n' "$(sha256sum <"$CONFIG_TMP" | cut -d' ' -f1)"
+    printf 'streams %s\n' "$(echo $WANT_STREAMS)"
+    printf '%s\n' "$MAP3"
+    if [[ "$CONFIG_MODE" == "backup" ]]; then
+      echo "final"
+      cat "$FINAL_TMP"
+    fi
+  } | sha256sum | cut -d' ' -f1
+}
+
+# Every dataset is where the state says (pending/received: present; renamed:
+# absent), carries no snapshot the run did not receive itself, and no other
+# guest references it.
+check_disks() {
+  local where="$1" i ds snap bad=""
+  for ((i = 0; i < n; i++)); do
+    ds="${LOCAL_DATASETS[i]}"
+    case "${STATE[i]}" in
+      pending|received) ds_exists "$ds" || die "[${where}] ${ds} (${BACKUP_KEYS[i]}) does not exist$(kept_hint "$ds")" ;;
+      renamed) ! ds_exists "$ds" || die "[${where}] ${ds} exists but the run had renamed it away: inspect it by hand" ;;
+    esac
+    while IFS= read -r snap; do
+      [[ -z "$snap" ]] && continue
+      [[ ",${OWN[i]}," == *",${snap},"* ]] || bad+=" ${ds}@${snap}"
+    done < <(ds_snaps "$ds")
+  done
+  [[ -z "$bad" ]] || die "[${where}] ZFS snapshots on the target disks:${bad}. This restore never destroys snapshots it did not receive: check them and remove them yourself (zfs destroy) first."
+  local -a pairs=()
+  for ((i = 0; i < n; i++)); do pairs+=("${TARGET_VOLIDS[i]}"$'\t'"${LOCAL_DATASETS[i]}"); done
+  foreign_refs "$VMID" "$CONF_PATH" /etc/pve/storage.cfg "${pairs[@]}" \
+    || die "[${where}] a target volume of VM ${VMID} belongs to another guest too (see above); refusing"
+}
+
+kept_hint() {
+  local copies
+  copies="$(grep -F "${1}-" "$ZFS_LIST_TMP" | grep -v '@' | sed -n "s#^#  #p" || true)"
+  if [[ -n "$copies" ]]; then
+    printf '\n  copies with that prefix (--keep-old-disks?):\n%s\n  An interrupted restore leaves its state in %s; none here.' "$copies" "$STATE_FILE"
+  fi
+}
+
+# Recheck the WHOLE approved plan: mapping (storage -> dataset), config
+# without our lock, backup config, streams, final config. Then the disks.
+assert_plan() {
+  local where="$1"
+  resolve_map "$where"
+  [[ "$MAP3" == "$APPROVED_MAP3" ]] \
+    || die "[${where}] disk mapping of VM ${VMID} changed (storage.cfg or config):"$'\n'"${MAP3}"$'\n'"approved:"$'\n'"${APPROVED_MAP3}"
+  if [[ "$CONFIG_MODE" == "backup" ]]; then
+    gen_final || die "[${where}] the backup config no longer validates for VM ${VMID}"
+  fi
+  [[ "$(compute_plan)" == "$PLAN" ]] || die "[${where}] the approved plan of VM ${VMID} changed; refusing"
+  check_disks "$where"
+}
+
+# --- state of a run: survives a cut (kill, reboot, ssh drop) -----------------
+state_write() {
+  local tmp="${STATE_FILE}.tmp.$$" i
+  mkdir -p "$STATE_DIR" || die "cannot create ${STATE_DIR}"
+  {
+    printf 'vmid\t%s\nserver\t%s\nfolder\t%s\nmode\t%s\nkeep\t%s\nplan\t%s\n' \
+      "$VMID" "$EXPECT_SERVER" "$ARG_FOLDER" "$CONFIG_MODE" "${KEEP_OLD:--}" "$PLAN"
+    for ((i = 0; i < n; i++)); do
+      printf 'disk\t%s\t%s\t%s\t%s\t%s\n' "$i" "${BACKUP_KEYS[i]}" "${LOCAL_DATASETS[i]}" "${STATE[i]}" "${OWN[i]:--}"
+    done
+  } >"$tmp" || die "cannot write ${tmp}"
+  mv -f "$tmp" "$STATE_FILE" || die "cannot write ${STATE_FILE}"
+  sync "$STATE_FILE" 2>/dev/null || sync
+}
+
+state_load() {
+  local tag a b c d e
+  S_VMID="" S_SERVER="" S_FOLDER="" S_MODE="" S_KEEP="" S_PLAN=""
+  S_KEYS=() S_DSL=() STATE=() OWN=()
+  while IFS=$'\t' read -r tag a b c d e; do
+    case "$tag" in
+      vmid) S_VMID="$a" ;; server) S_SERVER="$a" ;; folder) S_FOLDER="$a" ;;
+      mode) S_MODE="$a" ;; keep) S_KEEP="$a" ;; plan) S_PLAN="$a" ;;
+      disk) S_KEYS[a]="$b"; S_DSL[a]="$c"; STATE[a]="$d"; OWN[a]="${e/#-/}" ;;
+    esac
+  done <"$STATE_FILE"
+  [[ "$S_VMID" == "$VMID" && "$S_SERVER" == "$EXPECT_SERVER" && "$S_FOLDER" == "$ARG_FOLDER" \
+     && "$S_MODE" == "$CONFIG_MODE" && "$S_KEEP" == "${KEEP_OLD:--}" ]] \
+    || die "VM ${VMID} holds the state of ANOTHER interrupted restore (${STATE_FILE}: ${S_FOLDER} into ${S_VMID}, servers/${S_SERVER}, --config ${S_MODE}, keep ${S_KEEP}). Continue it with exactly those arguments (runbook D)."
+}
+
+state_table() {
+  local i ds copy
+  echo "  disk  key        dataset                                   state     now"
+  for ((i = 0; i < n; i++)); do
+    ds="${LOCAL_DATASETS[i]}"
+    copy=""
+    [[ -n "$KEEP_OLD" ]] && copy="  copy ${ds}-${KEEP_OLD}: $(ds_exists "${ds}-${KEEP_OLD}" && echo present || echo absent)"
+    printf '  %-5s %-10s %-41s %-9s %s%s\n' "disk${i}" "${BACKUP_KEYS[i]}" "$ds" "${STATE[i]}" \
+      "$(ds_exists "$ds" && echo present || echo ABSENT)" "$copy"
+  done
+}
+
+# Exact way back for an interrupted run, from its state (never a fixed pool).
+print_recovery() {
+  local i ds cmds="" touched=""
+  echo "State of the restore of VM ${VMID} (${STATE_FILE}):" >&2
+  state_table >&2
+  echo "The VM stays LOCKED (${LOCK_VALUE}) until its disk set is consistent again. Either:" >&2
+  echo "  a) FINISH it, still locked (disks already restored are not rewritten):" >&2
+  echo "       $0 ${ARG_FOLDER} --into ${VMID} --expect-server ${EXPECT_SERVER} --config ${CONFIG_MODE}${KEEP_OLD:+ --keep-old-disks ${KEEP_OLD}} --continue-locked --dry-run" >&2
+  echo "       then the same with --continue-locked --expect-sha256 ${PLAN:-<the approval sha>}" >&2
+  for ((i = 0; i < n; i++)); do
+    [[ "${STATE[i]}" == "pending" ]] && continue
+    ds="${LOCAL_DATASETS[i]}"
+    touched+=" ${ds}"
+    if [[ -n "$KEEP_OLD" ]]; then
+      [[ "${STATE[i]}" == "renamed" ]] || cmds+="       zfs destroy -r ${ds}"$'\n'
+      cmds+="       zfs rename ${ds}-${KEEP_OLD} ${ds}"$'\n'
+    fi
+  done
+  if [[ -n "$KEEP_OLD" ]]; then
+    echo "  b) ROLL BACK to the disks it had before (in this order, VM still locked):" >&2
+    printf '%s' "$cmds" >&2
+    echo "       rm ${STATE_FILE}" >&2
+    echo "       qm unlock ${VMID}      # LAST, once the commands above succeeded" >&2
+  else
+    echo "  b) there is NO copy of the disks already overwritten (${touched# }): finishing (a) is the" >&2
+    echo "     only way back to a consistent set. Do not unlock a half-restored VM." >&2
+  fi
+}
+
 # --- backup ------------------------------------------------------------------
 if [[ "$ARG_FOLDER" == /* ]]; then
   REMOTE_BASE="${ARG_FOLDER%/}"
@@ -609,22 +915,26 @@ REMOTE_CONFIG="${REMOTE_BASE}/config.conf"
 
 NODE="$(resolve_pve_node_name "$ARG_NODE")"
 CONF_PATH="/etc/pve/nodes/${NODE}/qemu-server/${VMID}.conf"
+STATE_FILE="${STATE_DIR}/${VMID}.state"
 echo "Proxmox node: ${NODE} | target VM ${VMID} (${CONF_PATH}) | servers/${EXPECT_SERVER}"
 
 CONFIG_TMP="$(mktemp)"
-TOKENS_TMP=""
+FINAL_TMP="$(mktemp)"
 ZFS_LIST_TMP="$(mktemp)"
 on_exit() {
   local rc=$?
-  rm -f "$CONFIG_TMP" "${TOKENS_TMP:-}" "$ZFS_LIST_TMP"
+  rm -f "$CONFIG_TMP" "$FINAL_TMP" "$ZFS_LIST_TMP"
   if [[ "$LOCK_TAKEN" -eq 1 ]]; then
     if [[ "$DISKS_TOUCHED" -eq 0 ]]; then
+      rm -f "$STATE_FILE"
       qm unlock "$VMID" >/dev/null 2>&1 && echo "Lock of VM ${VMID} released (nothing was written)." >&2 \
         || echo "WARNING: could not unlock VM ${VMID}: run 'qm unlock ${VMID}'" >&2
     else
       echo "ATTENTION: restore of VM ${VMID} stopped after writing disks (rc ${rc}). The VM is LEFT LOCKED" >&2
-      echo "           (${LOCK_VALUE}) so nothing starts a half-restored disk set. Check, re-run the restore," >&2
-      echo "           or 'qm unlock ${VMID}' once it is consistent. Kept disks: zfs list | grep ${VMID}" >&2
+      echo "           (${LOCK_VALUE}) so nothing starts a half-restored disk set." >&2
+      zfs list -H -o name >"$ZFS_LIST_TMP" 2>/dev/null || true
+      print_recovery
+      rm -f "$ZFS_LIST_TMP"
     fi
   fi
   exit "$rc"
@@ -633,13 +943,20 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
+# An interrupted run of THIS script: our lock + our state file (section D).
+LOCK_NOW="$(sed -n 's/^lock:[[:space:]]*//p' "$CONF_PATH" 2>/dev/null | head -n1 || true)"
+if [[ -f "$STATE_FILE" ]]; then
+  [[ "$LOCK_NOW" == "$LOCK_VALUE" ]] \
+    || die "${STATE_FILE} exists but VM ${VMID} is not locked by a restore (lock: ${LOCK_NOW:-none}): stale state of an interrupted run. Check its disks (runbook D) and remove the file."
+  state_load
+  INTERRUPTED=1
+elif [[ "$CONTINUE" -eq 1 ]]; then
+  die "--continue-locked: no state of an interrupted restore of VM ${VMID} (${STATE_FILE})"
+fi
+
 # Checks BEFORE fetching anything: no valid target -> nothing happens.
 assert_target "start"
-CUR_SHA="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"
-if [[ "$DRY_RUN" -eq 0 && "$CUR_SHA" != "$EXPECT_SHA" ]]; then
-  die "config of VM ${VMID} is not the one you checked (sha256 ${CUR_SHA}, expected ${EXPECT_SHA}). Re-run --dry-run."
-fi
-CONF_SHA="$CUR_SHA"
+CONF_SHA="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"
 
 echo "Fetching backup config: ${REMOTE_CONFIG}"
 "${SSH_BASE[@]}" "cat '$REMOTE_CONFIG'" >"$CONFIG_TMP" \
@@ -661,111 +978,181 @@ WANT_STREAMS="$(for ((i = 0; i < n; i++)); do echo "disk${i}.stream.zst"; done |
 ORIG_VMID="$(sed -nE 's/.*vm-([0-9]+)-disk-[0-9]+.*/\1/p' <<<"${BACKUP_TOKENS[0]}" | head -n1)"
 
 # --- mapping: backup disk key -> the target's dataset of the same key ---------
-ZFS_LIST="$(zfs list -H -o name 2>/dev/null || true)"
-[[ -n "$ZFS_LIST" ]] || die "'zfs list' returned nothing"
-printf '%s\n' "$ZFS_LIST" >"$ZFS_LIST_TMP"
-TARGET_MAP="$(target_disk_map "$CONF_PATH" /etc/pve/storage.cfg "$VMID" "$ZFS_LIST_TMP")" \
-  || die "cannot resolve the disks of VM ${VMID} (see above); refusing"
-mapfile -t TARGET_KEYS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f1)
-mapfile -t TARGET_VOLIDS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f2)
-mapfile -t TARGET_DS < <(printf '%s\n' "$TARGET_MAP" | sed '/^$/d' | cut -f3)
+resolve_map ""
 [[ "${TARGET_KEYS[*]}" == "${BACKUP_KEYS[*]}" ]] \
   || die "Disk keys differ: backup [${BACKUP_KEYS[*]}] vs VM ${VMID} [${TARGET_KEYS[*]}]. Refusing (see the runbook for partial restores)."
-LOCAL_DATASETS=()
+LOCAL_DATASETS=("${TARGET_DS[@]}")
+APPROVED_MAP3="$MAP3"
 declare -A SEEN_DS=()
 for ((i = 0; i < n; i++)); do
-  ds="${TARGET_DS[i]}"
+  ds="${LOCAL_DATASETS[i]}"
   [[ -z "${SEEN_DS[$ds]:-}" ]] || die "two disk keys of VM ${VMID} point at ${ds}; refusing"
   SEEN_DS[$ds]=1
-  if [[ -n "$KEEP_OLD" ]] && grep -qxF "${ds}-${KEEP_OLD}" <<<"$ZFS_LIST"; then
-    die "${ds}-${KEEP_OLD} already exists (--keep-old-disks): choose another suffix"
-  fi
-  LOCAL_DATASETS+=("$ds")
 done
+
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+  [[ "${S_KEYS[*]}" == "${BACKUP_KEYS[*]}" && "${S_DSL[*]}" == "${LOCAL_DATASETS[*]}" ]] \
+    || die "the state in ${STATE_FILE} is for disks [${S_KEYS[*]}] -> [${S_DSL[*]}], not [${BACKUP_KEYS[*]}] -> [${LOCAL_DATASETS[*]}]; inspect by hand"
+  # A cut between a step and its state line: reconcile with what exists.
+  for ((i = 0; i < n; i++)); do
+    ds="${LOCAL_DATASETS[i]}"
+    if [[ "${STATE[i]}" == "pending" && -n "$KEEP_OLD" ]] && ! ds_exists "$ds" && ds_exists "${ds}-${KEEP_OLD}"; then
+      STATE[i]="renamed"
+    fi
+    if [[ "${STATE[i]}" == "receiving" ]]; then
+      # snapshots a finished receive brought (@backup*) are ours; a receive is redone
+      while IFS= read -r snap; do
+        [[ "$snap" == backup* && ",${OWN[i]}," != *",${snap},"* ]] && OWN[i]="${OWN[i]:+${OWN[i]},}${snap}"
+      done < <(ds_snaps "$ds")
+    fi
+    if [[ -n "$KEEP_OLD" && "${STATE[i]}" != "pending" ]] && ! ds_exists "${ds}-${KEEP_OLD}"; then
+      die "${ds}: state ${STATE[i]} but its copy ${ds}-${KEEP_OLD} is gone; inspect by hand"
+    fi
+  done
+else
+  for ((i = 0; i < n; i++)); do
+    STATE[i]="pending"
+    OWN[i]=""
+    ds="${LOCAL_DATASETS[i]}"
+    if [[ -n "$KEEP_OLD" ]] && ds_exists "${ds}-${KEEP_OLD}"; then
+      die "${ds}-${KEEP_OLD} already exists (--keep-old-disks): choose another suffix"
+    fi
+  done
+fi
+
+if [[ "$CONFIG_MODE" == "backup" ]]; then
+  gen_final || die "the backup config cannot be written into VM ${VMID} (see above); refusing"
+fi
+PLAN="$(compute_plan)"
 
 echo "Backup VM ${ORIG_VMID:-?} -> VM ${VMID} | ${n} disk(s) | config: ${CONFIG_MODE}${KEEP_OLD:+ | old disks kept as *-${KEEP_OLD}}"
 for ((i = 0; i < n; i++)); do
   echo "  ${BACKUP_KEYS[i]}: backup disk${i} (${BACKUP_TOKENS[i]}) -> ${TARGET_VOLIDS[i]} (${LOCAL_DATASETS[i]})"
 done
-echo "config sha256: ${CONF_SHA}"
+
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+  echo "VM ${VMID} is LOCKED by an INTERRUPTED restore of this backup (${STATE_FILE})."
+  [[ "$PLAN" == "$S_PLAN" ]] \
+    || die "the plan is not the one the interrupted run approved (sha256 ${PLAN}, state ${S_PLAN}): config, storage.cfg or backup changed. Inspect by hand."
+  if [[ "$CONTINUE" -eq 0 ]]; then
+    zfs list -H -o name >"$ZFS_LIST_TMP" 2>/dev/null || true
+    print_recovery
+    die "VM ${VMID} is locked by an interrupted restore: finish it (--continue-locked) or roll it back (above)"
+  fi
+  state_table
+fi
+check_disks "plan"
+if [[ "$CONFIG_MODE" == "backup" ]]; then
+  echo "Config that will be written (--config backup):"
+  sed -E 's/^(cipassword|sshkeys): .*/\1: <hidden>/; s/^/  | /' "$FINAL_TMP"
+  [[ -z "${FINAL_NOTES:-}" ]] || printf '%s\n' "$FINAL_NOTES"
+fi
+echo "approval sha256: ${PLAN}"
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "DRY RUN: nothing touched. To restore, re-run with: --expect-config-sha256 ${CONF_SHA}"
+  if [[ "$INTERRUPTED" -eq 1 ]]; then
+    echo "DRY RUN: nothing touched. To finish it, re-run with: --continue-locked --expect-sha256 ${PLAN}"
+  else
+    echo "DRY RUN: nothing touched. To restore, re-run with: --expect-sha256 ${PLAN}"
+  fi
   exit 0
 fi
+[[ "$PLAN" == "$EXPECT_SHA" ]] \
+  || die "plan of VM ${VMID} is not the one you checked (approval sha256 ${PLAN}, expected ${EXPECT_SHA}). Re-run --dry-run."
 
 # --- lock (Codex r8 #1) ---------------------------------------------------------
 # PVE's own config lock from here until the config is written: while it is
 # held, qm start / destroy / migrate and another restore refuse. It is taken
 # on the checked config (sha) and the locked config must be exactly that one
 # plus the lock line; the stopped check runs AFTER it (assert_target "locked").
-qm set "$VMID" --lock "$LOCK_VALUE" >/dev/null \
-  || die "could not lock VM ${VMID} (qm set --lock ${LOCK_VALUE}): another operation owns it?"
-LOCK_TAKEN=1
-grep -qx "lock: ${LOCK_VALUE}" "$CONF_PATH" || die "VM ${VMID} lock not visible in ${CONF_PATH}"
-[[ "$(grep -vx "lock: ${LOCK_VALUE}" "$CONF_PATH" | sha256sum | cut -d' ' -f1)" == "$CONF_SHA" ]] \
-  || die "config of VM ${VMID} changed while taking the lock; refusing"
-CONF_SHA="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"      # the locked config, rechecked from now on
+if [[ "$INTERRUPTED" -eq 1 ]]; then
+  LOCK_TAKEN=1          # the interrupted run's lock: kept, never released in between
+  DISKS_TOUCHED=1
+else
+  qm set "$VMID" --lock "$LOCK_VALUE" >/dev/null \
+    || die "could not lock VM ${VMID} (qm set --lock ${LOCK_VALUE}): another operation owns it?"
+  LOCK_TAKEN=1
+  grep -qx "lock: ${LOCK_VALUE}" "$CONF_PATH" || die "VM ${VMID} lock not visible in ${CONF_PATH}"
+  [[ "$(grep -vx "lock: ${LOCK_VALUE}" "$CONF_PATH" | sha256sum | cut -d' ' -f1)" == "$CONF_SHA" ]] \
+    || die "config of VM ${VMID} changed while taking the lock; refusing"
+  CONF_SHA="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"      # the locked config, rechecked from now on
+fi
 assert_target "locked"
+assert_plan "locked"
+[[ "$INTERRUPTED" -eq 1 ]] || state_write      # before the first disk
 
 # --- disks -------------------------------------------------------------------
 for ((i = 0; i < n; i++)); do
   local_ds="${LOCAL_DATASETS[i]}"
   remote_file="${REMOTE_BASE}/disk${i}.stream.zst"
   assert_target "disk${i}"
+  assert_plan "disk${i}"
+  if [[ "${STATE[i]}" == "received" ]]; then
+    echo "[${i}/$((n - 1))] ${local_ds}: already restored by the interrupted run, not rewritten"
+    continue
+  fi
   echo "[${i}/$((n - 1))] ${remote_file} -> ${local_ds}"
   DISKS_TOUCHED=1
-  if [[ -n "$KEEP_OLD" ]]; then
+  if [[ -n "$KEEP_OLD" && "${STATE[i]}" == "pending" ]]; then
     zfs rename "$local_ds" "${local_ds}-${KEEP_OLD}" || die "zfs rename ${local_ds} failed"
+    STATE[i]="renamed"
+    state_write
     zfs set "neuravps:keep=restore_vm_from_backup ${ARG_FOLDER##*/} $(date -u +%FT%TZ)" "${local_ds}-${KEEP_OLD}" || true
     echo "  previous disk kept as ${local_ds}-${KEEP_OLD}"
-  else
-    # Destroy snapshots on the target so zfs receive -F can replace the dataset.
-    while IFS= read -r snap; do
-      snap="${snap//[$'\r']}"
-      [[ -z "$snap" || "$snap" != *"@"* ]] && continue
-      zfs destroy "$snap" || true
-    done < <(zfs list -H -o name -t snapshot -S creation -r "$local_ds" 2>/dev/null || true)
   fi
+  if [[ "${STATE[i]}" == "receiving" && -n "${OWN[i]}" ]]; then
+    # a receive of THIS run finished before the cut: drop only what it brought
+    IFS=',' read -r -a _own <<<"${OWN[i]}"
+    for snap in "${_own[@]}"; do
+      zfs destroy "${local_ds}@${snap}" || die "zfs destroy ${local_ds}@${snap} failed"
+    done
+    OWN[i]=""
+  fi
+  STATE[i]="receiving"
+  state_write
 
   "${SSH_BASE[@]}" "dd if='${remote_file}' bs=4M" \
     | zstd -d --long=31 \
     | zfs receive -F "$local_ds"
 
   zfs set refreservation=none "$local_ds" || true
+  # the dataset had no snapshot (checked): whatever it has now came with the stream
+  OWN[i]="$(ds_snaps "$local_ds" | paste -sd, -)"
+  STATE[i]="received"
+  state_write
 done
 
-# Destroy the @backup snapshot carried in the received stream, if present.
+# Destroy ONLY the snapshots the streams brought (the producer's @backup).
 for ((i = 0; i < n; i++)); do
   local_ds="${LOCAL_DATASETS[i]}"
-  while IFS= read -r snap; do
-    snap="${snap//[$'\r']}"
-    [[ -z "$snap" || "$snap" != *"@"* ]] && continue
-    zfs destroy "$snap" || true
-  done < <(zfs list -H -o name -t snapshot -S creation -r "$local_ds" 2>/dev/null || true)
+  [[ -n "${OWN[i]}" ]] || continue
+  IFS=',' read -r -a _own <<<"${OWN[i]}"
+  for snap in "${_own[@]}"; do
+    if [[ "$snap" == backup* ]]; then
+      zfs destroy "${local_ds}@${snap}" || echo "WARNING: could not destroy ${local_ds}@${snap}" >&2
+    else
+      echo "NOTE: ${local_ds}@${snap} came with the stream but is not the producer's @backup; left in place" >&2
+    fi
+  done
 done
 
 if [[ "$CONFIG_MODE" == "keep" ]]; then
   assert_target "config"
+  assert_plan "config"
   qm unlock "$VMID" || die "disks restored but 'qm unlock ${VMID}' failed: unlock it by hand"
   LOCK_TAKEN=0
+  rm -f "$STATE_FILE"
   echo "Disk data restored into VM ${VMID}. Config left untouched: ${CONF_PATH}"
   echo "NOTE: zvol sizes now match the backup; the config's disk 'size=' is only metadata."
   echo "      Grow later with 'qm disk resize' if needed."
 else
-  # each backup disk key -> the target's FULL volume id of that key
-  TOKENS_TMP="$(mktemp)"
-  for ((i = 0; i < n; i++)); do
-    printf '@%s\t%s\n' "${BACKUP_KEYS[i]}" "${TARGET_VOLIDS[i]}" >>"$TOKENS_TMP"
-  done
-  TARGET_NAME="$(sed -nE 's/^name:[[:space:]]*//p' "$CONF_PATH" | head -n1)"
-  rewrite_backup_vm_config "$CONFIG_TMP" "$VMID" "$TARGET_NAME" "$TOKENS_TMP" 0 "$LOCK_VALUE" \
-    || die "rewrite_backup_vm_config (python3) failed — config NOT written (disks are restored)"
-  [[ -s "$CONFIG_TMP" ]] || die "Rewrite left an empty config — config NOT written (disks are restored)"
   assert_target "config"
+  assert_plan "config"             # regenerates the final config: identical to the approved one
+  printf 'lock: %s\n' "$LOCK_VALUE" >>"$FINAL_TMP"
   cp -p "$CONF_PATH" "/root/restore-${VMID}-$(date -u +%Y%m%dT%H%M%SZ).conf.before" || true
-  install_pve_cfg_file "$CONFIG_TMP" "$CONF_PATH"     # still carries the lock
+  install_pve_cfg_file "$FINAL_TMP" "$CONF_PATH"     # still carries the lock
   qm unlock "$VMID" || die "config written but 'qm unlock ${VMID}' failed: unlock it by hand"
   LOCK_TAKEN=0
+  rm -f "$STATE_FILE"
   echo "Wrote the backup's config into VM ${VMID} (identity and specs of the backup, name kept): ${CONF_PATH}"
 fi
 

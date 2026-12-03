@@ -3,7 +3,7 @@ Codex r7 + coordinator; r8: PVE lock, storage.cfg, one query, exact streams).
 
 The script never chooses nor creates a VMID: `--into <vmid> --expect-server
 <serverId>` names the instance, `--dry-run` shows the mapping and the config
-sha256, and the real run (`--expect-config-sha256`) rechecks the servers doc,
+sha256, and the real run (`--expect-sha256`) rechecks the servers doc,
 the config and the stopped state before EVERY zfs receive/rename and before
 writing the config. It never switches mode. The old forms (positional VMID,
 NEW-VM, RELOCATE/KEEP_UUIDS, implicit DATA-RESTORE, IN-PLACE to a VM that is
@@ -99,26 +99,44 @@ def initialize_app(c): _apps.append(c)
 '''
 
 FAKE_ZFS = r'''#!/usr/bin/env bash
-# datasets = files under $ZROOT (name with / -> %); every call logged
+# datasets = files under $ZROOT, snapshots = files under $ZSNAP (name with
+# / -> %); every call logged. Hooks see SCRIPT_PID (the restore) and a failing
+# hook fails the zfs call.
 echo "zfs $*" >>"$ZLOG"
+export SCRIPT_PID=$PPID
 f() { echo "$ZROOT/${1//\//%}"; }
+sn() { echo "$ZSNAP/${1//\//%}"; }
+hook() { local h="$1"; [[ -z "${!h:-}" ]] || bash -c "${!h}" || exit 1; }
 case "$1" in
   list)
     if [[ " $* " == *" -t snapshot "* ]]; then
       [[ -n "${FAKE_ON_SNAPLIST:-}" ]] && bash -c "$FAKE_ON_SNAPLIST"
+      ds="${@: -1}"
+      for x in "$ZSNAP"/*; do
+        [[ -e "$x" ]] || continue
+        b="$(basename "$x" | tr '%' '/')"; [[ "$b" == "$ds@"* ]] && echo "$b"
+      done
       exit 0
     fi
     for x in "$ZROOT"/*; do [[ -e "$x" ]] && basename "$x" | tr '%' '/'; done ;;
   receive)
-    ds="${@: -1}"; cat >"$(f "$ds")"
-    n=$(grep -c '^zfs receive' "$ZLOG")
-    hook="FAKE_AFTER_RECEIVE_${n}"; [[ -n "${!hook:-}" ]] && bash -c "${!hook}"
+    ds="${@: -1}"
+    for x in "$(sn "$ds@")"*; do         # like zfs: a full stream never replaces a dataset with snapshots
+      [[ -e "$x" ]] && { echo "cannot receive: destination has snapshots" >&2; cat >/dev/null; exit 1; }
+    done
+    cat >"$(f "$ds")"
+    snap="${FAKE_STREAM_SNAP-backup}"; [[ -z "$snap" ]] || : >"$(sn "$ds@$snap")"
+    hook "FAKE_AFTER_RECEIVE_$(grep -c '^zfs receive' "$ZLOG")"
     exit 0 ;;
   rename) mv "$(f "$2")" "$(f "$3")"
-    n=$(grep -c '^zfs rename' "$ZLOG")
-    hook="FAKE_AFTER_RENAME_${n}"; [[ -n "${!hook:-}" ]] && bash -c "${!hook}"
+    hook "FAKE_AFTER_RENAME_$(grep -c '^zfs rename' "$ZLOG")"
     exit 0 ;;
-  set|destroy) exit 0 ;;
+  destroy)
+    t="${@: -1}"
+    if [[ "$t" == *@* ]]; then [[ -e "$(sn "$t")" ]] && rm -f "$(sn "$t")" || exit 1
+    else rm -f "$(f "$t")" "$(sn "$t@")"*; fi
+    exit 0 ;;
+  set) exit 0 ;;
 esac
 '''
 
@@ -160,7 +178,7 @@ class Sandbox:
         self.tc = tc
         self.t = Path(tempfile.mkdtemp(prefix="restore-into."))
         tc.addCleanup(shutil.rmtree, self.t, True)
-        for d in ("bin", "box", "zroot", "fakepy/firebase_admin", "pve", "up", "wk"):
+        for d in ("bin", "box", "zroot", "zsnap", "state", "fakepy/firebase_admin", "pve", "up", "wk"):
             (self.t / d).mkdir(parents=True)
         (self.t / "fakepy/firebase_admin/__init__.py").write_text(FAKE_FIREBASE)
         (self.t / "cred.json").write_text("{}")
@@ -205,6 +223,15 @@ class Sandbox:
     def ds(self, name):
         return self.t / "zroot" / name.replace("/", "%")
 
+    def snap(self, name):
+        return self.t / "zsnap" / name.replace("/", "%")
+
+    def snaps(self):
+        return sorted(p.name.replace("%", "/") for p in (self.t / "zsnap").iterdir())
+
+    def state(self, vmid=777):
+        return self.t / "state" / f"{vmid}.state"
+
     def zlog(self):
         p = self.t / "zfs.log"
         return p.read_text().splitlines() if p.exists() else []
@@ -220,22 +247,28 @@ class Sandbox:
             f" || {{ mkdir -p /etc/pve && mount --bind {self.t}/pve /etc/pve; }}; "
             "mount -t tmpfs tmpfs /run && mkdir -p /run/qemu-server"
             + (" && touch /run/qemu-server/777.pid" if (env or {}).get("PIDFILE") else "")
-            + f' && exec bash {SCRIPT} "$@"')
+            + (f' && exec bash -c "$1"' if (env or {}).get("SHELLCMD") else f' && exec bash {SCRIPT} "$@"'))
         e = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", BOX=str(self.t / "box"),
-                 ZROOT=str(self.t / "zroot"), ZLOG=str(self.t / "zfs.log"),
+                 ZROOT=str(self.t / "zroot"), ZSNAP=str(self.t / "zsnap"), ZLOG=str(self.t / "zfs.log"),
+                 RESTORE_STATE_DIR=str(self.t / "state"),
                  QMSTATUS=str(self.t / "qmstatus"), PYTHONPATH=str(self.t / "fakepy"),
                  FAKE_SERVERS=str(self.t / "servers.json"), FAKE_FS_LOG=str(self.t / "fs.log"),
                  FIREBASE_CREDENTIALS_FILE=str(self.t / "cred.json"))
         e.pop("KEEP_UUIDS", None)
         e.pop("VM_NAME", None)
-        e.update({k: v for k, v in (env or {}).items() if k != "PIDFILE"})
+        e.update({k: v for k, v in (env or {}).items() if k not in ("PIDFILE", "SHELLCMD")})
         return subprocess.run(["unshare", "-rm", "bash", "-c", inner, "restore", *args],
                               env=e, capture_output=True, text=True, timeout=120)
 
-    def sha(self, vmid=777):
-        r = self.run(FOLDER, "--into", str(vmid), "--expect-server", SID, "--dry-run")
+    def sh(self, cmd):
+        """run a shell command (an operator's recipe) inside the sandbox"""
+        return self.run(cmd, env={"SHELLCMD": "1"})
+
+    def sha(self, *extra, vmid=777):
+        # the approval covers --config and --keep-old-disks too: dry run with the same options
+        r = self.run(FOLDER, "--into", str(vmid), "--expect-server", SID, *extra, "--dry-run")
         self.tc.assertEqual(r.returncode, 0, r.stderr)
-        return re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        return re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
 
 
 def into(*extra):
@@ -259,14 +292,14 @@ class DryRunAndInto(unittest.TestCase):
         r = s.run(*into())
         self.assertEqual(r.returncode, 1)
         self.assertIn("--dry-run first", r.stderr)
-        r = s.run(*into("--expect-config-sha256", "0" * 64))
+        r = s.run(*into("--expect-sha256", "0" * 64))
         self.assertEqual(r.returncode, 1)
         self.assertIn("not the one you checked", r.stderr)
         self.assertEqual(s.writes(), [])
 
     def test_keep_config_writes_each_stream_into_the_same_key(self):
         s = Sandbox(self)
-        r = s.run(*into("--expect-config-sha256", s.sha()))
+        r = s.run(*into("--expect-sha256", s.sha()))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.ds("rpool/data/vm-777-disk-0").read_text(), "EFI-of-500")
         self.assertEqual(s.ds("rpool/data/vm-777-disk-1").read_text(), "WINDOWS-of-500")
@@ -284,16 +317,16 @@ class DryRunAndInto(unittest.TestCase):
         base = [folder, "--into", "749", "--expect-server", "srv749customer"]
         r = s.run(*base, "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
-        sha = re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
-        r = s.run(*base, "--expect-config-sha256", sha)
+        sha = re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        r = s.run(*base, "--expect-sha256", sha)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.ds("rpool/data/vm-749-disk-1").read_text(), "W749")
         self.assertEqual(s.conf(749), own)
 
     def test_config_backup_is_the_old_relocate_onto_the_new_instance(self):
         s = Sandbox(self)
-        r = s.run(*into("--expect-config-sha256", s.sha(), "--config", "backup",
-                        "--keep-old-disks", "pre-restore-20261203"))
+        opts = ("--config", "backup", "--keep-old-disks", "pre-restore-20261203")
+        r = s.run(*into("--expect-sha256", s.sha(*opts), *opts))
         self.assertEqual(r.returncode, 0, r.stderr)
         conf = dict(l.split(": ", 1) for l in s.conf().splitlines())
         self.assertEqual(conf["net0"], "virtio=BC:24:11:BB:BB:BB,bridge=vmbr0")      # backup identity
@@ -335,7 +368,7 @@ class Guard(unittest.TestCase):
                 s = Sandbox(self)
                 s.servers = servers
                 self._refused(s, *into("--dry-run"), msg=msg)
-                self._refused(s, *into("--expect-config-sha256", "a" * 64), msg=msg)
+                self._refused(s, *into("--expect-sha256", "a" * 64), msg=msg)
 
     def test_vm_must_exist_here_and_be_stopped(self):
         s = Sandbox(self)
@@ -343,15 +376,15 @@ class Guard(unittest.TestCase):
         s = Sandbox(self)
         sha = s.sha()
         (s.t / "qmstatus").write_text("status: running\n")
-        self._refused(s, *into("--expect-config-sha256", sha), msg="not STOPPED")
+        self._refused(s, *into("--expect-sha256", sha), msg="not STOPPED")
         (s.t / "qmstatus").write_text("status: stopped\n")
-        self._refused(s, *into("--expect-config-sha256", sha), env={"PIDFILE": "1"}, msg="appears to be running")
+        self._refused(s, *into("--expect-sha256", sha), env={"PIDFILE": "1"}, msg="appears to be running")
 
     def test_servers_doc_changing_mid_run_stops_before_the_next_disk(self):
         s = Sandbox(self)
         sha = s.sha()
         other = json.dumps([["srvALTA9999", {"proxmoxId": 777, "nodeId": NODE}]])
-        r = s.run(*into("--expect-config-sha256", sha),
+        r = s.run(*into("--expect-sha256", sha),
                   env={"FAKE_AFTER_RECEIVE_1": f"echo '{other}' > {s.t}/servers.json"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("[disk1] servers doc", r.stderr)
@@ -359,9 +392,9 @@ class Guard(unittest.TestCase):
 
     def test_config_appearing_or_changing_mid_run_stops(self):
         s = Sandbox(self)
-        sha = s.sha()
+        sha = s.sha("--config", "backup")
         conf = s.t / "pve/nodes" / NODE / "qemu-server/777.conf"
-        r = s.run(*into("--expect-config-sha256", sha, "--config", "backup"),
+        r = s.run(*into("--expect-sha256", sha, "--config", "backup"),
                   env={"FAKE_AFTER_RECEIVE_2": f"echo 'cores: 9' >> {conf}"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("[disk2] config of VM 777 changed", r.stderr)
@@ -385,9 +418,9 @@ class Guard(unittest.TestCase):
         env["TARGET_CHECKED"] = f"777:{SID}"
         r = s.run(*into("--dry-run"), env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        sha = re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        sha = re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
         (s.t / "qmstatus").write_text("status: running\n")          # local checks still run
-        self._refused(s, *into("--expect-config-sha256", sha), env=env, msg="not STOPPED")
+        self._refused(s, *into("--expect-sha256", sha), env=env, msg="not STOPPED")
 
 
 class CodexR8(unittest.TestCase):
@@ -404,8 +437,10 @@ class CodexR8(unittest.TestCase):
         for extra in ((), ("--config", "backup")):
             with self.subTest(extra=extra):
                 s = Sandbox(self)
-                hook = f"qm start 777 || echo REFUSED >>{s.t}/hook.log; qm destroy 777 || echo REFUSED >>{s.t}/hook.log"
-                r = s.run(*into("--expect-config-sha256", s.sha(), *extra), env={"FAKE_ON_SNAPLIST": hook})
+                conf = s.t / "pve/nodes" / NODE / "qemu-server/777.conf"
+                hook = (f"grep -q '^lock:' {conf} || exit 0; "
+                        f"qm start 777 || echo REFUSED >>{s.t}/hook.log; qm destroy 777 || echo REFUSED >>{s.t}/hook.log")
+                r = s.run(*into("--expect-sha256", s.sha(*extra), *extra), env={"FAKE_ON_SNAPLIST": hook})
                 self.assertEqual(r.returncode, 0, r.stderr)
                 hooks = (s.t / "hook.log").read_text().split()
                 self.assertTrue(hooks and set(hooks) == {"REFUSED"}, hooks)
@@ -419,7 +454,7 @@ class CodexR8(unittest.TestCase):
 
     def test_start_between_rename_and_receive_is_refused(self):
         s = Sandbox(self)
-        r = s.run(*into("--expect-config-sha256", s.sha(), "--keep-old-disks", "pre-r8"),
+        r = s.run(*into("--expect-sha256", s.sha("--keep-old-disks", "pre-r8"), "--keep-old-disks", "pre-r8"),
                   env={"FAKE_AFTER_RENAME_1": f"qm start 777 || echo REFUSED >>{s.t}/hook.log"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((s.t / "hook.log").read_text(), "REFUSED\n")
@@ -427,7 +462,7 @@ class CodexR8(unittest.TestCase):
 
     def test_stopped_is_checked_after_taking_the_lock(self):
         s = Sandbox(self)
-        r = s.run(*into("--expect-config-sha256", s.sha()), env={"FAKE_RUNNING_AFTER_LOCK": "1"})
+        r = s.run(*into("--expect-sha256", s.sha()), env={"FAKE_RUNNING_AFTER_LOCK": "1"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("[locked] VM 777 is not STOPPED", r.stderr)
         self._no_disk_writes(s)
@@ -439,7 +474,7 @@ class CodexR8(unittest.TestCase):
         sha = s.sha()
         conf = s.t / "pve/nodes" / NODE / "qemu-server/777.conf"
         conf.write_text(conf.read_text() + "lock: create\n")   # another restore owns it
-        for args in (into("--dry-run"), into("--expect-config-sha256", sha)):
+        for args in (into("--dry-run"), into("--expect-sha256", sha)):
             r = s.run(*args)
             self.assertEqual(r.returncode, 1)
             self.assertIn("VM 777 is locked (create)", r.stderr)
@@ -450,7 +485,7 @@ class CodexR8(unittest.TestCase):
     def test_failure_after_writing_a_disk_leaves_the_vm_locked(self):
         s = Sandbox(self)
         other = json.dumps([["srvALTA9999", {"proxmoxId": 777, "nodeId": NODE}]])
-        r = s.run(*into("--expect-config-sha256", s.sha()),
+        r = s.run(*into("--expect-sha256", s.sha()),
                   env={"FAKE_AFTER_RECEIVE_1": f"echo '{other}' > {s.t}/servers.json"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("LEFT LOCKED", r.stderr)
@@ -464,11 +499,11 @@ class CodexR8(unittest.TestCase):
         (s.t / "pve/storage.cfg").write_text(STORAGE_CFG + "\nzfspool: tank-zfs\n\tpool tank/vms\n\tcontent images\n")
         s.vm(777, TARGET_CONF.replace("local-zfs:vm-777-disk-1", "tank-zfs:vm-777-disk-1"), {})
         s.ds_full("tank/vms/vm-777-disk-1").write_text("WIN-on-tank")
-        r = s.run(*into("--dry-run"))
+        r = s.run(*into("--dry-run", "--config", "backup"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("-> tank-zfs:vm-777-disk-1 (tank/vms/vm-777-disk-1)", r.stdout)
-        sha = re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
-        r = s.run(*into("--expect-config-sha256", sha, "--config", "backup"))
+        sha = re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        r = s.run(*into("--expect-sha256", sha, "--config", "backup"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.ds_full("tank/vms/vm-777-disk-1").read_text(), "WINDOWS-of-500")
         self.assertEqual(s.ds("rpool/data/vm-777-disk-1").read_text(), "WIN-new")   # untouched
@@ -482,10 +517,10 @@ class CodexR8(unittest.TestCase):
                 + "unused0: old-zfs:vm-500-disk-3\nlock: backup\n")
         s.backup(folder, conf, STREAMS)
         base = [folder, "--into", "777", "--expect-server", SID]
-        r = s.run(*base, "--dry-run")
+        r = s.run(*base, "--dry-run", "--config", "backup")
         self.assertEqual(r.returncode, 0, r.stderr)
-        sha = re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
-        r = s.run(*base, "--expect-config-sha256", sha, "--config", "backup")
+        sha = re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        r = s.run(*base, "--expect-sha256", sha, "--config", "backup")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = s.conf()
         self.assertNotIn("old-zfs", out)
@@ -498,12 +533,12 @@ class CodexR8(unittest.TestCase):
         # another key still naming a backup volume -> refuse to write the config
         s = Sandbox(self)
         s.backup(folder, BACKUP_CONF + "virtiofs0: vm-500-disk-0\n", STREAMS)
-        r = s.run(*base, "--dry-run")
-        sha = re.search(r"config sha256: ([0-9a-f]{64})", r.stdout).group(1)
-        r = s.run(*base, "--expect-config-sha256", sha, "--config", "backup")
+        r = s.run(*base, "--dry-run", "--config", "backup")      # Codex r9: refused in the dry run
         self.assertEqual(r.returncode, 1)
         self.assertIn("names a backup volume", r.stderr)
-        self.assertEqual(s.conf().replace("lock: create\n", ""), TARGET_CONF)
+        self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.conf(), TARGET_CONF)
+        self.assertEqual(s.writes(), [])
 
     def test_refuses_non_zfspool_storage_and_snapshots(self):
         s = Sandbox(self)
@@ -538,11 +573,263 @@ class CodexR8(unittest.TestCase):
         (d / "disk1.stream.zst").rename(d / "disk3.stream.zst")        # 0, 2, 3
         import hashlib
         sha = hashlib.sha256(s.conf().encode()).hexdigest()
-        for args in (into("--dry-run"), into("--expect-config-sha256", sha)):
+        for args in (into("--dry-run"), into("--expect-sha256", sha)):
             r = s.run(*args)
             self.assertEqual(r.returncode, 1)
             self.assertIn("are not exactly", r.stderr)
         self._no_disk_writes(s)
+
+
+class CodexR9(unittest.TestCase):
+    """Codex r9: other guests' references, the mapping in the approved sha,
+    ZFS snapshots, the final config validated in the dry run, and a run cut
+    between steps (state file, exact recipe, --continue-locked)."""
+
+    def _no_disk_writes(self, s):
+        self.assertEqual([l for l in s.zlog() if l.startswith(("zfs receive", "zfs rename", "zfs destroy"))], [])
+
+    # -- blocker 2 -------------------------------------------------------------
+    def test_a_volume_referenced_by_another_guest_is_refused(self):
+        other_node = "0000239-AX162-2-LTD"
+        cases = {
+            "other vm, same node": (NODE, "qemu-server/900.conf", "scsi1: local-zfs:vm-777-disk-1,size=45G\n"),
+            "other node": (other_node, "qemu-server/901.conf", "virtio0: local-zfs:vm-777-disk-0\n"),
+            "snapshot section": (NODE, "qemu-server/902.conf",
+                                 "cores: 1\n\n[pre]\nscsi0: local-zfs:vm-777-disk-2,size=4M\n"),
+            "unused": (NODE, "qemu-server/903.conf", "unused0: local-zfs:vm-777-disk-1\n"),
+            "lxc mount point": (NODE, "lxc/904.conf", "mp0: local-zfs:vm-777-disk-1,mp=/data\n"),
+            "raw zvol in args": (NODE, "qemu-server/905.conf",
+                                 "args: -drive file=/dev/zvol/rpool/data/vm-777-disk-1,if=none\n"),
+        }
+        for name, (node, rel, conf) in cases.items():
+            with self.subTest(name):
+                s = Sandbox(self)
+                sha = s.sha()
+                path = s.t / "pve/nodes" / node / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(conf)
+                for args in (into("--dry-run"), into("--expect-sha256", sha)):
+                    r = s.run(*args)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("ALSO referenced by other guest configs", r.stderr)
+                    self.assertIn(str(path).replace(str(s.t / "pve"), "/etc/pve"), r.stderr)
+                self._no_disk_writes(s)
+        # vm-777-disk-10 of another guest is not vm-777-disk-1
+        s = Sandbox(self)
+        (s.t / "pve/nodes" / NODE / "qemu-server/906.conf").write_text("scsi1: local-zfs:vm-777-disk-10\n")
+        self.assertEqual(s.run(*into("--dry-run")).returncode, 0)
+
+    def test_a_reference_appearing_mid_run_stops_before_the_next_disk(self):
+        s = Sandbox(self)
+        other = s.t / "pve/nodes" / NODE / "qemu-server/900.conf"
+        r = s.run(*into("--expect-sha256", s.sha()),
+                  env={"FAKE_AFTER_RECEIVE_1": f"echo 'scsi1: local-zfs:vm-777-disk-2' > {other}"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[disk1] a target volume of VM 777 belongs to another guest", r.stderr)
+        self.assertEqual(len([l for l in s.zlog() if l.startswith("zfs receive")]), 1)
+        self.assertIn("LEFT LOCKED", r.stderr)
+
+    # -- the mapping is part of the approval ------------------------------------
+    def test_storage_mapping_is_in_the_approved_sha(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        for leaf in ("vm-777-disk-0", "vm-777-disk-1", "vm-777-disk-2"):
+            s.ds_full(f"tank/vms/{leaf}").write_text("other pool")
+        (s.t / "pve/storage.cfg").write_text(STORAGE_CFG.replace("pool rpool/data", "pool tank/vms"))
+        r = s.run(*into("--expect-sha256", sha))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not the one you checked", r.stderr)
+        self._no_disk_writes(s)
+        # same change while it runs: refused before the next disk
+        s = Sandbox(self)
+        for leaf in ("vm-777-disk-0", "vm-777-disk-1", "vm-777-disk-2"):
+            s.ds_full(f"tank/vms/{leaf}").write_text("other pool")
+        swap = STORAGE_CFG.replace("pool rpool/data", "pool tank/vms")
+        r = s.run(*into("--expect-sha256", s.sha()),
+                  env={"FAKE_AFTER_RECEIVE_1": f"printf '%s' '{swap}' > {s.t}/pve/storage.cfg"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[disk1] disk mapping of VM 777 changed", r.stderr)
+        self.assertEqual(s.ds_full("tank/vms/vm-777-disk-1").read_text(), "other pool")
+
+    def test_old_sha_flag_explains_the_new_one(self):
+        s = Sandbox(self)
+        r = s.run(*into("--expect-config-sha256", "a" * 64))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("replaced by --expect-sha256", r.stderr)
+        self.assertEqual(s.zlog(), [])
+
+    # -- ZFS snapshots ----------------------------------------------------------
+    def test_zfs_snapshots_are_refused_never_destroyed(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        s.snap("rpool/data/vm-777-disk-1@before-update").write_text("")
+        for args in (into("--dry-run"), into("--expect-sha256", sha)):
+            r = s.run(*args)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("ZFS snapshots on the target disks: rpool/data/vm-777-disk-1@before-update", r.stderr)
+        self._no_disk_writes(s)
+        self.assertIn("rpool/data/vm-777-disk-1@before-update", s.snaps())
+        # one appearing on a disk not yet written: refused before writing it
+        s = Sandbox(self)
+        r = s.run(*into("--expect-sha256", s.sha()),
+                  env={"FAKE_AFTER_RECEIVE_1": f": > {s.snap('rpool/data/vm-777-disk-2@x')}"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[disk1] ZFS snapshots on the target disks: rpool/data/vm-777-disk-2@x", r.stderr)
+        self.assertIn("rpool/data/vm-777-disk-2@x", s.snaps())
+
+    def test_cleanup_destroys_only_the_snapshots_the_streams_brought(self):
+        s = Sandbox(self)
+        r = s.run(*into("--expect-sha256", s.sha()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s.snaps(), [])
+        destroys = [l for l in s.zlog() if l.startswith("zfs destroy")]
+        self.assertEqual(destroys, [f"zfs destroy rpool/data/vm-777-disk-{i}@backup" for i in (0, 1, 2)])
+        # a stream carrying another snapshot name: left in place, with a note
+        s = Sandbox(self)
+        r = s.run(*into("--expect-sha256", s.sha()), env={"FAKE_STREAM_SNAP": "weekly"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not the producer's @backup; left in place", r.stderr)
+        self.assertEqual(len(s.snaps()), 3)
+        self.assertEqual([l for l in s.zlog() if l.startswith("zfs destroy")], [])
+
+    # -- --config backup validated in the dry run -------------------------------
+    def test_final_config_is_validated_shown_and_approved_in_the_dry_run(self):
+        folder = "20261126_060953_0000050-AX102_500_MT-check"
+        base = [folder, "--into", "777", "--expect-server", SID, "--config", "backup"]
+        for extra, msg in (("foo: bar\n", "unknown key 'foo'"),
+                           ("template: 1\n", "is a TEMPLATE"),
+                           ("args: -drive file=/dev/zvol/rpool/data/vm-500-disk-7\n",
+                            "references the source VM")):
+            with self.subTest(msg):
+                s = Sandbox(self)
+                s.backup(folder, BACKUP_CONF + extra, STREAMS)
+                r = s.run(*base, "--dry-run")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
+                self.assertNotIn("approval sha256", r.stdout)
+        s = Sandbox(self)
+        s.backup(folder, BACKUP_CONF + "vmstate: local-zfs:vm-500-state-suspend-2026\nrunningmachine: pc-q35-9.0\n",
+                 STREAMS)
+        r = s.run(*base, "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("NOTE: dropped vmstate", r.stdout)
+        self.assertIn("NOTE: dropped runningmachine", r.stdout)
+        shown = [l[4:] for l in r.stdout.splitlines() if l.startswith("  | ")]
+        sha = re.search(r"approval sha256: ([0-9a-f]{64})", r.stdout).group(1)
+        # the keep-mode sha does not approve --config backup
+        keep = s.run(folder, "--into", "777", "--expect-server", SID, "--dry-run")
+        keep_sha = re.search(r"approval sha256: ([0-9a-f]{64})", keep.stdout).group(1)
+        self.assertNotEqual(keep_sha, sha)
+        r = s.run(*base, "--expect-sha256", keep_sha)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not the one you checked", r.stderr)
+        self._no_disk_writes(s)
+        r = s.run(*base, "--expect-sha256", sha)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s.conf().splitlines(), shown)            # written == shown in the dry run
+        self.assertNotIn("vmstate", s.conf())
+
+    # -- section D: a run cut between steps -------------------------------------
+    def test_cut_between_rename_and_receive_then_finish_locked(self):
+        s = Sandbox(self)
+        opts = ("--keep-old-disks", "pre-r9")
+        sha = s.sha(*opts)
+        r = s.run(*into("--expect-sha256", sha, *opts), env={"FAKE_AFTER_RENAME_2": "kill -9 $SCRIPT_PID"})
+        self.assertEqual(r.returncode, -9)
+        self.assertIn("lock: create", s.conf())
+        self.assertTrue(s.state().exists())
+        self.assertFalse(s.ds("rpool/data/vm-777-disk-1").exists())          # renamed away, not received
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-1-pre-r9").read_text(), "WIN-new")
+        r = s.sh("qm start 777")
+        self.assertNotEqual(r.returncode, 0)                                 # still locked
+        # a plain dry run diagnoses it (exact datasets) and refuses
+        r = s.run(*into("--dry-run", *opts))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LOCKED by an INTERRUPTED restore", r.stdout)
+        self.assertRegex(r.stderr, r"disk1 +scsi0 +rpool/data/vm-777-disk-1 +renamed +ABSENT +copy rpool/data/vm-777-disk-1-pre-r9: present")
+        self.assertIn("zfs rename rpool/data/vm-777-disk-1-pre-r9 rpool/data/vm-777-disk-1", r.stderr)
+        self.assertIn("--continue-locked --expect-sha256 " + sha, r.stderr)
+        # continue: same sha, still locked, disk0 not rewritten
+        r = s.run(*into("--dry-run", "--continue-locked", *opts))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("approval sha256: " + sha, r.stdout)
+        before = len([l for l in s.zlog() if l.startswith("zfs receive")])
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha, *opts))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        recv = [l for l in s.zlog() if l.startswith("zfs receive")][before:]
+        self.assertEqual(recv, ["zfs receive -F rpool/data/vm-777-disk-1", "zfs receive -F rpool/data/vm-777-disk-2"])
+        self.assertNotIn("qm set 777 --lock create", s.zlog()[-20:])
+        for i, want in enumerate(STREAMS):
+            self.assertEqual(s.ds(f"rpool/data/vm-777-disk-{i}").read_text(), want)
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-1-pre-r9").read_text(), "WIN-new")
+        self.assertNotIn("lock:", s.conf())
+        self.assertFalse(s.state().exists())
+        self.assertEqual(s.snaps(), [])
+
+    def test_cut_after_a_receive_without_copies_then_finish_locked(self):
+        s = Sandbox(self)
+        sha = s.sha("--config", "backup")
+        r = s.run(*into("--expect-sha256", sha, "--config", "backup"),
+                  env={"FAKE_AFTER_RECEIVE_2": "kill -9 $SCRIPT_PID"})
+        self.assertEqual(r.returncode, -9)
+        st = s.state().read_text()
+        self.assertIn("disk\t1\tscsi0\trpool/data/vm-777-disk-1\treceiving\t-", st)   # cut before its state line
+        r = s.run(*into("--dry-run", "--config", "backup"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NO copy of the disks already overwritten", r.stderr)
+        self.assertNotIn("qm unlock 777", r.stderr)
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha, "--config", "backup"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("zfs destroy rpool/data/vm-777-disk-1@backup", s.zlog())   # its own, before re-receiving
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-1").read_text(), "WINDOWS-of-500")
+        conf = dict(l.split(": ", 1) for l in s.conf().splitlines())
+        self.assertEqual(conf["cores"], "4")
+        self.assertNotIn("lock", conf)
+        self.assertFalse(s.state().exists())
+        self.assertEqual(s.snaps(), [])
+
+    def test_rollback_recipe_restores_the_previous_set_on_its_exact_pool(self):
+        s = Sandbox(self)
+        (s.t / "pve/storage.cfg").write_text(STORAGE_CFG + "\nzfspool: tank-zfs\n\tpool tank/vms\n\tcontent images\n")
+        s.vm(777, TARGET_CONF.replace("local-zfs:vm-777-disk-1", "tank-zfs:vm-777-disk-1"), {})
+        s.ds_full("tank/vms/vm-777-disk-1").write_text("WIN-on-tank")
+        s.ds("rpool/data/vm-777-disk-1").unlink()
+        opts = ("--keep-old-disks", "pre-r9")
+        sha = s.sha(*opts)
+        other = json.dumps([["srvALTA9999", {"proxmoxId": 777, "nodeId": NODE}]])
+        r = s.run(*into("--expect-sha256", sha, *opts),
+                  env={"FAKE_AFTER_RECEIVE_2": f"echo '{other}' > {s.t}/servers.json"})   # stops at [disk2]
+        self.assertEqual(r.returncode, 1)
+        cmds = [l.split("#")[0].strip() for l in r.stderr.splitlines()
+                if l.startswith("       ") and l.strip().startswith(("zfs ", "rm ", "qm unlock"))]
+        self.assertEqual(cmds, [
+            "zfs destroy -r rpool/data/vm-777-disk-0", "zfs rename rpool/data/vm-777-disk-0-pre-r9 rpool/data/vm-777-disk-0",
+            "zfs destroy -r tank/vms/vm-777-disk-1", "zfs rename tank/vms/vm-777-disk-1-pre-r9 tank/vms/vm-777-disk-1",
+            f"rm {s.state()}", "qm unlock 777"])
+        r = s.sh(" && ".join(cmds))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-0").read_text(), "EFI-new")
+        self.assertEqual(s.ds_full("tank/vms/vm-777-disk-1").read_text(), "WIN-on-tank")
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-2").read_text(), "TPM-new")
+        self.assertEqual(s.conf(), TARGET_CONF.replace("local-zfs:vm-777-disk-1", "tank-zfs:vm-777-disk-1"))
+        self.assertEqual(s.snaps(), [])
+
+    def test_continue_needs_the_state_of_the_same_run(self):
+        s = Sandbox(self)
+        r = s.run(*into("--continue-locked", "--dry-run"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no state of an interrupted restore", r.stderr)
+        sha = s.sha()
+        s.run(*into("--expect-sha256", sha), env={"FAKE_AFTER_RECEIVE_1": "kill -9 $SCRIPT_PID"})
+        self.assertTrue(s.state().exists())
+        r = s.run(*into("--continue-locked", "--dry-run", "--config", "backup"))      # other arguments
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("ANOTHER interrupted restore", r.stderr)
+        # state without our lock: stale, refused (never adopted)
+        s.sh("qm unlock 777")
+        r = s.run(*into("--dry-run"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("stale state of an interrupted run", r.stderr)
 
 
 class RemovedForms(unittest.TestCase):
