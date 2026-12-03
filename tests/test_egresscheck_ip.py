@@ -498,13 +498,20 @@ class CicloDeVidaIncidenciaIp(unittest.TestCase):
                 self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), [])
                 self.assertEqual(store["EGRESSIP-hel"]["vmsFuera"], [{"vmid": 501}])
                 self.assertFalse((Path(tmp) / "EGRESSIP-hel.json").exists())
-                # older than RENOV_MAX_AGE_S: discarded, never resurrected
+                # Codex r7 #6: an OLD copy (days) whose doc is still missing is
+                # RECREATED first and only then removed; never discarded by age
                 store.clear()
                 ec.guarda_renovacion("EGRESSIP-hel", payload)
-                old = time.time() - ec.RENOV_MAX_AGE_S - 60
+                old = time.time() - 5 * 86400
                 os.utime(Path(tmp) / "EGRESSIP-hel.json", (old, old))
+                fail["get"] = True          # Firestore down: the old copy stays
                 self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), [])
-                self.assertEqual(store, {})
+                self.assertTrue((Path(tmp) / "EGRESSIP-hel.json").exists())
+                fail["get"] = False
+                self.assertEqual(ec.recupera_renovaciones(Coll(), "TS", "b1", "hel"), ["EGRESSIP-hel"])
+                self.assertEqual(store["EGRESSIP-hel"]["vmsFuera"], [{"vmid": 500}])
+                self.assertEqual(store["EGRESSIP-hel"]["renovaciones"], 2)
+                self.assertFalse((Path(tmp) / "EGRESSIP-hel.json").exists())
             finally:
                 ec.RENOV_DIR = old_dir
 

@@ -765,7 +765,9 @@ def renueva_payload(d: dict, payload: dict) -> dict:
 # guarda aqui; si el `set` falla despues del `delete`, la pasada siguiente lo
 # encuentra y recrea la incidencia CON el historial. Se borra tras el `set`.
 RENOV_DIR = Path(os.environ.get("EGRESS_RENOV_DIR", "/var/lib/base-nat/egresscheck-renov"))
-RENOV_MAX_AGE_S = 48 * 3600
+# No expiry (Codex r7 #6): a copy is only removed once its doc EXISTS (created
+# here or by someone else). Discarding it by age before checking would lose
+# the history and the VMs pending re-measurement after a long outage.
 
 
 def _json_default(o):
@@ -788,13 +790,10 @@ def guarda_renovacion(doc_id: str, payload: dict) -> bool:
 
 
 def lee_renovacion(doc_id: str):
-    """Payload de una renovacion que no llego a crear el doc, o None. Una de
-    mas de RENOV_MAX_AGE_S se descarta (no resucita incidencias viejas)."""
+    """Payload de una renovacion que no llego a crear el doc, o None. Nunca
+    borra nada: la copia solo se quita cuando el doc existe (Codex r7 #6)."""
     p = RENOV_DIR / f"{doc_id}.json"
     try:
-        if time.time() - p.stat().st_mtime > RENOV_MAX_AGE_S:
-            p.unlink()
-            return None
         return json.loads(p.read_text())
     except (OSError, ValueError):
         return None
@@ -811,8 +810,8 @@ def recupera_renovaciones(coll, ts, hostname: str, region: str, dry: bool = Fals
     """Al EMPEZAR cada pasada (Codex r6 #8): toda renovacion guardada que no
     llego a crear su doc (el `set` fallo tras el `delete`) se recrea YA, con su
     historial, aunque la averia no vuelva a presentarse. Si el doc existe, la
-    copia sobra y se borra. Las de mas de RENOV_MAX_AGE_S se descartan
-    (lee_renovacion). Asi sus VMs vuelven a la lista de re-medida en ESTA
+    copia sobra y se borra. Sin caducidad: primero se recrea, despues se
+    borra la copia (Codex r7 #6). Asi sus VMs vuelven a la lista de re-medida en ESTA
     pasada (se lee la incidencia despues). Devuelve los doc_id recreados.
     Nunca lanza: un fallo deja la copia para la pasada siguiente."""
     hechos = []
