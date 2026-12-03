@@ -371,7 +371,9 @@ script never chooses nor creates a VMID.
                         without -F, which never overwrites nor destroys anything).
                         The dry run checks that every pool holds the restored disks in
                         full (max(backup size=, volsize) + 3 % per disk); not enough ->
-                        refused with the numbers, no sha: free space or escalate.
+                        refused with the numbers, no sha: free space or escalate. Nor
+                        may it leave the pool above 85 % (node_health's critical line:
+                        the node's other VMs share it).
   --node <name>         PVE node name (default: hostname -s / hostname).
 
 Without --disks the backup's disk keys must be EXACTLY the target's (e.g.
@@ -537,6 +539,7 @@ fi
 need_cmd ssh
 need_cmd zstd
 need_cmd zfs
+need_cmd zpool
 need_cmd awk
 need_cmd sort
 need_cmd cut
@@ -835,8 +838,9 @@ pve_size_bytes() {
 # the pool must hold every restored disk in full. Upper bound per disk = the
 # larger of the backup's size= and the target zvol's volsize, plus 3 %. Not enough ->
 # refused with the numbers; the operator decides (free space, escalate).
+POOL_MAX_PCT=85
 check_space() {
-  local i ds parent want vol bsz avail line
+  local i ds parent want vol bsz avail line pool psize palloc after
   declare -A need=()
   for ((i = 0; i < n; i++)); do
     ds="${LOCAL_DATASETS[i]}"
@@ -855,6 +859,17 @@ check_space() {
     line="space on ${parent}: up to $((need[$parent] / 1073741824)) GiB needed (the restored disks in full; the old ones are kept), $((avail / 1073741824)) GiB available"
     if [[ "$avail" -lt "${need[$parent]}" ]]; then
       die "NOT ENOUGH ${line}. Nothing was done. Free space on that pool or escalate; the restore never overwrites a disk in place."
+    fi
+    # the other guests of the node share the pool: never leave it above the
+    # line node_health pages at (a full pool stalls every VM on the node)
+    pool="${parent%%/*}"
+    read -r psize palloc < <(zpool list -Hp -o size,alloc "$pool" 2>/dev/null) || true
+    [[ "${psize:-}" =~ ^[0-9]+$ && "${palloc:-}" =~ ^[0-9]+$ && "$psize" -gt 0 ]] \
+      || die "cannot read the size of pool ${pool}; refusing"
+    after=$(( (palloc + need[$parent]) * 100 / psize ))
+    line+="; pool ${pool} $(( palloc * 100 / psize ))% -> up to ${after}% after"
+    if [[ "$after" -gt "$POOL_MAX_PCT" ]]; then
+      die "NOT ENOUGH ${line} (limit ${POOL_MAX_PCT}%, node_health's critical line: the node's other VMs share that pool). Nothing was done. Free space on that pool or escalate."
     fi
     echo "  ${line}"
   done

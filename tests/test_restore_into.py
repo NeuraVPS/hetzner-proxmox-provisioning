@@ -168,6 +168,12 @@ esac
 
 # PVE's config lock, like qm: set --lock refuses a locked VM, start/destroy
 # refuse while locked, unlock removes it. Logged into $ZLOG (one timeline).
+FAKE_ZPOOL = r'''#!/usr/bin/env bash
+# zpool list -Hp -o size,alloc <pool>
+[[ "$1 $2 $3 $4" == "list -Hp -o size,alloc" ]] || { echo "fake zpool: $*" >&2; exit 2; }
+printf '%s\t%s\n' "${FAKE_POOL_SIZE:-10995116277760}" "${FAKE_POOL_ALLOC:-1099511627776}"
+'''
+
 FAKE_QM = r'''#!/usr/bin/env bash
 echo "qm $*" >>"$ZLOG"
 conf() { ls /etc/pve/nodes/*/qemu-server/"$1".conf 2>/dev/null | head -n1; }
@@ -236,7 +242,7 @@ class Sandbox:
         self._bin("ssh", 'cmd="${@: -1}"; cmd="${cmd//\\/home\\/backups/$BOX}"; eval "$cmd"')
         self._bin("zstd", "cat")
         self._bin("hostname", f'echo {NODE}')
-        for name, body in (("zfs", FAKE_ZFS), ("qm", FAKE_QM)):
+        for name, body in (("zfs", FAKE_ZFS), ("qm", FAKE_QM), ("zpool", FAKE_ZPOOL)):
             (self.t / "bin" / name).write_text(body)
             (self.t / "bin" / name).chmod(0o755)
         (self.t / "pve/storage.cfg").write_text(STORAGE_CFG)
@@ -1241,6 +1247,22 @@ class CodexR11(unittest.TestCase):
         r = s.run(*into("--dry-run"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("space on rpool/data: up to 46 GiB needed", r.stdout)   # 45G+1M+4M, +3 %
+        self.assertIn("pool rpool 10% -> up to 10% after", r.stdout)
+
+    def test_a_restore_that_would_leave_the_pool_above_85_percent_is_refused(self):
+        s = Sandbox(self)
+        tib = 2 ** 40
+        r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": str(tib), "FAKE_POOL_ALLOC": str(int(tib * 0.825))})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pool rpool 82% -> up to 87% after", r.stderr)
+        self.assertIn("limit 85%", r.stderr)
+        self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.writes(), [])
+        r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": str(tib), "FAKE_POOL_ALLOC": str(int(tib * 0.80))})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": "0"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read the size of pool rpool", r.stderr)
 
     def test_owner_or_pool_changing_after_the_rename_stops_before_the_receive(self):
         other = json.dumps([["srvALTA9999", {"proxmoxId": 777, "nodeId": NODE}]])
