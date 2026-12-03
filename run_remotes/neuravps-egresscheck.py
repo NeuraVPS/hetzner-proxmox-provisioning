@@ -99,6 +99,25 @@ sale por SU IP dedicada, por delante del par compartido:
   general / ajena                                -> como arriba (general alerta si
                                                     algun juego de bloques esta concedido)
 Sus canarios se sondean SIEMPRE, igual que los de los pools.
+Desde la revision Codex r2 (02/12):
+- Se juzga por ENRUTADO REAL, no por booleanos: con el activeServerIp de cada bloque
+  y la MAIN_IPV4 de esta base. Si algun bloque dedicado pasa por esta base (el propio,
+  o el de la otra region como reserva cruzada), salir por el par compartido o por la
+  general es fallo. Si no pasa ninguno, el par compartido es la salida legitima.
+- Solo cuenta como dedicada lo que el ledger respalda: ranura `assigned`, mismo
+  servidor, vmid, pedido y par, y doc sin deletionStatus. Una ranura en liberacion
+  (tambien la reservada para un cambio de instancia) se juzga como VM SIN dedicada:
+  si sale por ella, alerta. Si esta base es duena y aun no acuso `applied` del
+  binding vigente, la VM esta «activandose» y no se juzga... durante
+  DED_ACTIVANDOSE_MAX_S (15 min por defecto, desde `boundAt`); pasado ese plazo es
+  una averia y entra en la incidencia `EGRESSIP` (Codex r2 #10 resto).
+- Si la incidencia `EGRESSIP` ya esta abierta, las VMs afectadas NUEVAS se AÑADEN a
+  la lista que hay que remedir para cerrarla (antes solo se tocaba lastSeenAt).
+- Giro de muestreo sobre horas desde epoch x vmsPorNodo: todo el nodo en
+  ceil(N/vmsPorNodo) horas, sin repetirse cada dia.
+- Una incidencia `EGRESSIP` solo se cierra cuando esta pasada REMIDE correctas a las
+  VMs afectadas que siguen encendidas. Esas VMs se sondean SIEMPRE mientras siga
+  abierta.
 
 Reparto: cada base sondea los nodos de SU region (b0=Falkenstein,
 b1=Helsinki). Que una base caida deje su region sin sondear no es un hueco:
@@ -114,6 +133,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 CREDS = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
 NODES_FILE = os.environ.get("PVE_NODES_FILE", "/var/lib/base-nat/pve_nodes.json")
@@ -173,6 +193,11 @@ REPROBE_DELAY_S = 45
 GLOBAL_PCT = 30.0
 DEDUPE_OPEN_H = 6
 DEDUPE_ALERT_H = 24
+# Una dedicada «activandose» (ranura assigned, esta base duena y sin su acuse
+# `applied`) mas de este tiempo desde `boundAt` es una averia, no una espera.
+DED_ACTIVANDOSE_MAX_S = int(os.environ.get("DED_ACTIVANDOSE_MAX_S", "900"))
+# Tope de VMs que guarda una incidencia de IP (todas se remiden hasta cerrarla).
+AFECTADAS_TOPE = 100
 
 # --- ANTI-RUIDO de 'lento' (medido el 13-09-2026) -----------------------
 # Tres pasadas de b1 seguidas (09:47/10:47/12:47 UTC) marcaron "certeza alta"
@@ -562,12 +587,384 @@ def dedicada_activa(raw) -> dict | None:
         canary = {int(v) for v in (raw.get("canaryVmids") or [])}
     except (TypeError, ValueError):
         return None
+    activos = {r: (str((pools.get(r) or {}).get("activeServerIp") or "").strip() or None)
+               for r in ("hel", "fsn")}
     return {
         "fleet": raw.get("fleetWide") is True,
         "canary": canary,
-        # Por region: con un solo bloque concedido tambien se vigila esa region.
-        "concedidos": {r: bool((pools.get(r) or {}).get("activeServerIp")) for r in ("hel", "fsn")},
+        # A QUE base esta enrutado cada bloque (no un booleano: la sonda tiene
+        # que saber si la reserva cruzada pasa por la base que mide).
+        "activos": activos,
+        "concedidos": {r: bool(activos[r]) for r in ("hel", "fsn")},
     }
+
+
+def main_ipv4_local() -> str | None:
+    """IPv4 principal de ESTA base (MAIN_IPV4 de /etc/default/base-nat)."""
+    v = os.environ.get("MAIN_IPV4")
+    if not v:
+        try:
+            with open(os.environ.get("BASE_NAT_DEFAULTS", "/etc/default/base-nat")) as fh:
+                for linea in fh:
+                    linea = linea.strip()
+                    if linea.startswith("MAIN_IPV4="):
+                        v = linea.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError:
+            v = None
+    import ipaddress
+    try:
+        return str(ipaddress.IPv4Address(str(v or "").strip()))
+    except ValueError:
+        return None
+
+
+def esperado_ded(ded_cfg: dict, region: str, main: str | None) -> str | None:
+    """Que debe ver una VM de `region` cuya salida pasa por la base `main`:
+    "propia" si el bloque de su region esta enrutado a esta base, "del_par" si
+    solo lo esta el de la otra region (reserva cruzada), None si ninguno (sale
+    por su par compartido, legitimamente)."""
+    r = REGION_POOL.get(region, "")
+    otra = "fsn" if r == "hel" else "hel"
+    act = ded_cfg.get("activos") or {}
+    if main and act.get(r) == main:
+        return "propia"
+    if main and act.get(otra) == main:
+        return "del_par"
+    return None
+
+
+def estado_ded(slot, server_id: str, vmid: int, espejo, main: str | None, esperado: str | None) -> str | None:
+    """Si una VM con espejo debe juzgarse como dedicada: "activa", "activandose"
+    (ranura assigned pero ESTA base, que es duena, aun no acuso aplicar este
+    binding) o None (el ledger no la respalda: liberacion, otro servidor u
+    otro vmid -> se juzga como una VM sin dedicada). El `bindingId` del espejo
+    (para el panel) no se mira: manda el de la ranura."""
+    if not isinstance(slot, dict) or not isinstance(espejo, dict):
+        return None
+    if (slot.get("state") != "assigned" or slot.get("serverId") != server_id
+            or slot.get("orderId") != espejo.get("orderId") or slot.get("hel") != espejo.get("hel")
+            or slot.get("fsn") != espejo.get("fsn")):
+        return None
+    try:
+        if int(slot.get("vmid")) != int(vmid):
+            return None
+    except (TypeError, ValueError):
+        return None
+    if esperado is not None and main:
+        applied = slot.get("applied") if isinstance(slot.get("applied"), dict) else {}
+        if not slot.get("bindingId") or applied.get(main.replace(".", "-")) != slot.get("bindingId"):
+            return "activandose"
+    return "activa"
+
+
+def activacion_vencida(slot, now, max_s: int = None) -> bool:
+    """«Activandose» mas de `max_s` segundos desde `boundAt` (o sin `boundAt`
+    legible: una ranura sin fecha no puede esperar para siempre)."""
+    max_s = DED_ACTIVANDOSE_MAX_S if max_s is None else max_s
+    t = (slot or {}).get("boundAt") or (slot or {}).get("assignedAt")
+    if t is None or not hasattr(t, "timestamp"):
+        return True
+    try:
+        return (now.timestamp() - t.timestamp()) > max_s
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+def junta_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE):
+    """Como `fusiona_afectadas`, pero devuelve (lista, observadas, truncada):
+    `observadas` = VMs distintas vistas ANTES de cortar y `truncada` = hubo mas
+    que `tope` (las de mas alla del tope no quedan en la lista y no se remiden
+    por su vmid; ver `pendientes_de_cierre`)."""
+    out, vistos = [], set()
+    for x in list(viejas or []) + list(nuevas or []):
+        try:
+            v = int((x or {}).get("vmid"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if v in vistos:
+            continue
+        vistos.add(v)
+        out.append(x)
+    return out[:tope], len(out), len(out) > tope
+
+
+def fusiona_afectadas(viejas, nuevas, tope: int = AFECTADAS_TOPE) -> list:
+    """Lista de VMs de una incidencia de IP abierta + las afectadas NUEVAS de
+    esta pasada (por vmid, sin duplicar; las de siempre primero). Todas se
+    remiden hasta cerrarla: una B detectada con la incidencia de A abierta ya
+    no se pierde (Codex r2 #10 resto)."""
+    return junta_afectadas(viejas, nuevas, tope)[0]
+
+
+def actualiza_existente(d: dict, payload: dict, now, ts, open_h: float, alert_h: float):
+    """Dedupe de `presenta` sobre un doc que ya existe. Devuelve None si hay
+    que recrearlo (y re-disparar el correo) o el dict de update si basta con
+    actualizarlo (sin correo nuevo).
+    - Una incidencia RESUELTA que reaparece dentro de la ventana anti-spam se
+      REABRE (resolvedAt=None, state=open, reopenedAt, reopenCount+1) y se le
+      fusionan las VMs afectadas nuevas; el correo sigue sujeto a alertedAt<24 h.
+    - `afectadasTruncadas`/`afectadasObservadas`: se superó AFECTADAS_TOPE; el
+      cierre exige entonces PASADAS_LIMPIAS_CIERRE pasadas consecutivas sin
+      fallos (`pasadasLimpias`, que este fallo pone a 0; ver cierre_ip)."""
+    created, alerted = d.get("createdAt"), d.get("alertedAt")
+    resuelto = bool(d.get("resolvedAt"))
+    fresco = (not resuelto and created and now - created < timedelta(hours=open_h))
+    avisado = alerted and now - alerted < timedelta(hours=alert_h)
+    if not (fresco or avisado):
+        return None
+    upd = {"lastSeenAt": ts}
+    if resuelto:
+        upd.update(state="open", resolvedAt=None, resolvedBy=None, resolution=None,
+                   reopenedAt=ts, reopenCount=int(d.get("reopenCount") or 0) + 1)
+    if "vmsFuera" in payload:
+        # Reabierta: las nuevas primero, para que el tope no las deje fuera.
+        a, b = ((payload["vmsFuera"], d.get("vmsFuera")) if resuelto
+                else (d.get("vmsFuera"), payload["vmsFuera"]))
+        junta, observadas, trunc = junta_afectadas(a, b)
+        observadas = max(observadas, int(d.get("afectadasObservadas") or 0),
+                         int(payload.get("afectadasObservadas") or 0))
+        trunc = trunc or bool(d.get("afectadasTruncadas")) or bool(payload.get("afectadasTruncadas"))
+        if resuelto or junta != (d.get("vmsFuera") or []):
+            upd["vmsFuera"] = junta
+        if trunc:
+            upd["afectadasTruncadas"] = True
+            upd["afectadasObservadas"] = observadas
+            upd["pasadasLimpias"] = 0          # un fallo en la region reinicia la cuenta
+    return upd
+
+
+def renueva_payload(d: dict, payload: dict) -> dict:
+    """Payload con el que se RECREA (para re-disparar el aviso) una incidencia
+    que sigue ABIERTA pero cuyo aviso tiene mas de DEDUPE_ALERT_H. Conserva su
+    historial (Codex r4 #7a): afectadas registradas + las nuevas, la marca de
+    truncamiento y las observadas, y la cuenta de pasadas limpias vuelve a 0
+    (esta pasada ha visto un fallo). Antes se recreaba solo con las afectadas
+    de la pasada actual: una incidencia truncada que ahora cupiera en el tope
+    perdia la marca y podia cerrarse tras una sola pasada. Una incidencia ya
+    RESUELTA fuera de la ventana es nueva: payload tal cual."""
+    if d.get("resolvedAt") or "vmsFuera" not in payload:
+        return payload
+    junta, observadas, trunc = junta_afectadas(d.get("vmsFuera"), payload["vmsFuera"])
+    out = dict(payload, vmsFuera=junta)
+    trunc = trunc or bool(d.get("afectadasTruncadas")) or bool(payload.get("afectadasTruncadas"))
+    if trunc:
+        out["afectadasTruncadas"] = True
+        out["afectadasObservadas"] = max(observadas, int(d.get("afectadasObservadas") or 0),
+                                         int(payload.get("afectadasObservadas") or 0))
+        out["pasadasLimpias"] = 0
+    out["abiertaDesde"] = d.get("abiertaDesde") or d.get("createdAt")
+    out["renovaciones"] = int(d.get("renovaciones") or 0) + 1
+    if d.get("reopenCount"):
+        out["reopenCount"] = d.get("reopenCount")
+    return out
+
+
+# Renovacion del aviso a prueba de cortes (Codex r5 #4b): el doc de una
+# incidencia se BORRA y se vuelve a CREAR (el aviso es un trigger de
+# creacion). Antes de borrar, el payload renovado (con su historial) se
+# guarda aqui; si el `set` falla despues del `delete`, la pasada siguiente lo
+# encuentra y recrea la incidencia CON el historial. Se borra tras el `set`.
+RENOV_DIR = Path(os.environ.get("EGRESS_RENOV_DIR", "/var/lib/base-nat/egresscheck-renov"))
+# No expiry (Codex r7 #6): a copy is only removed once its doc EXISTS (created
+# here or by someone else). Discarding it by age before checking would lose
+# the history and the VMs pending re-measurement after a long outage.
+
+
+def _json_default(o):
+    return o.isoformat() if hasattr(o, "isoformat") else str(o)
+
+
+def guarda_renovacion(doc_id: str, payload: dict) -> bool:
+    """Escribe (atomico: tmp + rename) el payload renovado ANTES del delete.
+    False si no se pudo: entonces NO se renueva en esta pasada."""
+    try:
+        RENOV_DIR.mkdir(parents=True, exist_ok=True)
+        dst = RENOV_DIR / f"{doc_id}.json"
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, default=_json_default))
+        os.replace(tmp, dst)
+        return True
+    except OSError as e:
+        log(f"{doc_id}: no pude guardar la renovacion ({e}); no renuevo en esta pasada")
+        return False
+
+
+def lee_renovacion(doc_id: str):
+    """Payload de una renovacion que no llego a crear el doc, o None. Nunca
+    borra nada: la copia solo se quita cuando el doc existe (Codex r7 #6)."""
+    p = RENOV_DIR / f"{doc_id}.json"
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def borra_renovacion(doc_id: str) -> None:
+    try:
+        (RENOV_DIR / f"{doc_id}.json").unlink()
+    except OSError:
+        pass
+
+
+def recupera_renovaciones(coll, ts, hostname: str, region: str, dry: bool = False) -> list:
+    """Al EMPEZAR cada pasada (Codex r6 #8): toda renovacion guardada que no
+    llego a crear su doc (el `set` fallo tras el `delete`) se recrea YA, con su
+    historial, aunque la averia no vuelva a presentarse. Si el doc existe, la
+    copia sobra y se borra. Sin caducidad: primero se recrea, despues se
+    borra la copia (Codex r7 #6). Asi sus VMs vuelven a la lista de re-medida en ESTA
+    pasada (se lee la incidencia despues). Devuelve los doc_id recreados.
+    Nunca lanza: un fallo deja la copia para la pasada siguiente."""
+    hechos = []
+    try:
+        ficheros = sorted(RENOV_DIR.glob("*.json"))
+    except OSError:
+        return hechos
+    for f in ficheros:
+        doc_id = f.stem
+        previa = lee_renovacion(doc_id)
+        if previa is None:
+            continue
+        try:
+            ref = coll.document(doc_id)
+            if ref.get().exists:
+                borra_renovacion(doc_id)
+                continue
+            if dry:
+                log(f"{doc_id}: renovacion pendiente sin crear (dryRun: no la recreo)")
+                continue
+            ref.set(dict(previa, state="open", reportedBy=hostname,
+                         region=previa.get("region") or region,
+                         createdAt=ts, lastSeenAt=ts, resolvedAt=None))
+            borra_renovacion(doc_id)
+            hechos.append(doc_id)
+            log(f"{doc_id}: renovacion anterior sin crear: RECREADA al empezar la pasada")
+        except Exception as e:  # pylint: disable=broad-except
+            log(f"{doc_id}: no pude recuperar la renovacion ({e!r}); queda para la siguiente pasada")
+    return hechos
+
+
+def presenta_incidencia(coll, doc_id: str, payload: dict, now, ts, hostname: str, region: str):
+    """Presenta (dedupe, reabre, renueva o crea) una incidencia de
+    egress_distress. `ts` = firestore.SERVER_TIMESTAMP."""
+    ref = coll.document(doc_id)
+    snap = ref.get()
+    if snap.exists:
+        d = snap.to_dict() or {}
+        upd = actualiza_existente(d, payload, now, ts,
+                                  DEDUPE_OPEN_H, DEDUPE_ALERT_H)
+        if upd is not None:
+            if d.get("resolvedAt"):
+                log(f"{doc_id}: incidencia resuelta que reaparece: REABIERTA")
+            elif "vmsFuera" in upd:
+                log(f"{doc_id}: afectadas nuevas añadidas a la incidencia abierta")
+            ref.update(upd)
+            log(f"ya en curso: {doc_id}")
+            return
+        # recrear para re-disparar el trigger, CON su historial si sigue
+        # abierta (Codex r4 #7a). El payload renovado se guarda ANTES de
+        # borrar (r5 #4b): si el `set` falla, la pasada siguiente lo recupera.
+        payload = renueva_payload(d, payload)
+        if not guarda_renovacion(doc_id, payload):
+            ref.update({"lastSeenAt": ts})
+            return
+        ref.delete()
+    else:
+        previa = lee_renovacion(doc_id)
+        if previa is not None:
+            log(f"{doc_id}: renovacion anterior sin crear: la recreo con su historial")
+            payload = dict(renueva_payload(previa, payload),
+                           renovaciones=previa.get("renovaciones") or 1)
+    ref.set(dict(payload,
+                 state="open", reportedBy=hostname, region=region,
+                 createdAt=ts,
+                 lastSeenAt=ts, resolvedAt=None))
+    borra_renovacion(doc_id)
+    log(f"presentado: {doc_id}")
+
+
+def elige_vms(vms: list, por_nodo: int, hora_epoch: int) -> list:
+    """Muestreo rotatorio por nodo: cada hora avanza `por_nodo` posiciones, asi
+    que en ceil(len/por_nodo) horas se mide TODO el nodo, y el giro sigue de un
+    dia a otro (antes `hora del dia % len`: con 60 VMs y 2/nodo solo se veian
+    las posiciones 0-24, siempre las mismas; Codex r2 #10)."""
+    vms = sorted(vms)
+    if not vms:
+        return []
+    n = min(max(por_nodo, 1), len(vms))
+    off = (hora_epoch * n) % len(vms)
+    return [vms[(off + i) % len(vms)] for i in range(n)]
+
+
+def pendientes_de_cierre(afectadas, candidatas, correctas) -> set:
+    """VMs de una incidencia de IP que impiden cerrarla: las afectadas que
+    siguen siendo candidatas (encendidas en esta region) y que esta pasada NO
+    ha medido correctas. Medir bien a OTRAS VMs no cierra la de A."""
+    return (set(afectadas) & set(candidatas)) - set(correctas)
+
+
+# Incidencia de IP con la lista de afectadas TRUNCADA (mas de AFECTADAS_TOPE):
+# las de mas alla del tope no se conocen y NO se sondea la region entera (seria
+# un barrido masivo en invitados de clientes, que el operador no quiere). Se
+# cierra solo tras K pasadas CONSECUTIVAS sin ningun fallo en la region con la
+# cobertura normal: muestreo rotatorio por nodo + re-medida de las afectadas
+# registradas (hasta 100). Es evidencia ESTADISTICA, no exhaustiva: con la
+# rotacion, K pasadas limpias miran K muestras distintas de cada nodo.
+PASADAS_LIMPIAS_CIERRE = int(os.environ.get("EGRESS_PASADAS_LIMPIAS_CIERRE") or 3)
+
+
+def cierre_ip(afectadas, candidatas, correctas, truncada: bool, limpias_previas: int,
+              k: int = PASADAS_LIMPIAS_CIERRE):
+    """(cerrar, pendientes, limpias) para una pasada SIN ningun fallo en la
+    region. Sin truncar: cierra si las afectadas registradas que siguen
+    encendidas se han remedido bien (como siempre). Truncada: ademas cuenta
+    esta pasada limpia y cierra al llegar a `k` consecutivas. Un fallo en la
+    region (actualiza_existente) o una registrada encendida sin remedir bien
+    (aqui: pendientes) ponen el contador a 0."""
+    pend = pendientes_de_cierre(afectadas, candidatas, correctas)
+    if pend:
+        # Una pasada que no ha remedido bien a TODAS las registradas no es
+        # limpia con la cobertura exigida: reinicia la secuencia (Codex r4 #7b).
+        return False, pend, 0
+    if not truncada:
+        return True, set(), int(limpias_previas or 0)
+    limpias = int(limpias_previas or 0) + 1
+    return limpias >= k, set(), limpias
+
+
+def decide_incidencia_ip(d: dict, hubo_fuera: bool, hubo_medidas: bool,
+                         candidatas, correctas):
+    """(update del doc o None, nota) para una incidencia `egress_ip` abierta
+    tras una pasada. `update` con `resolution` = cerrarla.
+    - Un fallo en la region (hubo_fuera): nada aqui (actualiza_existente ya
+      puso pasadasLimpias=0).
+    - Ninguna medicion: sin cobertura, NO cuenta como limpia y reinicia la
+      secuencia (Codex r5 #4a; antes el `continue` iba antes del reinicio).
+    - Registradas encendidas sin remedir bien: sigue abierta y reinicia.
+    - Truncada: cuenta la pasada limpia y cierra a las 3 consecutivas.
+    - Sin truncar y todo remedido: cierra."""
+    limpias_previas = int(d.get("pasadasLimpias") or 0)
+    if hubo_fuera:
+        return None, None
+    if not hubo_medidas:
+        if limpias_previas:
+            return {"pasadasLimpias": 0}, "pasada sin mediciones; secuencia de pasadas limpias reiniciada"
+        return None, None
+    afect = set()
+    for x in d.get("vmsFuera") or []:
+        try:
+            afect.add(int((x or {}).get("vmid")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    cerrar, pend, limpias = cierre_ip(afect, candidatas, correctas,
+                                      bool(d.get("afectadasTruncadas")), limpias_previas)
+    if pend:
+        nota = (f"sigue abierta: faltan medidas correctas de {sorted(pend)[:10]}"
+                + (" (secuencia de pasadas limpias reiniciada)" if d.get("afectadasTruncadas") else ""))
+        return ({"pasadasLimpias": 0} if limpias_previas else None), nota
+    if not cerrar:
+        return ({"pasadasLimpias": limpias},
+                f"(afectadas truncadas) pasada limpia {limpias}/{PASADAS_LIMPIAS_CIERRE}; sigue abierta")
+    return {"resolution": "recovered"}, "resuelto"
 
 
 def bloques_dedicados(raw) -> list:
@@ -612,10 +1009,23 @@ def veredicto_ip_ded(vista, ded: dict, par: dict, region: str) -> str:
     return "ajena"
 
 
-def alerta_ded(v: str, ded_cfg: dict, pools: dict | None, region: str = "") -> bool:
-    """Alerta para una VM CON dedicada medida desde la base de `region`."""
+def alerta_ded(v: str, ded_cfg: dict, pools: dict | None, region: str = "",
+               main: str | None = None) -> bool:
+    """Alerta para una VM CON dedicada activa medida desde la base `main` de
+    `region`. Con `main`, decide por enrutado real (esperado_ded): si algun
+    bloque dedicado pasa por esta base, salir por el par compartido o por la
+    general es un fallo (incluida la reserva cruzada); si ninguno pasa, el par
+    compartido es la salida legitima. Sin `main` (no se pudo leer), la regla
+    antigua por region."""
     if v == "ajena":
         return True
+    if main:
+        esp = esperado_ded(ded_cfg, region, main)
+        if v in ("propia", "del_par"):
+            return False
+        if esp is not None:
+            return v in ("compartida", "general")
+        return v == "general" and bool(pools and pools["concedidos"])
     concedida = bool((ded_cfg.get("concedidos") or {}).get(REGION_POOL.get(region, "")))
     if v == "compartida":
         return concedida
@@ -714,6 +1124,8 @@ def main() -> int:
     pools = None
     ded_cfg = None
     bloques_ded = []
+    main_ip = main_ipv4_local()
+    ranuras = {}
     if cfg.get("verificarIpSalida", True) is not False:
         snap_pools = db.collection("config").document("egressPools").get()
         pools = pools_activos(snap_pools.to_dict() if snap_pools.exists else None)
@@ -721,13 +1133,24 @@ def main() -> int:
         ded_raw = snap_ded.to_dict() if snap_ded.exists else None
         ded_cfg = dedicada_activa(ded_raw)
         bloques_ded = bloques_dedicados(ded_raw)
+        if ded_cfg:
+            # Ledger (<=126 ranuras por par de /25): solo se juzga como dedicada
+            # lo que el ledger respalda, igual que hacen las bases.
+            for s_snap in db.collection("egressDedicatedSlots").stream():
+                sd = s_snap.to_dict() or {}
+                if sd.get("state") == "assigned" and sd.get("serverId"):
+                    ranuras[str(sd["serverId"])] = sd
+            if not main_ip:
+                log("dedicada: MAIN_IPV4 de esta base ilegible; se juzga por region (regla antigua)")
     pares = {}
     dedicadas = {}
+    activandose = {}
+    vencidas = []
     pares_todos = {}
     por_nodo_cands = {}
     for snap in q.select(["proxmoxId", "nodeId", "maintenance",
                           "provisioningStatus", "reinstalling", "egressIpv4",
-                          "egressDedicatedIpv4"]).stream():
+                          "egressDedicatedIpv4", "deletionStatus"]).stream():
         d = snap.to_dict() or {}
         nid = d.get("nodeId")
         if nid not in nodos or d.get("maintenance") or d.get("reinstalling") is True:
@@ -748,8 +1171,18 @@ def main() -> int:
             pares_todos[vmid_c] = {"hel": par.get("hel"), "fsn": par.get("fsn")}
         ded = d.get("egressDedicatedIpv4")
         if ded_cfg and isinstance(ded, dict) and ded.get("hel") and ded.get("fsn") \
+                and not d.get("deletionStatus") \
                 and (ded_cfg["fleet"] or vmid_c in ded_cfg["canary"]):
-            dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
+            est = estado_ded(ranuras.get(snap.id), snap.id, vmid_c, ded, main_ip,
+                             esperado_ded(ded_cfg, region, main_ip))
+            if est == "activa":
+                dedicadas[vmid_c] = {"hel": ded["hel"], "fsn": ded["fsn"]}
+            elif est == "activandose":
+                activandose[vmid_c] = {ded["hel"], ded["fsn"]}
+                if activacion_vencida(ranuras.get(snap.id), datetime.now(timezone.utc)):
+                    vencidas.append({"vmid": vmid_c, "nodeId": nid, "vista": None,
+                                     "veredicto": f"dedicada:activandose>{DED_ACTIVANDOSE_MAX_S // 60}min",
+                                     "dedHel": ded["hel"], "dedFsn": ded["fsn"]})
 
     # --- muestreo rotatorio -------------------------------------------------
     # Determinista dentro de la pasada (mismo nodo -> mismo orden) pero girando
@@ -759,14 +1192,33 @@ def main() -> int:
     # EGRESS_HORA fija el giro para poder reproducir un muestreo concreto
     # (probar que la sonda SALTA exige elegir a dedo que VMs se miran). En
     # produccion no se define y manda el reloj.
-    hora = int(os.environ.get("EGRESS_HORA") or datetime.now(timezone.utc).hour)
+    # EGRESS_HORA = horas desde epoch (reproducir un muestreo concreto).
+    hora = int(os.environ.get("EGRESS_HORA") or (time.time() // 3600))
+    # VMs de una incidencia de IP abierta: se remiden SIEMPRE, porque solo una
+    # medida nueva y correcta de ELLAS cierra la incidencia (Codex r2 #10).
+    afectadas_ip = set()
+    # antes de leer la incidencia: si una renovacion quedo a medias, se recrea
+    # ahora, y sus VMs entran en la re-medida de esta misma pasada
+    recupera_renovaciones(db.collection("egress_distress"), firestore.SERVER_TIMESTAMP,
+                          hostname, region, dry)
+    try:
+        abierta = db.collection("egress_distress").document(f"EGRESSIP-{region}").get()
+        ad = abierta.to_dict() if abierta.exists else None
+        if ad and not ad.get("resolvedAt"):
+            for x in ad.get("vmsFuera") or []:
+                try:
+                    afectadas_ip.add(int((x or {}).get("vmid")))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+    except Exception as e:  # pylint: disable=broad-except
+        log(f"no pude leer la incidencia de IP abierta: {e!r}")
     trabajos = []
     for nid, vms in por_nodo_cands.items():
         vms.sort()
         if not vms:
             continue
-        off = hora % len(vms)
-        elegidas = [vms[(off + i) % len(vms)] for i in range(min(por_nodo, len(vms)))]
+        elegidas = elige_vms(vms, por_nodo, hora)
+        elegidas += [v for v in vms if v in afectadas_ip and v not in elegidas]
         # Los canarios de los pools se miran SIEMPRE: son pocos y son justo
         # los que dicen si el cambio de IP de salida funciona.
         if pools and not pools["fleet"]:
@@ -893,26 +1345,10 @@ def main() -> int:
 
     def presenta(doc_id: str, payload: dict):
         if dry:
-            log(f"DRY-RUN presentaria: {doc_id} {json.dumps(payload)[:200]}")
+            log(f"DRY-RUN presentaria: {doc_id} {json.dumps(payload, default=str)[:200]}")
             return
-        ref = coll.document(doc_id)
-        snap = ref.get()
-        if snap.exists:
-            d = snap.to_dict() or {}
-            created, alerted = d.get("createdAt"), d.get("alertedAt")
-            fresco = (not d.get("resolvedAt") and created
-                      and now - created < timedelta(hours=DEDUPE_OPEN_H))
-            avisado = alerted and now - alerted < timedelta(hours=DEDUPE_ALERT_H)
-            if fresco or avisado:
-                ref.update({"lastSeenAt": firestore.SERVER_TIMESTAMP})
-                log(f"ya en curso: {doc_id}")
-                return
-            ref.delete()  # recrear para re-disparar el trigger
-        ref.set(dict(payload,
-                     state="open", reportedBy=hostname, region=region,
-                     createdAt=firestore.SERVER_TIMESTAMP,
-                     lastSeenAt=firestore.SERVER_TIMESTAMP, resolvedAt=None))
-        log(f"presentado: {doc_id}")
+        presenta_incidencia(coll, doc_id, payload, now, firestore.SERVER_TIMESTAMP,
+                            hostname, region)
 
     if culpables and pct > GLOBAL_PCT:
         # Averia ancha: un solo doc. Presentar 227 seria enterrar la señal.
@@ -950,13 +1386,15 @@ def main() -> int:
             par = pares_todos.get(vmid) or {}
             v = veredicto_ip_ded(ips_vistas[vmid], dpar, par, region)
             cuenta_ded[v] += 1
-            if alerta_ded(v, ded_cfg, pools, region):
+            if alerta_ded(v, ded_cfg, pools, region, main_ip):
                 ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": ips_vistas[vmid],
                                  "veredicto": f"dedicada:{v}", "hel": par.get("hel"),
                                  "fsn": par.get("fsn"), "dedHel": dpar["hel"], "dedFsn": dpar["fsn"]})
         for vmid, par in pares.items():
             if vmid not in ips_vistas or vmid in dedicadas:
                 continue
+            if ips_vistas[vmid] in activandose.get(vmid, ()):
+                continue        # su propia dedicada, aplicada antes del acuse: no es fallo
             v = veredicto_ip(ips_vistas[vmid], par, region, pools)
             cuenta[v] += 1
             if v == "ajena" or (v == "general" and pools["concedidos"]):
@@ -967,6 +1405,8 @@ def main() -> int:
         for vmid, vista in ips_vistas.items():
             if vmid in dedicadas or vmid in pares or not en_bloques(vista, bloques_ded):
                 continue
+            if vista in activandose.get(vmid, ()):
+                continue
             cuenta_ded["ajena"] += 1
             par = pares_todos.get(vmid) or {}
             ip_fuera.append({"vmid": vmid, "nodeId": nodo_de.get(vmid), "vista": vista,
@@ -974,9 +1414,19 @@ def main() -> int:
         ip_medidas = (sum(cuenta[k] for k in ("propia", "del_par", "general", "ajena"))
                       + sum(v for k, v in cuenta_ded.items() if k != "sin_dato"))
         log(f"ip de salida: {cuenta} dedicada: {cuenta_ded} (medidas: {ip_medidas})")
+        if activandose:
+            log(f"dedicada: {len(activandose)} VM(s) activandose (esta base aun no acuso el "
+                f"binding), sin juzgar: {sorted(activandose)[:10]}")
+        if vencidas:
+            log(f"dedicada: {len(vencidas)} VM(s) activandose desde hace mas de "
+                f"{DED_ACTIVANDOSE_MAX_S // 60} min: AVERIA {[x['vmid'] for x in vencidas][:10]}")
+            ip_fuera += vencidas
         if ip_fuera:
             presenta(f"EGRESSIP-{region}", {
-                "kind": "egress_ip", "vmsFuera": ip_fuera[:30], "vmsConPool": ip_medidas,
+                "kind": "egress_ip", "vmsFuera": junta_afectadas(ip_fuera, [])[0], "vmsConPool": ip_medidas,
+                **({"afectadasTruncadas": True,
+                    "afectadasObservadas": junta_afectadas(ip_fuera, [])[1]}
+                   if junta_afectadas(ip_fuera, [])[2] else {}),
                 "correctas": cuenta["propia"] + cuenta_ded["propia"],
                 "delPar": cuenta["del_par"] + cuenta_ded["del_par"],
             })
@@ -995,16 +1445,22 @@ def main() -> int:
                 continue  # el doc es de la otra base; no tengo datos frescos
             nid = d.get("nodeId") or snap.id
             if d.get("kind") == "egress_ip":
-                # Solo lo cierra una pasada que SI midio VMs con pool y no vio
-                # ninguna fuera de su par.
-                if ip_fuera or not ip_medidas:
-                    continue
-                snap.reference.update({
-                    "resolvedAt": firestore.SERVER_TIMESTAMP,
-                    "resolvedBy": hostname, "resolution": "recovered",
-                })
-                resueltos += 1
-                log(f"resuelto: {snap.id}")
+                # Solo lo cierra una pasada que SI midio VMs con pool, no vio
+                # ninguna fuera de su par y REMIDIO bien a cada VM afectada que
+                # sigue encendida en esta region.
+                candidatas = {v for vs in por_nodo_cands.values() for v in vs}
+                malas = {x["vmid"] for x in ip_fuera}
+                correctas = {v for v, ip in ips_vistas.items() if ip and v not in malas}
+                upd, nota = decide_incidencia_ip(d, bool(ip_fuera), bool(ip_medidas),
+                                                 candidatas, correctas)
+                if upd:
+                    if upd.get("resolution"):
+                        upd = dict(upd, resolvedAt=firestore.SERVER_TIMESTAMP,
+                                   resolvedBy=hostname)
+                        resueltos += 1
+                    snap.reference.update(upd)
+                if nota:
+                    log(f"{snap.id}: {nota}")
                 continue
             if nid in culpables or (d.get("kind") == "egress_region" and culpables):
                 continue

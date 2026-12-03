@@ -286,8 +286,11 @@ def state_lock():
     """
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o644)
+    t0 = time.monotonic()
+    t1 = t0
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        t1 = time.monotonic()
         yield
     finally:
         try:
@@ -295,6 +298,12 @@ def state_lock():
         except OSError:
             pass
         os.close(fd)
+        # Medida para la revision Codex r2 #14: cuanto espera y cuanto retiene
+        # cada pasada el lock que comparten DNAT, migraciones y salida.
+        espera, retenido = t1 - t0, time.monotonic() - t1
+        (logger.info if espera > 1 or retenido > 1 else logger.debug)(
+            "state_lock: espera %.2fs, retenido %.2fs (%s)", espera, retenido,
+            " ".join(sys.argv[1:3]) or "-")
 
 
 def read_state() -> dict:
@@ -425,16 +434,45 @@ def _ded_ledger_all() -> dict[str, dict] | None:
         return None
 
 
+# Desde el rediseño del 02/12 no hay traspaso directo: todo cambio de
+# instancia es una liberacion completa (`releasing`) y despues una asignacion
+# nueva. Un estado desconocido nunca se confirma.
+DED_RETIRING_STATES = ("releasing",)
+
+
 def _ded_ledger_releasing() -> dict[str, dict] | None:
-    """Solo las ranuras `releasing` (para los acks), o None si no se pudo leer."""
+    """Consulta pequeña: las ranuras que esperan acks de retirada
+    (`releasing`) MAS las que todavia llevan `applied.<esta base>` (Codex r6
+    #6): si el ultimo elemento dedicado salio en una pasada con lectura
+    incompleta, el acuse de esa `assigned` quedo afirmativo con el mapa vacio,
+    y las pasadas buenas siguientes (estado sin dedicada, mapas vacios) solo
+    miraban `releasing`. Asi la primera pasada buena lo retira. None si
+    cualquiera de las dos consultas falla (sin acks ni acuses en esa pasada)."""
     try:
         coll = firestore.client().collection("egressDedicatedSlots")
-        q = (coll.where(filter=FieldFilter("state", "==", "releasing")) if FIELD_FILTER_AVAILABLE
-             else coll.where("state", "==", "releasing"))
-        return {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+        estados = list(DED_RETIRING_STATES)
+        q = (coll.where(filter=FieldFilter("state", "in", estados)) if FIELD_FILTER_AVAILABLE
+             else coll.where("state", "in", estados))
+        out = {snap.id: (snap.to_dict() or {}) for snap in q.stream()}
+        key = _ded_main_key()
+        if key:
+            campo = _ack_field_path(key, "applied")
+            q2 = (coll.where(filter=FieldFilter(campo, ">", "")) if FIELD_FILTER_AVAILABLE
+                  else coll.where(campo, ">", ""))
+            for snap in q2.stream():
+                out.setdefault(snap.id, snap.to_dict() or {})
+        return out
     except Exception as e:  # pylint: disable=broad-except
         logger.warning("dedicada: no pude leer las liberaciones pendientes: %s", e)
         return None
+
+
+def _ded_main_key() -> str:
+    """Clave de esta base en applied/baseAck (`1-2-3-4`), o "" si MAIN_IPV4 no es valida."""
+    try:
+        return str(ipaddress.IPv4Address(MAIN_IPV4)).replace(".", "-")
+    except ValueError:
+        return ""
 
 
 def _ded_validated(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
@@ -459,6 +497,54 @@ def _ded_claims(docs) -> dict[int, int]:
         except Exception as e:  # pylint: disable=broad-except
             logger.error("dedicada: no pude contar dueños de un doc: %r", e)
     return claims
+
+
+DUENO_AMBIGUO = object()
+# Campos que lee _owner_pick (y _ded_live): toda consulta con `select` que
+# elija dueño tiene que proyectarlos (Codex r5 #1).
+OWNER_FIELDS = ("proxmoxId", "deletionStatus", "ipv6")
+
+
+def _vmid_of(doc: dict):
+    """proxmoxId como entero en [0, VMID_MAX], o None."""
+    try:
+        v = int(doc.get("proxmoxId"))
+    except (TypeError, ValueError):
+        return None
+    return v if 0 <= v <= VMID_MAX else None
+
+
+def _owner_pick(snaps):
+    """LA regla de dueño de un vmid, comun al sync individual, al completo
+    (arranque) y a `sync egress` (Codex r4 #4). `snaps` son los docs de
+    servidor que reclaman ESE vmid.
+
+    - un solo doc VIVO -> ese (aunque aun no tenga IPv6: el vmid es suyo y
+      la red de un doc en borrado no se le hereda);
+    - dos o mas vivos -> DUENO_AMBIGUO (el que llama conserva lo que habia y
+      no publica dedicada);
+    - ninguno vivo -> el doc en borrado con IPv6 de menor id (determinista,
+      sin dedicada: `_ded_pair` ignora los docs en borrado), o None.
+    """
+    vivos = [x for x in snaps if _ded_live(x.to_dict() or {})]
+    if len(vivos) > 1:
+        return DUENO_AMBIGUO
+    if vivos:
+        return vivos[0]
+    for x in sorted(snaps, key=lambda x: x.id):
+        if (x.to_dict() or {}).get("ipv6"):
+            return x
+    return None
+
+
+def _owners_by_vmid(docs):
+    """{vmid: snap | DUENO_AMBIGUO} con _owner_pick sobre TODOS los docs."""
+    grupos: dict[int, list] = {}
+    for x in docs:
+        v = _vmid_of(x.to_dict() or {})
+        if v is not None:
+            grupos.setdefault(v, []).append(x)
+    return {v: _owner_pick(g) for v, g in grupos.items()}
 
 
 def _ded_validated_raw(doc_id: str, doc: dict, claims: int, ledger) -> tuple[str, str]:
@@ -745,23 +831,25 @@ def firestore_list_configured_servers() -> dict[int, dict]:
     claims = _ded_claims(docs)
     con_espejo = any(isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs)
     ledger = _ded_ledger_all() if con_espejo else {}
-    for doc in docs:
+    # Un dueño por vmid con la MISMA regla que `sync <vmid>` y `sync egress`
+    # (Codex r4 #4): antes ganaba el ultimo doc enumerado, tambien uno en
+    # borrado frente al vivo.
+    previo = None
+    for vmid, doc in sorted(_owners_by_vmid(docs).items()):
+        if doc is DUENO_AMBIGUO:
+            if previo is None:
+                previo = desired_from_state()
+            ent = previo.get(vmid)
+            logger.warning("vmid %s reclamado por varios docs vivos: conservo su entrada "
+                           "anterior%s, sin dedicada", vmid, "" if ent else " (no habia)")
+            if ent:
+                out[vmid] = dict(ent, egressDedHel="", egressDedFsn="")
+            continue
+        if doc is None:
+            continue
         d = doc.to_dict() or {}
-        pid = d.get("proxmoxId")
         ipv6 = d.get("ipv6")
-        if pid is None or not ipv6:
-            continue
-        try:
-            vmid = int(pid)
-        except (TypeError, ValueError):
-            continue
-        if vmid < 0 or vmid > VMID_MAX:
-            logger.warning(
-                "Skip server %s: proxmoxId %s outside range [0,%s]",
-                doc.id,
-                vmid,
-                VMID_MAX,
-            )
+        if not ipv6:
             continue
         s = str(ipv6).strip()
         try:
@@ -789,20 +877,58 @@ def firestore_list_configured_servers() -> dict[int, dict]:
     return out
 
 
+# `sync <vmid>` que conservo la red de la VM pero NO pudo aplicar lo pedido
+# porque no supo leer el doc del servidor (LecturaIncompleta): ni exito ni
+# error permanente. El que llama (Cloud Function del firewall) lo trata como
+# fallo reintentable y nunca confirma el cambio al cliente (Codex r4 #1).
+# 75 = EX_TEMPFAIL de sysexits.h.
+EXIT_PENDIENTE = 75
+SYNC_PENDIENTE = "pendiente"
+
+
+class LecturaIncompleta(Exception):
+    """`sync <vmid>`: no se pudo saber con certeza quien es el dueño del vmid
+    (Firebase sin iniciar, una de las dos consultas fallo, o dos docs VIVOS
+    lo reclaman). No es una ausencia: el que llama conserva el ultimo DNAT y
+    pool validos y no publica la dedicada (Codex r3 #3)."""
+
+
 def firestore_server_for_vmid(vmid: int) -> dict | None:
-    """Return {ipv6, rdp, samba} for a single Firestore server, or None."""
+    """{ipv6, rdp, samba, ...} del dueño del vmid, None si su AUSENCIA esta
+    confirmada (la consulta, entero y texto a la vez, correcta y sin dueño
+    con IPv6), o LecturaIncompleta si no se puede saber (Codex r3 #3, r4 #4):
+
+    - el dueño lo elige `_owner_pick`, la misma regla que el sync completo y
+      `sync egress`: el doc VIVO; un doc en borrado nunca gana a uno vivo; si
+      solo quedan docs en borrado, el de menor id con IPv6, sin dedicada;
+    - dos docs vivos con el mismo vmid -> LecturaIncompleta (no hay dueño
+      unico: ni se borra su red ni se publica una dedicada);
+    - un error en la consulta -> LecturaIncompleta, nunca None (el que llama
+      haria `desired.pop(vmid)` y quitaria la red de una VM sin add-on)."""
     if not ensure_firebase():
-        return None
+        raise LecturaIncompleta("Firebase no disponible")
     db = firestore.client()
-    if FIELD_FILTER_AVAILABLE:
-        query = db.collection("servers").where(
-            filter=FieldFilter("proxmoxId", "==", vmid)
-        )
-    else:
-        query = db.collection("servers").where("proxmoxId", "==", vmid)
-    docs = list(query.limit(5).stream())
-    claims = sum(1 for x in docs if _ded_live(x.to_dict() or {}))
-    for doc in docs:
+    # UNA consulta con los dos tipos (`in` [entero, texto]) = una sola
+    # instantanea: con dos consultas, un proxmoxId que cambiara de tipo entre
+    # una y otra no aparecia en ninguna y la ausencia era falsa (Codex r4 #4).
+    # El sync completo acepta los dos tipos (int(pid)); esta via debe ver lo
+    # mismo. Hoy (02/12) todos son enteros.
+    valores = [vmid, str(vmid)]
+    try:
+        coll = db.collection("servers")
+        query = (coll.where(filter=FieldFilter("proxmoxId", "in", valores))
+                 if FIELD_FILTER_AVAILABLE else coll.where("proxmoxId", "in", valores))
+        docs = list(query.limit(10).stream())
+    except Exception as e:  # pylint: disable=broad-except
+        raise LecturaIncompleta(f"consulta del vmid {vmid}: {e}") from e
+    if len(docs) >= 10:
+        raise LecturaIncompleta(f"vmid {vmid}: 10 docs o mas, lectura no exhaustiva")
+    owner = _owner_pick(docs)
+    if owner is DUENO_AMBIGUO:
+        raise LecturaIncompleta(f"vmid {vmid} reclamado por varios docs vivos "
+                                f"{sorted(x.id for x in docs)}")
+    claims = 1 if owner is not None and _ded_live(owner.to_dict() or {}) else 0
+    for doc in [owner] if owner is not None else []:
         d = doc.to_dict() or {}
         ipv6 = d.get("ipv6")
         if not ipv6:
@@ -816,16 +942,11 @@ def firestore_server_for_vmid(vmid: int) -> dict | None:
         egress_hel, egress_fsn = _egress_pair(d)
         ded_hel, ded_fsn = "", ""
         if any(_ded_pair(d)):
-            # Solo con espejo: un vmid legado guardado como texto tambien
-            # cuenta como segundo dueño.
+            # Solo con espejo. Los dueños con el vmid como texto ya estan en
+            # `docs` (consulta de arriba).
             try:
                 if not _ded_maps_exist():
                     raise RuntimeError("estructura dedicada no instalada")
-                if FIELD_FILTER_AVAILABLE:
-                    q2 = db.collection("servers").where(filter=FieldFilter("proxmoxId", "==", str(vmid)))
-                else:
-                    q2 = db.collection("servers").where("proxmoxId", "==", str(vmid))
-                claims += sum(1 for x in q2.limit(5).stream() if _ded_live(x.to_dict() or {}))
             except Exception as e:  # pylint: disable=broad-except
                 logger.warning("dedicada: no pude comprobar dueños de vm %s: %s", vmid, e)
                 claims = 0
@@ -1493,36 +1614,55 @@ def sync_egress() -> None:
     # se aborta (como siempre); la dedicada se queda con el estado local.
     ded_on = isinstance(ded_raw, dict)
     pares: dict[int, tuple[str, str, str, str, str]] | None = None
+    ambiguos: set[int] = set()
     if ded_on and not pools_on and not ensure_firebase():
         logger.warning("dedicada: sin Firebase no leo espejos; uso el estado local")
         ded_on = False
     if pools_on or ded_on:
         if not ensure_firebase():
             logger.error("egress: Firebase requerido para leer los pares")
+            ded_fail_closed("sync egress sin Firebase")
             sys.exit(1)
         pares = {}
-        cols = ["proxmoxId", "ipv4", "egressIpv4", "egressDedicatedIpv4", "deletionStatus"]
-        docs = list(firestore.client().collection("servers").select(cols).stream())
+        # Todo campo que lean _owner_pick (dueño) y el reparto: sin `ipv6`, un
+        # vmid con solo un doc en borrado se quedaba sin dueño y su par
+        # compartido se vaciaba (Codex r5 #1). Ver OWNER_FIELDS.
+        cols = sorted(set(OWNER_FIELDS) | {"ipv4", "egressIpv4", "egressDedicatedIpv4"})
+        t_leer = time.monotonic()
+        try:
+            docs = list(firestore.client().collection("servers").select(cols).stream())
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error("egress: no pude leer los servidores: %r", e)
+            ded_fail_closed("sync egress: lectura de servidores fallida")
+            sys.exit(1)
         claims = _ded_claims(docs) if ded_on else {}
         ledger = (_ded_ledger_all() if ded_on and any(
             isinstance((x.to_dict() or {}).get("egressDedicatedIpv4"), dict) for x in docs) else {})
-        for doc in docs:
-            d = doc.to_dict() or {}
-            try:
-                vmid = int(d.get("proxmoxId"))
-            except (TypeError, ValueError):
+        logger.info("egress: lectura previa al lock: %d servidores, %d ranuras, %.2fs",
+                    len(docs), len(ledger or {}), time.monotonic() - t_leer)
+        # Mismo dueño que el sync completo y `sync <vmid>` (Codex r4 #4): antes
+        # se quedaba el par compartido del PRIMER doc enumerado para el vmid.
+        for vmid, doc in _owners_by_vmid(docs).items():
+            if doc is DUENO_AMBIGUO:
+                ambiguos.add(vmid)
                 continue
+            if doc is None:
+                continue
+            d = doc.to_dict() or {}
             hel, fsn = _egress_pair(d)
             dhel, dfsn = _ded_validated(doc.id, d, claims.get(vmid, 0), ledger) if ded_on else ("", "")
-            prev = pares.get(vmid)
-            if prev is None or (not (prev[3] or prev[4]) and (dhel or dfsn)):
-                pares[vmid] = (str(d.get("ipv4") or "") if prev is None else prev[0],
-                               hel if prev is None else prev[1],
-                               fsn if prev is None else prev[2], dhel, dfsn)
+            pares[vmid] = (str(d.get("ipv4") or ""), hel, fsn, dhel, dfsn)
     with state_lock():
         desired = desired_from_state()
         if pares is not None:
             for vmid, ent in desired.items():
+                if vmid in ambiguos:
+                    # Varios docs vivos: se conserva su par compartido y no
+                    # se publica dedicada (como `sync <vmid>` y el completo).
+                    logger.warning("egress: vmid %s reclamado por varios docs vivos: "
+                                   "conservo su par, sin dedicada", vmid)
+                    ent["egressDedHel"], ent["egressDedFsn"] = "", ""
+                    continue
                 ipv4, hel, fsn, dhel, dfsn = pares.get(vmid, (ent.get("ipv4", ""), "", "", "", ""))
                 if pools_on:
                     ent["egressHel"], ent["egressFsn"] = hel, fsn
@@ -1760,21 +1900,30 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
     tunnels = tunnels or _ded_tunnels
     pares: dict[str, list[tuple[str, str, list]]] = {r: [] for r in EGRESS_REGIONS}
     fuera = sin_ranura = sin_tunel = 0
+    incoherencias: list[str] = []
     for vmid in sorted(desired):
         if not fleet and vmid not in canary:
             continue
         ent = desired[vmid]
-        try:
-            priv = str(ipaddress.IPv4Address(str(ent.get("ipv4") or "").strip()))
-        except ValueError:
-            continue
-        if ipaddress.IPv4Address(priv) not in vm_net:
-            continue
         hel, fsn = str(ent.get("egressDedHel") or "").strip(), str(ent.get("egressDedFsn") or "").strip()
         if not (hel or fsn):
             continue
         if (hel, fsn, vmid) not in validos:
             sin_ranura += 1
+            continue
+        # Codex r2 #9: un par RESPALDADO por el ledger con la privada ilegible
+        # o fuera del prefijo es una incoherencia (mapas vacios), no un salto.
+        try:
+            priv = str(ipaddress.IPv4Address(str(ent.get("ipv4") or "").strip()))
+        except ValueError:
+            incoherencias.append(f"vm {vmid}: IPv4 privada ilegible {ent.get('ipv4')!r}")
+            continue
+        if ipaddress.IPv4Address(priv) not in vm_net:
+            incoherencias.append(f"vm {vmid}: IPv4 privada {priv} fuera de {VM_V4_PREFIX}")
+            continue
+        if priv != _vm_ipv4_of(vmid):
+            incoherencias.append(f"vm {vmid}: IPv4 privada {priv} distinta de la del vmid "
+                                 f"({_vm_ipv4_of(vmid)})")
             continue
         tuns = [t for t in (tunnels(ent.get("nodeId") or "") or []) if _DED_IFNAME_RE.match(str(t))]
         if not tuns:
@@ -1786,6 +1935,7 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
                 continue
             if pub not in pools[r][1]:
                 fuera += 1
+                incoherencias.append(f"vm {vmid}: {pub} fuera del bloque {r} o excluida")
                 continue
             pares[r].append((priv, pub, tuns))
     plan = {r: {} for r in EGRESS_REGIONS}
@@ -1795,17 +1945,24 @@ def dedicated_plan(desired: dict[int, dict], raw, pools_raw, main_ipv4: str,
         for priv, pub, _t in pares[r]:
             n_priv[priv] = n_priv.get(priv, 0) + 1
             n_pub[pub] = n_pub.get(pub, 0) + 1
+        for pub, n in n_pub.items():
+            if n > 1:
+                incoherencias.append(f"IP dedicada {pub} en {n} VMs")
+        for priv, n in n_priv.items():
+            if n > 1:
+                incoherencias.append(f"IPv4 privada {priv} en {n} VMs")
         for priv, pub, tuns in pares[r]:
-            if n_pub[pub] > 1:
-                notas.append(f"IP dedicada {pub} en {n_pub[pub]} VMs: NO se aplica a ninguna")
-                continue
-            if n_priv[priv] > 1:
-                notas.append(f"IPv4 privada {priv} en {n_priv[priv]} VMs: NO se aplica a ninguna")
-                continue
             for t in tuns:
                 plan[r][(priv, t)] = pub
-    if fuera:
-        notas.append(f"{fuera} IP(s) dedicada(s) fuera de su bloque o excluida(s): ignoradas")
+    if incoherencias:
+        # Contrato (Codex r2 #9): ante CUALQUIER incoherencia (IP dedicada
+        # repetida, privada repetida, IP fuera de su bloque, privada que no es
+        # la del vmid) los dos mapas quedan VACIOS, no parciales. Si los datos
+        # se contradicen no hay forma fiable de saber que elementos son
+        # buenos; el coste es que todos los clientes con dedicada salen un
+        # rato por su par compartido (con conectividad) hasta que se corrija.
+        return vacio, notas + [f"INCOHERENCIA ({'; '.join(incoherencias[:5])}"
+                               f"{'…' if len(incoherencias) > 5 else ''}): mapas dedicados vacios"], cidrs
     if sin_ranura:
         notas.append(f"{sin_ranura} par(es) sin ranura assigned en el ledger: ignorados")
     if sin_tunel:
@@ -1833,18 +1990,24 @@ def _nft_map_elements(nombre: str) -> dict[str, str]:
     return out
 
 
-def _nft_ded_elements(nombre: str) -> dict[tuple[str, str], str]:
-    """Elementos vivos de un mapa dedicado (privada . tunel -> dedicada)."""
-    r = subprocess.run(
-        ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
-        capture_output=True, text=True, check=False,
-    )
+def _nft_ded_elements(nombre: str, strict: bool = False):
+    """Elementos vivos de un mapa dedicado (privada . tunel -> dedicada).
+    Si no se puede leer: {} (o None con `strict`, para quien necesita
+    distinguir «vacio» de «no lo se»)."""
+    malo = None if strict else {}
+    try:
+        r = subprocess.run(
+            ["nft", "-j", "list", "map", NFT_EGRESS_FAMILY, NFT_EGRESS_TABLE, nombre],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return malo
     if r.returncode != 0:
-        return {}
+        return malo
     try:
         datos = json.loads(r.stdout)
     except ValueError:
-        return {}
+        return malo
     out: dict[tuple[str, str], str] = {}
     for obj in datos.get("nftables", []):
         for elem in (obj.get("map", {}) or {}).get("elem", []) or []:
@@ -1873,12 +2036,16 @@ def _ded_flush_pair(priv: str, pub: str) -> bool:
 
 def _ded_ip_clean(pub: str) -> bool:
     """Borra TODA sesion con `pub` como origen SNAT y comprueba que no queda
-    ninguna. False si conntrack no esta o no se puede comprobar."""
+    ninguna. Solo un listado CORRECTO (rc 0) y vacio cuenta como limpio: un
+    `conntrack -L` fallido (p. ej. sin CAP_NET_ADMIN) sale con rc 1, stdout
+    vacio y el error en stderr, y eso NO es «no hay sesiones» (Codex r2 #2).
+    Medido en b0 (conntrack 1.4.8): sin sesiones, rc 0, stdout vacio y el
+    resumen «0 flow entries have been shown.» en stderr."""
     r = _conntrack(["-D", "-q", pub])
-    if r is None or r.returncode not in (0, 1):
+    if r is None or r.returncode not in (0, 1):     # -D sin coincidencias: rc 1
         return False
     r = _conntrack(["-L", "-q", pub])
-    if r is None or r.returncode not in (0, 1):
+    if r is None or r.returncode != 0:
         return False
     return not any(line.strip() for line in (r.stdout or "").splitlines())
 
@@ -1894,8 +2061,21 @@ DED_CONNTRACK_BUDGET_S = float(os.environ.get("DED_CONNTRACK_BUDGET_S", "30"))
 EGRESS_PROTECTED_IPV4S = [x.strip() for x in os.environ.get(
     "EGRESS_PROTECTED_IPV4S",
     "116.202.118.221,95.216.102.179,94.130.3.118,77.42.49.79").split(",") if x.strip()]
-# Trabajo que se hace FUERA de state_lock (ver ded_after_lock).
+# Trabajo que se hace FUERA de state_lock (ver ded_after_lock): conntrack de
+# pares retirados [(priv, pub, ranura)] y acks de liberacion. Los acuses de
+# aplicacion (`applied`) ya NO van aqui: se escriben DENTRO de state_lock
+# (ver _ded_applied_in_lock).
 _DED_PENDING: dict = {"flush": [], "acks": None}
+# Tope de tiempo de las escrituras de `applied` dentro del lock (solo hay
+# escrituras cuando algo cambia: una vez por binding nuevo o retirado).
+DED_APPLIED_BUDGET_S = float(os.environ.get("DED_APPLIED_BUDGET_S", "10"))
+# Tope PROPIO de las retiradas que van por transaccion individual (las que
+# siguen en conflicto tras partir el bloque, o todas si Firestore falla):
+# acota el tiempo bajo state_lock (Codex r5 #3). Una retirada que no cabe se
+# queda para la pasada siguiente, que las intenta ANTES de aplicar el mapa
+# (`solo_retirar`); es la misma excepcion a I3 que un fallo de Firestore.
+DED_INVALIDATE_SINGLE_BUDGET_S = float(os.environ.get("DED_INVALIDATE_SINGLE_BUDGET_S", "10"))
+DED_LOCK_FILE_NAME = ".ded.lock"
 
 
 def _default_gateway4() -> str:
@@ -1913,8 +2093,9 @@ def _ded_protegidas() -> list[str]:
     return [x for x in ips + EGRESS_PROTECTED_IPV4S if x]
 
 
-def _ack_field_path(key: str) -> str:
-    """`baseAck.<key>` como ruta de campo de Firestore (la clave lleva guiones).
+def _ack_field_path(key: str, root: str = "baseAck") -> str:
+    """`<root>.<key>` (baseAck o applied) como ruta de campo de Firestore (la
+    clave lleva guiones).
 
     `firebase_admin.firestore` NO exporta FieldPath en las versiones de las
     bases (firebase_admin 7.5.0 / google-cloud-firestore 2.29.0): se toma de
@@ -1922,20 +2103,247 @@ def _ack_field_path(key: str) -> str:
     comillas invertidas (la clave solo lleva cifras y guiones)."""
     try:
         from google.cloud.firestore_v1.field_path import FieldPath
-        return FieldPath("baseAck", key).to_api_repr()
+        return FieldPath(root, key).to_api_repr()
     except Exception:  # pylint: disable=broad-except
         if not re.fullmatch(r"[0-9-]+", key or ""):
             raise ValueError(f"clave de base ilegible: {key!r}")
-        return f"baseAck.`{key}`"
+        return f"{root}.`{key}`"
+
+
+def _delete_field():
+    try:
+        from google.cloud.firestore_v1 import DELETE_FIELD
+        return DELETE_FIELD
+    except Exception:  # pylint: disable=broad-except
+        return firestore.DELETE_FIELD
+
+
+def ded_applied_plan(ledger, vivos: dict, raw, main_ipv4: str) -> list[tuple[str, str, bool, object]]:
+    """Puro. Acuse de aplicacion: [(ranura, bindingId, aplicado, valor actual)]
+    de las ranuras `assigned` con bindingId.
+
+    `aplicado` = esta base es duena de al menos un bloque (activeServerIp) y,
+    para CADA region suya, el mapa VIVO (`vivos`, leido tras aplicar) lleva la
+    privada del vmid de la ranura (por cualquier tunel) -> la IP de la ranura
+    en esa region. La app da la dedicada por activa cuando las dos duenas
+    escriben `applied.<base> = bindingId` (functions: binding_active)."""
+    pools = raw.get("pools") if isinstance(raw, dict) and isinstance(raw.get("pools"), dict) else {}
+    propios = [r for r in EGRESS_REGIONS
+               if isinstance(pools.get(r), dict) and pools[r].get("activeServerIp") == main_ipv4]
+    key = str(main_ipv4).replace(".", "-")
+    out = []
+    for slot_id, slot in sorted((ledger or {}).items()):
+        if not isinstance(slot, dict) or slot.get("state") != "assigned" or not slot.get("bindingId"):
+            continue
+        try:
+            priv = _vm_ipv4_of(int(slot.get("vmid")))
+        except (TypeError, ValueError):
+            continue
+        ok = bool(propios) and all(
+            any(k[0] == priv and v == slot.get(r) for k, v in (vivos.get(r) or {}).items())
+            for r in propios)
+        applied = slot.get("applied") if isinstance(slot.get("applied"), dict) else {}
+        out.append((str(slot_id), str(slot["bindingId"]), ok, applied.get(key)))
+    return out
+
+
+DED_INVALIDATE_CHUNK = 400      # < 500 escrituras por commit de Firestore
+
+
+def _ded_conflicto(e: Exception) -> bool:
+    """Un commit rechazado porque una ranura cambio entre la lectura y el
+    commit (precondicion `last_update_time`), no un fallo de Firestore."""
+    txt = f"{type(e).__name__} {e}"
+    return any(x in txt for x in ("FailedPrecondition", "FAILED_PRECONDITION", "Aborted", "ABORTED"))
+
+
+def _ded_invalidate_batched(db, path: str, invalidar, main: str):
+    """Retira `applied.<esta base>` de muchas ranuras con coste acotado:
+    lectura get_all + un commit por bloque de DED_INVALIDATE_CHUNK, cada
+    escritura con precondicion `last_update_time` de lo leido (equivale a la
+    transaccion por ranura). Devuelve (hechas, pendientes para el camino por
+    ranura).
+
+    Conflicto (una ranura cambio entre la lectura y el commit; Codex r5 #3):
+    el bloque se RELEE y se reintenta partido en dos mitades. La relectura
+    descarta las ranuras que ya no llevan este binding y renueva la
+    precondicion de las demas; una ranura que sigue en conflicto acaba sola
+    en un bloque de 1 y solo ELLA pasa a la transaccion por ranura. Coste con
+    una ranura en conflicto entre 126: ~2*log2(126) lecturas+commits, no 126
+    transacciones. Un fallo que NO es un conflicto (Firestore caido) no se
+    parte: todo lo que queda pasa al camino por ranura, que tiene su propio
+    tope (DED_INVALIDATE_SINGLE_BUDGET_S).
+
+    Medido el 02/12 (Codex r4 #5): 126 invalidaciones = 2 RPC en vez de 126
+    transacciones (~3 RPC cada una). Las ranuras que ya no tienen `applied` =
+    este binding no se escriben (nada que retirar)."""
+    get_all = getattr(db, "get_all", None)
+    batch_fn = getattr(db, "batch", None)
+    write_option = getattr(db, "write_option", None)
+    if not (get_all and batch_fn and write_option):
+        return 0, list(invalidar)
+    hechas, resto = 0, []
+    key = main.replace(".", "-")
+    pila = [invalidar[i:i + DED_INVALIDATE_CHUNK]
+            for i in range(0, len(invalidar), DED_INVALIDATE_CHUNK)][::-1]
+    while pila:
+        bloque = pila.pop()
+        try:
+            refs = {str(sid): db.collection(EGRESS_DED_SLOTS).document(str(sid)) for sid, _ in bloque}
+            snaps = {x.id: x for x in get_all(list(refs.values()))}
+            batch = batch_fn()
+            n = 0
+            for sid, bid in bloque:
+                snap = snaps.get(str(sid))
+                c = (snap.to_dict() or {}) if snap is not None and snap.exists else {}
+                if (c.get("state") != "assigned" or c.get("bindingId") != bid
+                        or (c.get("applied") or {}).get(key) != bid):
+                    continue
+                batch.update(refs[str(sid)], {path: _delete_field()},
+                             option=write_option(last_update_time=snap.update_time))
+                n += 1
+            if n:
+                batch.commit()
+                hechas += n
+                logger.info("dedicada: %d ranuras ya no aplicadas por %s (un commit)", n, main)
+        except Exception as e:  # pylint: disable=broad-except
+            if not _ded_conflicto(e):
+                logger.warning("dedicada: invalidacion en bloque fallida (%s); el resto una a una", e)
+                resto += bloque + [x for b in pila[::-1] for x in b]
+                break
+            if len(bloque) == 1:
+                logger.info("dedicada: ranura %s en conflicto; transaccion propia", bloque[0][0])
+                resto += bloque
+                continue
+            mitad = len(bloque) // 2
+            logger.info("dedicada: conflicto en un bloque de %d; relectura en dos mitades", len(bloque))
+            pila += [bloque[mitad:], bloque[:mitad]]
+    return hechas, resto
+
+
+def _ded_write_applied(items, deadline: float) -> int:
+    """Escribe `applied.<esta base>` SOLO donde cambia: = bindingId si esta
+    aplicado y no lo pone ya; se borra si pone este bindingId y ya no esta
+    aplicado (apagado, FORCE_OFF, fuera del canario, revocado). Transaccion
+    que comprueba state `assigned` y el MISMO bindingId.
+
+    Las INVALIDACIONES van primero y no dependen del tope de tiempo (Codex r3
+    #4): con el tope agotado al sacar una VM del canario, el mapa quedaba
+    vacio y `applied` seguia afirmando el binding con Firestore disponible.
+    Con mas de una, van en bloque (`_ded_invalidate_batched`, coste acotado
+    bajo el lock; un conflicto parte el bloque en mitades releidas); la
+    transaccion por ranura queda para una sola, para la ranura que siga en
+    conflicto y para todo si Firestore falla, con su PROPIO tope
+    (DED_INVALIDATE_SINGLE_BUDGET_S), nunca el de los afirmativos. Solo los acuses AFIRMATIVOS respetan el tope: dejarlos para la siguiente
+    pasada retrasa «activa», nunca la falsea. Una invalidacion que falla
+    (Firestore) se reintenta antes de aplicar en la siguiente pasada (paso
+    `solo_retirar`): es la unica excepcion a I3."""
+    cambios = [(sid, bid, ok) for sid, bid, ok, cur in items
+               if (ok and cur != bid) or (not ok and cur == bid)]
+    cambios.sort(key=lambda c: c[2])          # False (invalidar) antes que True
+    if not cambios or not ensure_firebase():
+        return 0
+    try:
+        main = str(ipaddress.IPv4Address(MAIN_IPV4))
+    except ValueError:
+        return 0
+    key = main.replace(".", "-")
+    path = _ack_field_path(key, "applied")
+    db = firestore.client()
+    hechos = 0
+    invalidar = [(sid, bid) for sid, bid, ok in cambios if not ok]
+    if len(invalidar) > 1:
+        # Coste acotado bajo el lock (Codex r4 #5): N invalidaciones en
+        # ceil(N/400) lecturas get_all + ceil(N/400) commits, no N transacciones.
+        n, resto = _ded_invalidate_batched(db, path, invalidar, main)
+        hechos += n
+        cambios = [(sid, bid, False) for sid, bid in resto] + [c for c in cambios if c[2]]
+    inval_deadline = time.monotonic() + DED_INVALIDATE_SINGLE_BUDGET_S
+    for sid, bid, ok in cambios:
+        if not ok and time.monotonic() > inval_deadline:
+            logger.warning("dedicada: tope de las retiradas individuales agotado; ranura %s "
+                           "binding %s queda para la siguiente pasada", sid, bid)
+            continue
+        if ok and time.monotonic() > deadline:
+            logger.warning("dedicada: tope de tiempo agotado; acuses de aplicacion para la siguiente pasada")
+            break
+        ref = db.collection(EGRESS_DED_SLOTS).document(str(sid))
+
+        @firestore.transactional
+        def acusa(txn, ref=ref, bid=bid, ok=ok):
+            cur = ref.get(transaction=txn)
+            c = (cur.to_dict() or {}) if cur.exists else {}
+            if c.get("state") != "assigned" or c.get("bindingId") != bid:
+                return False
+            txn.update(ref, {path: bid if ok else _delete_field()})
+            return True
+
+        try:
+            if acusa(db.transaction()):
+                hechos += 1
+                logger.info("dedicada: ranura %s binding %s %s por %s", sid, bid,
+                            "APLICADO" if ok else "ya no aplicado", main)
+        except Exception as e:  # pylint: disable=broad-except
+            logger.warning("dedicada: no pude escribir el acuse de aplicacion de la ranura %s: %s", sid, e)
+    return hechos
+
+
+def _ded_slot_fresh(slot_id) -> tuple[bool, dict | None]:
+    """(leido, ranura) de una ranura leida AHORA. leido=False si Firestore no
+    contesto (entonces no se toca conntrack: lo seguro para el binding de otro)."""
+    try:
+        snap = firestore.client().collection(EGRESS_DED_SLOTS).document(str(slot_id)).get()
+        return True, ((snap.to_dict() or {}) if snap.exists else None)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning("dedicada: no pude releer la ranura %s: %s", slot_id, e)
+        return False, None
+
+
+@contextlib.contextmanager
+def ded_lock():
+    """Serializa el trabajo FUERA de state_lock de la dedicada (conntrack y
+    acks) entre pasadas de ESTA base. Con el, una pasada que ve una ranura
+    `releasing` sin el ack de esta base sabe que nadie puede completarla (y
+    por tanto reasignarla) mientras borra conntrack: el ack que falta es el
+    suyo. No bloquea los syncs de VM (es otro fichero que state_lock)."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(STATE_DIR / DED_LOCK_FILE_NAME), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def _ded_live_ips() -> set | None:
+    """IPs dedicadas en los mapas vivos AHORA, o None si no se pudieron leer."""
+    out = set()
+    for m in EGRESS_DED_MAPS.values():
+        el = _nft_ded_elements(m, strict=True)
+        if el is None:
+            return None
+        out |= set(el.values())
+    return out
 
 
 def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
-    """Confirma las liberaciones pendientes que ESTA base ya cumple.
+    """Confirma las liberaciones pendientes que ESTA base ya cumple. Se llama
+    con ded_lock tomado.
 
-    `bloqueadas`: IPs que siguen en un mapa vivo o en el estado local (ya
-    saneado contra el ledger): si una IP de la ranura esta ahi, no se confirma.
-    `ledger`: el leido en esta pasada. La confirmacion es una transaccion que
-    vuelve a comprobar state y releaseId."""
+    Para cada ranura `releasing` del ledger de la pasada, ANTES de tocar
+    conntrack se relee la ranura: sigue `releasing`, con el MISMO releaseId y
+    sin el ack de esta base (si no, otra pasada ya lo hizo o la ranura cambio:
+    no se toca nada -- Codex r2 #4). Como el ack que falta es el de esta base y
+    ded_lock impide que otra pasada de esta base lo de, nadie puede reasignar
+    la IP mientras se borran sus sesiones. Luego: IP ausente de los mapas
+    VIVOS (releidos) y del estado local de la pasada (`bloqueadas`), sesiones
+    del par retirado y despues TODAS las de la IP borradas y comprobadas
+    (conntrack -L correcto y vacio), y el ack en una transaccion que vuelve a
+    comprobar state y releaseId."""
     if not ensure_firebase():
         return 0
     try:
@@ -1947,7 +2355,7 @@ def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
     db = firestore.client()
     hechos = 0
     for slot_id, d in sorted((ledger or {}).items()):
-        if not isinstance(d, dict) or d.get("state") != "releasing":
+        if not isinstance(d, dict) or d.get("state") not in DED_RETIRING_STATES:
             continue
         rid = d.get("releaseId")
         if not rid:
@@ -1959,13 +2367,31 @@ def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
         if not all(ips):
             continue
         if any(ip in bloqueadas for ip in ips):
-            logger.error("dedicada: ranura %s releasing pero %s sigue en un mapa o en el estado "
-                         "de esta base; NO confirmo", slot_id, [ip for ip in ips if ip in bloqueadas])
+            logger.error("dedicada: ranura %s en retirada pero %s sigue en el estado de esta base; "
+                         "NO confirmo", slot_id, [ip for ip in ips if ip in bloqueadas])
             continue
         if time.monotonic() > deadline:
             logger.warning("dedicada: tope de tiempo de conntrack agotado; quedan acks para la "
                            "siguiente pasada")
             break
+        leido, cur = _ded_slot_fresh(slot_id)
+        mio = ((cur or {}).get("baseAck") or {}).get(key) if leido else None
+        if not leido or not isinstance(cur, dict) or cur.get("state") not in DED_RETIRING_STATES \
+                or cur.get("releaseId") != rid or (isinstance(mio, dict) and mio.get("releaseId") == rid):
+            logger.info("dedicada: ranura %s ya no espera mi ack de %s; conntrack intacto", slot_id, rid)
+            continue
+        vivas = _ded_live_ips()
+        if vivas is None or any(ip in vivas for ip in ips):
+            logger.error("dedicada: ranura %s en retirada pero %s sigue (o no se pudo comprobar) "
+                         "en un mapa vivo; NO confirmo", slot_id, ips)
+            continue
+        try:
+            priv_vieja = _vm_ipv4_of(int(cur.get("vmid")))
+        except (TypeError, ValueError):
+            priv_vieja = ""
+        for ip in ips:
+            if priv_vieja:
+                _ded_flush_pair(priv_vieja, ip)     # primero el par de la instancia retirada
         if not all(_ded_ip_clean(ip) for ip in ips):
             logger.warning("dedicada: ranura %s: conntrack no limpia/comprobable; NO confirmo", slot_id)
             continue
@@ -1973,9 +2399,9 @@ def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
 
         @firestore.transactional
         def confirma(txn, ref=ref, rid=rid):
-            cur = ref.get(transaction=txn)
-            c = (cur.to_dict() or {}) if cur.exists else {}
-            if c.get("state") != "releasing" or c.get("releaseId") != rid:
+            c_snap = ref.get(transaction=txn)
+            c = (c_snap.to_dict() or {}) if c_snap.exists else {}
+            if c.get("state") not in DED_RETIRING_STATES or c.get("releaseId") != rid:
                 return False
             path = _ack_field_path(key)
             txn.update(ref, {path: {"releaseId": rid, "at": firestore.SERVER_TIMESTAMP,
@@ -1992,42 +2418,111 @@ def _ded_ack_releases(bloqueadas: set, ledger: dict, deadline: float) -> int:
     return hechos
 
 
+def _ded_flush_retired(flush, deadline: float) -> int:
+    """Sesiones de los pares que salieron del mapa porque cambio el dueño. Se
+    llama con ded_lock tomado. Antes de cada borrado se relee la ranura de la
+    IP: si ya tiene un binding NUEVO (`assigned`; solo se concede tras los acks
+    de las dos bases, que ya exigieron conntrack limpia) no se toca -- una
+    limpieza atrasada nunca corta al siguiente (Codex r2 #4). Si Firestore no
+    contesta, tampoco: el ack de la liberacion limpiara la IP entera.
+
+    Tampoco se toca si la ranura esta en retirada y ESTA base ya dio su ack de
+    ese releaseId (lo dio otra pasada, que comprobo la IP fuera de los mapas
+    vivos y borro TODAS sus sesiones): la limpieza ya esta hecha y, entre esta
+    lectura y el `conntrack -D`, la otra base podria completar la liberacion
+    y la ranura volver a la MISMA instancia (mismo vmid y misma privada, binding
+    nuevo). El modelo (functions/tests/ipded_model.py, `release_reactivate`)
+    encontro ese corte. Con el ack de esta base pendiente y ded_lock tomado,
+    nadie puede completarla mientras se borra."""
+    try:
+        clave = str(ipaddress.IPv4Address(MAIN_IPV4)).replace(".", "-")
+    except ValueError:
+        clave = None
+    hechos = 0
+    for item in flush:
+        priv, pub, slot_id = (tuple(item) + (None,))[:3]
+        if time.monotonic() > deadline:
+            logger.warning("dedicada: tope de tiempo de conntrack agotado; %d par(es) sin borrar",
+                           len(flush) - hechos)
+            break
+        if slot_id is not None:
+            leido, cur = _ded_slot_fresh(slot_id)
+            if not leido or (isinstance(cur, dict) and cur.get("state") == "assigned"):
+                logger.info("dedicada: %s -> %s: la ranura %s tiene binding vigente o no se pudo "
+                            "leer; conntrack intacto", priv, pub, slot_id)
+                continue
+            if isinstance(cur, dict) and cur.get("state") in DED_RETIRING_STATES:
+                mio = (cur.get("baseAck") or {}).get(clave) if clave else None
+                if clave is None or (isinstance(mio, dict) and cur.get("releaseId")
+                                     and mio.get("releaseId") == cur.get("releaseId")):
+                    logger.info("dedicada: %s -> %s: la ranura %s ya tiene mi ack (o MAIN_IPV4 "
+                                "ilegible); conntrack intacto", priv, pub, slot_id)
+                    continue
+        if not _ded_flush_pair(priv, pub):
+            logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
+        hechos += 1
+    return hechos
+
+
 def ded_after_lock() -> None:
-    """conntrack y acks de la dedicada, FUERA de state_lock y con un tope de
-    tiempo total: una retirada masiva no puede bloquear los syncs de VM
-    (DNAT, migraciones, cortafuegos). Nunca lanza."""
+    """conntrack y acks de la dedicada, FUERA de state_lock (una retirada
+    masiva no bloquea los syncs de VM) pero bajo ded_lock (serializados entre
+    pasadas de esta base) y con un tope de tiempo total. Nunca lanza."""
     flush, acks = _DED_PENDING["flush"], _DED_PENDING["acks"]
     _DED_PENDING["flush"], _DED_PENDING["acks"] = [], None
     if not flush and acks is None:
         return
-    deadline = time.monotonic() + DED_CONNTRACK_BUDGET_S
     try:
-        hechos = 0
-        for priv, pub in flush:
-            if time.monotonic() > deadline:
-                logger.warning("dedicada: tope de tiempo de conntrack agotado; %d par(es) sin borrar",
-                               len(flush) - hechos)
-                break
-            if not _ded_flush_pair(priv, pub):
-                logger.warning("dedicada: no pude borrar conntrack %s -> %s", priv, pub)
-            hechos += 1
-        n = 0
-        if acks is not None:
-            bloqueadas, ledger = acks
-            n = _ded_ack_releases(bloqueadas, ledger, deadline)
-        if flush or n:
-            logger.info("dedicada: conntrack de %d par(es) retirado(s), %d liberacion(es) confirmada(s)",
-                        hechos, n)
+        with ded_lock():
+            deadline = time.monotonic() + DED_CONNTRACK_BUDGET_S
+            hechos = _ded_flush_retired(flush, deadline) if flush and ensure_firebase() else 0
+            n = 0
+            if acks is not None:
+                bloqueadas, ledger = acks
+                n = _ded_ack_releases(bloqueadas, ledger, deadline)
+            if hechos or n:
+                logger.info("dedicada: conntrack de %d par(es) retirado(s), %d liberacion(es) "
+                            "confirmada(s)", hechos, n)
     except Exception as e:  # pylint: disable=broad-except
         logger.error("dedicada: fallo en conntrack/acks (sin acks): %r", e)
 
 
-def _ensure_blackholes(cidrs: list[str]) -> None:
+def _blackholes_present() -> set | None:
+    """CIDRs con ruta nula en la tabla main, o None si no se pudo leer."""
+    try:
+        r = subprocess.run(["ip", "-4", "route", "show", "type", "blackhole"],
+                           capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = set()
+    for line in (r.stdout or "").splitlines():
+        partes = line.split()
+        if len(partes) >= 2 and partes[0] == "blackhole":
+            try:
+                out.add(str(ipaddress.IPv4Network(partes[1], strict=False)))
+            except ValueError:
+                continue
+    return out
+
+
+def _ensure_blackholes(cidrs: list[str]) -> list[str]:
+    """Pone y COMPRUEBA la ruta nula de cada bloque. Devuelve los que faltan:
+    sin ella, un paquete no solicitado a la IP dedicada se reenviaria por la
+    base (entrada no cerrada), asi que ningun mapa dedicado se publica
+    mientras falte alguna (Codex r2 #8)."""
     for c in cidrs:
         r = subprocess.run(["ip", "-4", "route", "replace", "blackhole", c, "proto", "static"],
                            capture_output=True, text=True, check=False)
         if r.returncode != 0:
             logger.warning("dedicada: no pude poner la ruta nula de %s: %s", c, r.stderr.strip())
+    if not cidrs:
+        return []
+    hay = _blackholes_present()
+    if hay is None:
+        return list(cidrs)
+    return [c for c in cidrs if str(ipaddress.IPv4Network(c, strict=False)) not in hay]
 
 
 def _ded_sync_blackholes(cidrs: list[str]) -> None:
@@ -2056,7 +2551,32 @@ def _ded_sync_blackholes(cidrs: list[str]) -> None:
         logger.warning("dedicada: no pude guardar %s: %s", EGRESS_DED_BLACKHOLES_FILE, e)
 
 
+def _ded_applied_in_lock(ledger, mapa, raw, solo_retirar: bool) -> int:
+    """Acuses de aplicacion DENTRO de state_lock (Codex r2 #3, invariante I3:
+    `applied.<base> == bindingId` implica el elemento en el mapa vivo).
+
+    - ANTES de aplicar el mapa nuevo (`solo_retirar`): se borra `applied` de
+      esta base para todo binding que el mapa nuevo ya no lleva. Asi nunca hay
+      un instante con el acuse puesto y el elemento fuera.
+    - DESPUES de aplicarlo, con el mapa VIVO releido: se escribe `applied` de
+      los bindings que estan (y se borra el de los que no).
+    Solo esta base escribe `applied.<esta base>` y todas sus pasadas lo hacen
+    bajo state_lock, asi que dos pasadas no pueden escribir en orden inverso.
+    Si Firestore falla al invalidar, el mapa se aplica igual (mapas vacios es
+    la direccion segura para I1) y el acuse queda viejo hasta la siguiente
+    pasada que pueda escribir (unica excepcion a I3, documentada)."""
+    try:
+        main = str(ipaddress.IPv4Address(MAIN_IPV4))
+    except ValueError:
+        return 0
+    items = ded_applied_plan(ledger, mapa, raw, main)
+    if solo_retirar:
+        items = [(sid, bid, False, cur) for sid, bid, ok, cur in items if cur == bid and not ok]
+    return _ded_write_applied(items, time.monotonic() + DED_APPLIED_BUDGET_S)
+
+
 def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
+    _DED_LAST["ledger"], _DED_LAST["raw"] = None, None
     if not _ded_maps_exist():
         logger.debug("dedicada: mapas no declarados en nftables; omito")
         return
@@ -2078,12 +2598,20 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
         ledger = _ded_ledger_all()
     else:
         ledger = _ded_ledger_releasing()
+    if fresca and ledger is not None:
+        _DED_LAST["ledger"], _DED_LAST["raw"] = ledger, raw
     limpiadas = _ded_sanitize(desired, ledger) if ledger is not None else 0
     plan, notas, cidrs = dedicated_plan(desired, raw, pools_raw, MAIN_IPV4, ledger,
                                         _ded_protegidas())
-    _ensure_blackholes(cidrs)
+    faltan = _ensure_blackholes(cidrs)
+    if faltan:
+        plan = {r: {} for r in EGRESS_REGIONS}
+        notas.append(f"ruta nula NO comprobada para {faltan}: mapas dedicados vacios")
     if fresca and cidrs:
         _ded_sync_blackholes(cidrs)
+    if fresca and ledger is not None:
+        # I3: el acuse se retira ANTES de sacar el elemento.
+        _ded_applied_in_lock(ledger, plan, raw, solo_retirar=True)
     lineas = [f"flush map {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {m}" for m in EGRESS_DED_MAPS.values()]
     lineas += [
         f'add element {NFT_EGRESS_FAMILY} {NFT_EGRESS_TABLE} {EGRESS_DED_MAPS[r]} '
@@ -2097,26 +2625,36 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
         _write_config_cache("egressDedicated", EGRESS_DED_CONFIG_CACHE, raw)
     # conntrack solo si el DUEÑO de la IP cambio (liberada o movida a otra VM)
     # segun el ledger. Si solo dejo de aplicarse (apagado, no canario,
-    # revocado, FORCE_OFF) no se toca: es el mismo cliente.
+    # revocado, FORCE_OFF) no se toca: es el mismo cliente. Cada par lleva su
+    # ranura para releerla antes de borrar (ded_after_lock).
     retirar = []
     if ledger is not None:
         dueno = _ded_owners(ledger, desired)
+        ranura_de = {}
+        for sid, slot in ledger.items():
+            for k in ("hel", "fsn"):
+                if isinstance(slot, dict) and slot.get(k):
+                    ranura_de[str(slot[k])] = sid
         for r in EGRESS_REGIONS:
             for (priv, tun), pub in antes[r].items():
                 # Mismo dueño (otro tunel tras una migracion, o solo dejo de
                 # aplicarse): no se toca conntrack.
                 if plan[r].get((priv, tun)) == pub or dueno.get(pub) == priv:
                     continue
-                if (priv, pub) not in retirar:
-                    retirar.append((priv, pub))
+                item = (priv, pub, ranura_de.get(pub))
+                if item not in retirar:
+                    retirar.append(item)
     _DED_PENDING["flush"].extend(retirar)
     if fresca and ledger is not None:
-        vivos = {pub for m in EGRESS_DED_MAPS.values() for pub in _nft_ded_elements(m).values()}
+        vivos_r = {r: _nft_ded_elements(m) for r, m in EGRESS_DED_MAPS.items()}
+        vivos = {pub for r in EGRESS_REGIONS for pub in vivos_r[r].values()}
+        n_app = _ded_applied_in_lock(ledger, vivos_r, raw, solo_retirar=False)
+        if n_app:
+            notas.append(f"{n_app} acuse(s) de aplicacion escrito(s)")
         # Tras _ded_sanitize, el estado solo conserva pares con ranura `assigned`
         # del MISMO vmid en este ledger, asi que una IP de una ranura `releasing`
-        # no deberia aparecer aqui. Se comprueba igual como cinturon: si el
-        # ledger cambia entre lecturas, o si un fallo dejo el estado a medias,
-        # mejor no confirmar que confirmar con una IP aun referida localmente.
+        # no deberia aparecer aqui. Se comprueba igual como cinturon (y el ack
+        # relee los mapas vivos bajo ded_lock).
         en_estado = {str(p) for ent in desired.values()
                      for p in (ent.get("egressDedHel"), ent.get("egressDedFsn")) if p}
         _DED_PENDING["acks"] = (vivos | en_estado, ledger)
@@ -2127,6 +2665,12 @@ def _reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> Non
     logger.info("dedicada reconcile: hel=%d fsn=%d, %d par(es) a retirar de conntrack, "
                 "%d par(es) del estado sin ranura | %s",
                 len(plan["hel"]), len(plan["fsn"]), len(retirar), limpiadas, "; ".join(notas))
+
+
+# Ledger y config de la ultima pasada de esta ejecucion que llego a leerlos:
+# el camino de error los usa para retirar los acuses de aplicacion antes de
+# vaciar los mapas.
+_DED_LAST: dict = {"ledger": None, "raw": None}
 
 
 def _ded_flush_maps_best_effort() -> None:
@@ -2145,12 +2689,34 @@ def _ded_flush_maps_best_effort() -> None:
         logger.error("dedicada: no pude vaciar los mapas tras el fallo: %r", e)
 
 
+def ded_fail_closed(motivo: str) -> None:
+    """Firestore no contesto en un sync que iba a decidir la dedicada: los
+    mapas dedicados se VACIAN (las VMs salen por su par compartido) en vez de
+    quedarse con un estado viejo — relevante si un vmid se reutiliza o se
+    restaura mientras tanto (Codex r2 #7). Los pools no se tocan: siguen con su
+    regla de siempre (abortar y conservar el estado). Sin conntrack ni acks:
+    no cambia el dueño de ninguna IP. Solo se omite el vaciado si se ha
+    COMPROBADO que los dos mapas estan vacios; si no se pudo mirar, se intenta
+    igual (Codex r2 #7 resto). Los acuses `applied` de esta base no se pueden
+    retirar sin Firestore: quedan viejos hasta la siguiente pasada buena
+    (excepcion documentada de I3). Nunca lanza."""
+    try:
+        vistos = [_nft_ded_elements(m, strict=True) for m in EGRESS_DED_MAPS.values()]
+        if all(v == {} for v in vistos):
+            return
+        logger.error("dedicada: %s -> mapas dedicados vacios", motivo)
+    except Exception as e:  # pylint: disable=broad-except
+        logger.error("dedicada: %s; no pude mirar los mapas (%r): los vacio igual", motivo, e)
+    _ded_flush_maps_best_effort()
+
+
 def reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None:
-    """Repuebla los dos mapas dedicados en UNA transaccion y deja preparados
-    conntrack y acks para ded_after_lock(). Nunca rompe el sync que la llama y
-    siempre corre DESPUES de los pools: un fallo vacia los mapas dedicados (las
-    VMs salen por su par compartido), no confirma nada, y deja los pools
-    intactos."""
+    """Repuebla los dos mapas dedicados en UNA transaccion, escribe los acuses
+    de aplicacion (bajo el mismo lock) y deja preparados conntrack y acks de
+    liberacion para ded_after_lock(). Nunca rompe el sync que la llama y
+    siempre corre DESPUES de los pools: un fallo retira los acuses de
+    aplicacion que pueda, vacia los mapas dedicados (las VMs salen por su par
+    compartido), no confirma nada, y deja los pools intactos."""
     try:
         _reconcile_egress_dedicated(desired, raw, pools_raw)
     except (Exception, SystemExit) as e:  # pylint: disable=broad-except
@@ -2159,7 +2725,13 @@ def reconcile_egress_dedicated(desired: dict[int, dict], raw, pools_raw) -> None
         try:
             existe = _ded_maps_exist()
         except Exception:  # pylint: disable=broad-except
-            existe = False
+            existe = True       # no lo se: se intenta vaciar igual
+        if _DED_LAST["ledger"] is not None:
+            try:
+                vacio = {r: {} for r in EGRESS_REGIONS}
+                _ded_applied_in_lock(_DED_LAST["ledger"], vacio, _DED_LAST["raw"], solo_retirar=True)
+            except Exception as e2:  # pylint: disable=broad-except
+                logger.error("dedicada: no pude retirar los acuses de aplicacion: %r", e2)
         if existe:
             _ded_flush_maps_best_effort()
 
@@ -2264,7 +2836,11 @@ def sync_full():
     # queue an old "enabled" snapshot behind a completed customer disable and
     # silently reopen it after the per-VM trigger has already returned success.
     with state_lock():
-        desired = firestore_list_configured_servers()
+        try:
+            desired = firestore_list_configured_servers()
+        except (Exception, SystemExit):
+            ded_fail_closed("sync completo: lectura de Firestore fallida")
+            raise
         egress_cfg = load_egress_config if not _egress_maps_exist() else load_egress_config()
         reconcile_dynamic_dnat_rules(desired)
         reconcile_vm_routes(desired)
@@ -2310,6 +2886,7 @@ def sync_single_vmid(
     """
     if not delete_only and not ipv6_override and not ensure_firebase():
         logger.error("Firebase required for sync <proxmoxId> (lookup)")
+        ded_fail_closed(f"sync {vmid} sin Firebase")
         sys.exit(1)
     if ipv6_override and (server is None or not server.get("ipv6")):
         logger.error("Explicit IPv6 required for sync <proxmoxId> <ipv6>")
@@ -2318,9 +2895,30 @@ def sync_single_vmid(
     # All read-modify-write of state.json + nft maps must run under the
     # lock — see state_lock() docstring for why a torn read here used to
     # nuke unrelated VMs' DNAT.
+    pendiente = False
     with state_lock():
         if server_loader is not None:
-            server = server_loader()
+            try:
+                server = server_loader()
+            except LecturaIncompleta as e:
+                # Ni ausencia ni dueño: se conserva el ultimo DNAT/pool valido
+                # del estado y se retira solo la dedicada de este vmid (no se
+                # publica una dedicada dudosa; `applied` se invalida antes de
+                # quitar el elemento, como en cualquier retirada).
+                # El cambio pedido (p. ej. cerrar RDP) queda SIN aplicar: se
+                # devuelve "pendiente" para que main salga con EXIT_PENDIENTE y
+                # el que llama no lo confirme (Codex r4 #1).
+                prev_ent = desired_from_state().get(vmid)
+                logger.warning("sync %s: lectura incompleta (%s); conservo su DNAT/pool%s; "
+                               "cambio PENDIENTE (no aplicado)",
+                               vmid, e, " y retiro su dedicada" if prev_ent else " (no estaba)")
+                pendiente = True
+                if prev_ent is None:
+                    return SYNC_PENDIENTE
+                server = dict(prev_ent, egressDedHel="", egressDedFsn="")
+            except (Exception, SystemExit):
+                ded_fail_closed(f"sync {vmid}: lectura de Firestore fallida")
+                raise
         desired = desired_from_state()
         previo = desired.get(vmid)
         if delete_only:
@@ -2405,7 +3003,15 @@ def sync_single_vmid(
                 # El camino de override salta Firestore a proposito (es el
                 # rapido), pero sin el nodo no hay ruta que calcular. Se lee
                 # SOLO para las VMs del rango de identidad: las unicas con ruta.
-                fresco = firestore_server_for_vmid(vmid)
+                try:
+                    fresco = firestore_server_for_vmid(vmid)
+                except LecturaIncompleta as e:
+                    # Sin dueño cierto no se toca nada salvo la dedicada, que
+                    # no se publica si es dudosa.
+                    logger.warning("sync %s: lectura incompleta (%s); retiro su dedicada", vmid, e)
+                    fresco = None
+                    ent["egressDedHel"] = ""
+                    ent["egressDedFsn"] = ""
                 if fresco:
                     if fresco.get("nodeId"):
                         ent["nodeId"] = fresco["nodeId"]
@@ -2450,7 +3056,12 @@ def sync_single_vmid(
         reconcile_base_ipv6_policy(desired)
         write_state(_state_payload(desired))
     ded_after_lock()
+    if pendiente:
+        logger.error("Sync proxmoxId=%s PENDIENTE: red conservada, cambio no aplicado "
+                     "(lectura de Firestore incompleta)", vmid)
+        return SYNC_PENDIENTE
     logger.info("Sync proxmoxId=%s done (desired=%d)", vmid, len(desired))
+    return None
 
 
 # --- PVE proxy: proxmox_nodes -> nginx map --------------------------------------------
@@ -3935,13 +4546,15 @@ def main():
 
     # Read Firestore INSIDE the lock (server_loader) so concurrent syncs
     # for the same vmid each converge to the freshest doc state.
-    sync_single_vmid(
+    r = sync_single_vmid(
         vmid,
         None,
         delete_only=False,
         ipv6_override=False,
         server_loader=lambda: firestore_server_for_vmid(vmid),
     )
+    if r == SYNC_PENDIENTE:
+        sys.exit(EXIT_PENDIENTE)
 
 
 if __name__ == "__main__":

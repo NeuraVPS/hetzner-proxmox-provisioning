@@ -9,6 +9,8 @@ import logging
 import subprocess
 from pathlib import Path
 
+import time
+
 import pytest
 
 MAIN = "95.216.102.179"     # b1 (owns HEL)
@@ -139,9 +141,10 @@ def test_invalid_or_overlapping_config_is_off_with_no_blackholes(sbn, mutate):
 def test_duplicate_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.2", "198.51.100.1", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
-    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
-    assert any("198.51.100.1 en 2 VMs" in n for n in notes)
+    plan, notes, cidrs = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    # Codex r2 #9: an incoherence empties BOTH maps (vm3 too), blackholes stay
+    assert plan == {"hel": {}, "fsn": {}} and cidrs == [DED_HEL, DED_FSN]
+    assert any("INCOHERENCIA" in n and "198.51.100.1 en 2 VMs" in n for n in notes)
 
 
 def test_outside_block_masked_and_shared_pool_ip_are_ignored(sbn):
@@ -151,8 +154,12 @@ def test_outside_block_masked_and_shared_pool_ip_are_ignored(sbn):
     r["pools"]["hel"]["exclude"] = ["198.51.100.9"]
     d[5] = sbn._server_entry("2a01::5", ipv4="10.64.0.5", ded_hel="198.51.100.9", node_id=NODE)
     plan, notes, _ = sbn.dedicated_plan(d, r, pools(), MAIN, L(d))
-    assert plan["hel"] == {}
-    assert any("4 IP(s) dedicada(s) fuera" in n for n in notes)
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "fuera del bloque" in n for n in notes)
+    # one good VM next to one IP outside its block: still both maps empty
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm3=("10.64.0.3", "198.51.100.200", ""))
+    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    assert plan == {"hel": {}, "fsn": {}}
 
 
 def test_state_roundtrip_and_take_over(sbn):
@@ -198,6 +205,20 @@ def test_validated_requires_ledger_agreement_and_a_single_live_owner(sbn):
                               {"1": SLOT}) == ("", "")
 
 
+def _project(d, fields):
+    """What Firestore returns for a `select(fields)`: only those top-level
+    fields (all of them without a projection)."""
+    return dict(d) if fields is None else {k: v for k, v in d.items() if k in fields}
+
+
+class _SnapP:
+    def __init__(self, i, d):
+        self.id, self._d = i, d
+
+    def to_dict(self):
+        return dict(self._d)
+
+
 class _FS:
     """Firestore stand-in for the bulk loaders."""
     def __init__(self, servers, slots):
@@ -207,22 +228,16 @@ class _FS:
         return self
 
     def collection(self, name):
-        self.name = name
+        self.name, self.fields = name, None
         return self
 
-    def select(self, _):
+    def select(self, fields):
+        self.fields = list(fields)          # Firestore returns ONLY these (Codex r5 #1)
         return self
 
     def stream(self):
         src = self.servers if self.name == "servers" else self.slots
-
-        class S:
-            def __init__(self, i, d):
-                self.id, self._d = i, d
-
-            def to_dict(self):
-                return dict(self._d)
-        return [S(i, d) for i, d in src.items()]
+        return [_SnapP(i, _project(d, self.fields)) for i, d in src.items()]
 
 
 def test_bulk_loader_applies_only_validated_mirrors(sbn, monkeypatch):
@@ -244,7 +259,30 @@ def test_bulk_loader_applies_only_validated_mirrors(sbn, monkeypatch):
     monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
     out = sbn.firestore_list_configured_servers()
     assert (out[5]["egressDedHel"], out[5]["egressDedFsn"]) == ("198.51.100.1", "203.0.113.1")
-    assert out[6]["egressDedHel"] == "" and out[7]["egressDedHel"] == "" and out[8]["egressDedHel"] == ""
+    assert out[6]["egressDedHel"] == "" and out[7]["egressDedHel"] == ""
+    # vmid 8 claimed by two live docs: no owner (Codex r4 #4). Without a previous
+    # entry it is not invented; with one, it is kept as it was, without dedicated.
+    assert 8 not in out
+    prev = sbn._server_entry("2a01::8", ipv4="10.64.0.8", egress_hel="192.0.2.8",
+                             ded_hel="198.51.100.4", ded_fsn="203.0.113.4")
+    sbn.write_state(sbn._state_payload({8: prev}))
+    out = sbn.firestore_list_configured_servers()
+    assert out[8] == dict(prev, egressDedHel="", egressDedFsn="")
+
+
+def test_mirror_bindingid_is_ignored_by_the_bases(sbn, monkeypatch):
+    """functions writes `bindingId` in the mirror (for the panel). The bases
+    validate the mirror against the ledger by hel/fsn/orderId/serverId/index
+    only: the extra field (current, stale or missing) changes nothing."""
+    for extra in ({"bindingId": "b1"}, {"bindingId": "stale"}, {"bindingId": None}, {}):
+        servers = {"s0": {"proxmoxId": 5, "ipv6": "2a01::5", "ipv4": "10.64.0.5",
+                          "egressDedicatedIpv4": dict(MIRROR, **extra)}}
+        monkeypatch.setattr(sbn, "firestore", _FS(servers, {"1": dict(SLOT, bindingId="b1")}),
+                            raising=False)
+        monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+        out = sbn.firestore_list_configured_servers()
+        assert (out[5]["egressDedHel"], out[5]["egressDedFsn"]) == ("198.51.100.1", "203.0.113.1")
+        assert sbn._ded_matches_slot("s0", servers["s0"], dict(SLOT, bindingId="b1"))
 
 
 class _Proc:
@@ -270,6 +308,8 @@ def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch
             return _Proc(0)
         if cmd[:3] == ["nft", "-j", "list"]:
             return _Proc(0, _nft_json(live[cmd[-1]].items()))
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static \nblackhole {DED_FSN} proto static \n")
         if cmd[:2] == ["nft", "-f"]:
             new = {"egress_ded_hel4": {}, "egress_ded_fsn4": {}}
             for line in kw["input"].splitlines():
@@ -281,16 +321,20 @@ def test_reconcile_flushes_conntrack_of_removed_and_moved_pairs(sbn, monkeypatch
         return _Proc(1)
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(sbn, "_ded_ack_releases", lambda b, l, dl: 0)
-    # vm1 moved its IP to vm2 (rebind); vm9 released
+    # vm1's IP is now bound to vm2 (a NEW binding, granted after the acks);
+    # vm9 released
     d = desired(sbn, vm2=("10.64.0.2", "198.51.100.1", ""))
-    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: L(d))
+    ledger = {k: dict(v, bindingId="b2") for k, v in L(d).items()}
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: ledger)
+    _ack_world(sbn, monkeypatch, ledger)
     sbn.reconcile_egress_dedicated(d, ded(), pools())
     assert live["egress_ded_hel4"] == {("10.64.0.2", "tun-hp6"): "198.51.100.1",
                                        ("10.64.0.2", "tun-fp6"): "198.51.100.1"}
     assert not [c for c in calls if c[0] == "conntrack"]      # deferred: never under the lock
     sbn.ded_after_lock()
     ct = [c for c in calls if c[0] == "conntrack"]
-    assert ["conntrack", "-D", "-s", "10.64.0.1", "-q", "198.51.100.1"] in ct
+    # the slot of .1 has a binding now: a late cleanup never touches it
+    assert ["conntrack", "-D", "-s", "10.64.0.1", "-q", "198.51.100.1"] not in ct
     assert ["conntrack", "-D", "-s", "10.64.0.9", "-q", "198.51.100.9"] in ct
     assert ["ip", "-4", "route", "replace", "blackhole", DED_HEL, "proto", "static"] in calls
     assert ["ip", "-4", "route", "replace", "blackhole", DED_FSN, "proto", "static"] in calls
@@ -348,19 +392,57 @@ class FakeFS:
             id = i
 
             def get(self, transaction=None):
+                fs.rpcs += 1
+                data = dict(fs.slots[i])           # a snapshot: frozen at read time
+
                 class Snap:
                     exists = True
+                    id = i
+                    update_time = repr(fs.slots[i])
 
                     def to_dict(self):
-                        return dict(fs.slots[i])
+                        return dict(data)
                 return Snap()
         return Ref()
+
+    rpcs = 0
+
+    def get_all(self, refs):
+        self.rpcs += 1
+        n = self.rpcs
+        out = [r.get() for r in refs]
+        self.rpcs = n
+        return out
+
+    @staticmethod
+    def write_option(last_update_time=None):
+        return ("last_update_time", last_update_time)
+
+    def batch(self):
+        fs = self
+
+        class B:
+            ops = []
+
+            def update(self, ref, payload, option=None):
+                self.ops = self.ops + [(ref, payload, option)]
+
+            def commit(self):
+                fs.rpcs += 1
+                for ref, _, opt in self.ops:
+                    if opt and opt[1] != repr(fs.slots[ref.id]):
+                        raise RuntimeError("FAILED_PRECONDITION")
+                t = fs.transaction()
+                for ref, payload, _ in self.ops:
+                    t.update(ref, payload)
+        return B()
 
 
 def _ack_world(sbn, monkeypatch, slots):
     fs = FakeFS(slots)
     monkeypatch.setattr(sbn, "firestore", fs, raising=False)
     monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_live_ips", lambda: set())     # live maps re-read: empty
     return fs
 
 
@@ -385,7 +467,9 @@ def test_ack_only_when_ip_absent_from_maps_state_and_conntrack(sbn, monkeypatch)
         ct.append(args)
         if args[0] == "-L" and args[-1] == "203.0.113.4":
             return _Proc(0, "tcp 6 300 ESTABLISHED src=10.64.0.4 ...\n")
-        return _Proc(1)
+        if args[0] == "-L":
+            return _Proc(0, "", "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been shown.\n")
+        return _Proc(1)                       # -D with nothing to delete
     monkeypatch.setattr(sbn, "_conntrack", fake_ct)
     # 198.51.100.2 still in a live map; 203.0.113.6 still in the (sanitized) local state
     assert sbn._ded_ack_releases({"198.51.100.2", "203.0.113.6"}, slots, FAR) == 1
@@ -394,6 +478,33 @@ def test_ack_only_when_ip_absent_from_maps_state_and_conntrack(sbn, monkeypatch)
     assert ["-D", "-q", "198.51.100.2"] not in ct and ["-D", "-q", "198.51.100.3"] not in ct
     assert ["-D", "-q", "198.51.100.6"] not in ct
     assert ["-L", "-q", "203.0.113.4"] in ct
+
+
+def test_ack_refused_when_the_conntrack_listing_fails(sbn, monkeypatch):
+    """Codex r2 #2, the exact real result of `conntrack -L` without
+    CAP_NET_ADMIN (1.4.9): rc 1, empty stdout, the error on stderr."""
+    slots = {"1": {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1", "fsn": "203.0.113.1"}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+
+    def ct(args):
+        if args[0] == "-L":
+            return _Proc(1, "", "conntrack v1.4.9 (conntrack-tools): Operation not permitted\n")
+        return _Proc(1)
+    monkeypatch.setattr(sbn, "_conntrack", ct)
+    assert sbn._ded_ip_clean("198.51.100.1") is False
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 0 and fs.updates == []
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: _Proc(0) if a[0] == "-L" else _Proc(1))
+    assert sbn._ded_ip_clean("198.51.100.1") is True
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: _Proc(2) if a[0] == "-D" else _Proc(0))
+    assert sbn._ded_ip_clean("198.51.100.1") is False        # -D itself failed
+
+
+def test_unknown_or_handover_state_is_never_acked(sbn, monkeypatch):
+    slots = {"1": {"state": "handover", "releaseId": "h1", "hel": "198.51.100.1", "fsn": "203.0.113.1"}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    ct = []
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: ct.append(a) or (_Proc(0) if a[0] == "-L" else _Proc(1)))
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 0 and fs.updates == [] and ct == []
 
 
 def test_ack_refused_without_conntrack_binary(sbn, monkeypatch):
@@ -549,7 +660,7 @@ class _ServersFS:
         return self
 
     def collection(self, name):
-        self.name = name
+        self.name, self.fields = name, None
         return self
 
     def document(self, _):
@@ -563,21 +674,16 @@ class _ServersFS:
                 return None
         return S()
 
-    def select(self, _):
+    def select(self, fields):
+        self.fields = list(fields)          # Firestore returns ONLY these (Codex r5 #1)
+        self.selected = getattr(self, "selected", []) + [list(fields)]
         return self
 
     def stream(self):
         if self.name == "egressDedicatedSlots" and self.fail_slots:
             raise RuntimeError("ledger down")
         src = self.servers if self.name == "servers" else self.slots
-
-        class D:
-            def __init__(self, i, d):
-                self.id, self._d = i, d
-
-            def to_dict(self):
-                return dict(self._d)
-        return [D(i, d) for i, d in src.items()]
+        return [_SnapP(i, _project(d, self.fields)) for i, d in src.items()]
 
 
 def _sync_egress_world(sbn, monkeypatch, fs, pools_raw, ded_raw):
@@ -706,8 +812,8 @@ def test_duplicate_private_ip_is_applied_to_nobody(sbn):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.1", "198.51.100.2", ""),
                 vm3=("10.64.0.3", "198.51.100.3", ""))
     plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
-    assert F(plan)["hel"] == {"10.64.0.3": "198.51.100.3"}
-    assert any("privada 10.64.0.1" in n for n in notes)
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "privada 10.64.0.1" in n for n in notes)
 
 
 @pytest.mark.parametrize("ip", [MAIN, "198.51.100.77"])
@@ -733,7 +839,8 @@ def test_no_conntrack_flush_when_the_owner_did_not_change(sbn, monkeypatch):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
     monkeypatch.setattr(sbn, "_nft_ded_elements",
-                        lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1"} if m == "egress_ded_hel4" else {})
+                        lambda m, strict=False: {("10.64.0.1", "tun-hp6"): "198.51.100.1"}
+                        if m == "egress_ded_hel4" else {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: None)
@@ -747,7 +854,7 @@ def test_no_conntrack_flush_when_the_owner_did_not_change(sbn, monkeypatch):
     gone = desired(sbn, vm1=("10.64.0.1", "", ""))
     monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: {})
     sbn.reconcile_egress_dedicated(gone, ded(), pools())
-    assert sbn._DED_PENDING["flush"] == [("10.64.0.1", "198.51.100.1")]
+    assert sbn._DED_PENDING["flush"] == [("10.64.0.1", "198.51.100.1", None)]
     sbn._DED_PENDING["flush"] = []
 
 
@@ -808,9 +915,9 @@ def test_migration_moves_the_elements_without_touching_conntrack(sbn, monkeypatc
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
     applied = []
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1",
-                                                             ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
-                        if m == "egress_ded_hel4" else {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m, strict=False: {
+        ("10.64.0.1", "tun-hp6"): "198.51.100.1", ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
+        if m == "egress_ded_hel4" else {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: applied.append(lines))
@@ -854,9 +961,9 @@ def test_migration_del_step_does_not_flush_conntrack(sbn, monkeypatch):
     d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
     ledger = L(d)
     monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
-    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m: {("10.64.0.1", "tun-hp6"): "198.51.100.1",
-                                                             ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
-                        if m == "egress_ded_hel4" else {})
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m, strict=False: {
+        ("10.64.0.1", "tun-hp6"): "198.51.100.1", ("10.64.0.1", "tun-fp6"): "198.51.100.1"}
+        if m == "egress_ded_hel4" else {})
     monkeypatch.setattr(sbn, "_ensure_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_ded_sync_blackholes", lambda c: None)
     monkeypatch.setattr(sbn, "_apply_nft_transaction", lambda lines: None)
@@ -869,7 +976,7 @@ def test_migration_del_step_does_not_flush_conntrack(sbn, monkeypatch):
     # released in the ledger -> now it IS flushed
     monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: {"1": dict(ledger["1"], state="releasing")})
     sbn.reconcile_egress_dedicated({}, ded(), pools())
-    assert sbn._DED_PENDING["flush"] == [("10.64.0.1", "198.51.100.1")]
+    assert sbn._DED_PENDING["flush"] == [("10.64.0.1", "198.51.100.1", "1")]
     sbn._DED_PENDING["flush"] = []
 
 
@@ -944,3 +1051,842 @@ def test_ack_field_path_without_firebase_fieldpath(sbn, monkeypatch):
     assert sbn._ack_field_path("116-202-118-221") == "baseAck.`116-202-118-221`"
     with pytest.raises(ValueError):
         sbn._ack_field_path("x`y")
+
+
+# --- Codex infra review round 2 (02/12) ---------------------------------------
+
+def test_private_ip_that_is_not_the_vmid_one_is_an_incoherence(sbn):
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""), vm2=("10.64.0.7", "198.51.100.2", ""))
+    plan, notes, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d))
+    assert plan == {"hel": {}, "fsn": {}}
+    assert any("INCOHERENCIA" in n and "vm 2" in n and "10.64.0.2" in n for n in notes)
+
+
+def _vivos(*entries):
+    """entries: (region, priv, pub) -> {region: {(priv, tun): pub}} over both tunnels."""
+    out = {"hel": {}, "fsn": {}}
+    for r, priv, pub in entries:
+        for t in TUNS:
+            out[r][(priv, t)] = pub
+    return out
+
+
+def test_applied_plan_requires_every_region_this_base_owns(sbn):
+    key = MAIN.replace(".", "-")
+    ledger = {"1": {"state": "assigned", "bindingId": "b1", "vmid": 1, "hel": "198.51.100.1", "fsn": "203.0.113.1"},
+              "2": {"state": "assigned", "bindingId": "b2", "vmid": 2, "hel": "198.51.100.2", "fsn": "203.0.113.2",
+                    "applied": {key: "b2"}},
+              "3": {"state": "handover", "bindingId": None, "vmid": 3, "hel": "198.51.100.3", "fsn": "203.0.113.3"},
+              "4": {"state": "assigned", "vmid": 4, "hel": "198.51.100.4", "fsn": "203.0.113.4"},   # legacy
+              "5": {"state": "assigned", "bindingId": "b5", "vmid": 5, "hel": "198.51.100.5", "fsn": "203.0.113.5"}}
+    vivos = _vivos(("hel", "10.64.0.1", "198.51.100.1"), ("hel", "10.64.0.5", "198.51.100.99"))
+    items = sbn.ded_applied_plan(ledger, vivos, ded(), MAIN)       # b1 owns HEL only
+    assert items == [("1", "b1", True, None), ("2", "b2", False, "b2"), ("5", "b5", False, None)]
+    # a base owning BOTH blocks needs both maps
+    r = ded()
+    r["pools"]["fsn"]["activeServerIp"] = MAIN
+    assert sbn.ded_applied_plan(ledger, vivos, r, MAIN)[0] == ("1", "b1", False, None)
+    both = _vivos(("hel", "10.64.0.1", "198.51.100.1"), ("fsn", "10.64.0.1", "203.0.113.1"))
+    assert sbn.ded_applied_plan(ledger, both, r, MAIN)[0] == ("1", "b1", True, None)
+    # a base that owns nothing never claims anything
+    assert all(not ok for _, _, ok, _ in sbn.ded_applied_plan(ledger, vivos, ded(), "192.0.2.250"))
+
+
+def test_applied_ack_written_only_on_change_and_rechecks_the_binding(sbn, monkeypatch):
+    key = MAIN.replace(".", "-")
+    slots = {"1": {"state": "assigned", "bindingId": "b1"},
+             "2": {"state": "assigned", "bindingId": "b2", "applied": {key: "b2"}},
+             "3": {"state": "assigned", "bindingId": "b3-new"},
+             "4": {"state": "assigned", "bindingId": "b4", "applied": {key: "b4"}}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    items = [("1", "b1", True, None),        # newly applied -> write
+             ("2", "b2", True, "b2"),        # already acked -> nothing
+             ("3", "b3-old", True, None),    # binding changed meanwhile -> transaction refuses
+             ("4", "b4", False, "b4")]       # no longer applied -> delete
+    assert sbn._ded_write_applied(items, FAR) == 2
+    path = f"applied.`{key}`"
+    # invalidations first (Codex r3 #4), then the affirmative acks
+    assert fs.updates[0][0] == "4" and fs.updates[0][1][path] is sbn._delete_field()
+    assert fs.updates[1] == ("1", {path: "b1"})
+    fs.updates.clear()
+    assert sbn._ded_write_applied([("1", "b1", True, "b1")], FAR) == 0 and fs.updates == []
+    assert sbn._ded_write_applied([("1", "b1", True, None)], 0.0) == 0 and fs.updates == []   # budget
+    # an invalidation is NEVER skipped by the budget
+    assert sbn._ded_write_applied([("4", "b4", False, "b4"), ("1", "b1", True, None)], 0.0) == 1
+    assert fs.updates[0][0] == "4" and len(fs.updates) == 1
+
+
+def _applied_world(sbn, monkeypatch, ledger, events):
+    """nft maps simulated + Firestore fake that records the ORDER of writes and
+    nft transactions in `events`."""
+    live = {"egress_ded_hel4": {}, "egress_ded_fsn4": {}}
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["nft", "list"]:
+            return _Proc(0)
+        if cmd[:3] == ["nft", "-j", "list"]:
+            return _Proc(0, _nft_json(live[cmd[-1]].items()))
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static\nblackhole {DED_FSN} proto static\n")
+        if cmd[:2] == ["nft", "-f"]:
+            new = {"egress_ded_hel4": {}, "egress_ded_fsn4": {}}
+            for line in kw["input"].splitlines():
+                if line.startswith("add element"):
+                    parts = line.split()
+                    new[parts[4]][(parts[6], parts[8].strip('"'))] = parts[10]
+            live.update(new)
+            events.append(("nft", sorted(p for m in live.values() for p in m.values())))
+            return _Proc(0)
+        return _Proc(0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: {k: dict(v) for k, v in ledger.items()})
+    fs = _ack_world(sbn, monkeypatch, ledger)
+    key = MAIN.replace(".", "-")
+
+    class T:
+        def update(self, ref, payload):
+            for path, v in payload.items():
+                slot = ledger[ref.id]
+                if v is sbn._delete_field():
+                    slot.setdefault("applied", {}).pop(key, None)
+                    events.append(("applied-del", ref.id))
+                else:
+                    slot.setdefault("applied", {})[key] = v
+                    events.append(("applied-set", ref.id, v))
+    fs.transaction = lambda: T()
+    return live
+
+
+def test_applied_written_under_the_lock_and_withdrawn_before_the_element_leaves(sbn, monkeypatch):
+    """Codex r2 #3 / I3: applied is written in the SAME lock as the map, right
+    after the element is live, and withdrawn BEFORE it leaves. Two passes can
+    no longer write in reverse order (both run under state_lock)."""
+    key = MAIN.replace(".", "-")
+    events = []
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = {k: dict(v, bindingId="bX") for k, v in L(d).items()}
+    live = _applied_world(sbn, monkeypatch, ledger, events)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert events == [("nft", ["198.51.100.1", "198.51.100.1"]), ("applied-set", "1", "bX")]
+    assert ledger["1"]["applied"] == {key: "bX"}
+    assert "applied" not in sbn._DED_PENDING
+    # pass 2: the element leaves (here: canary removed). The withdrawal comes FIRST.
+    events.clear()
+    sbn.reconcile_egress_dedicated(d, ded(fleetWide=False, canaryVmids=[]), pools())
+    assert events[0] == ("applied-del", "1") and events[1][0] == "nft" and events[1][1] == []
+    assert ledger["1"]["applied"] == {}
+    assert live["egress_ded_hel4"] == {}
+    # from the cache: no applied write at all
+    events.clear()
+    sbn.reconcile_egress_dedicated(d, sbn._FromCache(ded()), pools())
+    assert not [e for e in events if e[0].startswith("applied")]
+
+
+def test_budget_exhausted_still_withdraws_applied_before_emptying(sbn, monkeypatch):
+    """Codex r3 #4: applied=bX with the element live; the VM leaves the canary
+    while the write budget is exhausted -> the map emptied and applied stayed
+    `bX` with Firestore available (I3 broken). Now the withdrawal ignores the
+    budget and still comes BEFORE the element leaves."""
+    key = MAIN.replace(".", "-")
+    events = []
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = {k: dict(v, bindingId="bX") for k, v in L(d).items()}
+    live = _applied_world(sbn, monkeypatch, ledger, events)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {key: "bX"}
+    events.clear()
+    monkeypatch.setattr(sbn, "DED_APPLIED_BUDGET_S", -1.0)          # exhausted from the start
+    sbn.reconcile_egress_dedicated(d, ded(fleetWide=False, canaryVmids=[]), pools())
+    assert events[0] == ("applied-del", "1") and events[1] == ("nft", [])
+    assert ledger["1"]["applied"] == {} and live["egress_ded_hel4"] == {}
+    # and back in the canary with the budget exhausted: no affirmative ack yet
+    # (late «activa», never a false one); the next pass with budget writes it
+    events.clear()
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {} and not [e for e in events if e[0] == "applied-set"]
+    monkeypatch.setattr(sbn, "DED_APPLIED_BUDGET_S", 10.0)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert ledger["1"]["applied"] == {key: "bX"}
+
+
+def test_reconcile_error_withdraws_applied_before_flushing(sbn, monkeypatch):
+    key = MAIN.replace(".", "-")
+    events = []
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"))
+    ledger = {k: dict(v, bindingId="bX", applied={key: "bX"}) for k, v in L(d).items()}
+    _applied_world(sbn, monkeypatch, ledger, events)
+    monkeypatch.setattr(sbn, "_ded_flush_maps_best_effort", lambda: events.append(("flush",)))
+
+    def boom(lines):
+        raise SystemExit(1)
+    monkeypatch.setattr(sbn, "_apply_nft_transaction", boom)
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert events == [("applied-del", "1"), ("flush",)]
+    assert ledger["1"]["applied"] == {}
+
+
+def test_missing_blackhole_means_no_dedicated_map(sbn, monkeypatch):
+    """Codex r2 #8: `ip route replace blackhole` fails for a block -> maps empty."""
+    applied = []
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] == ["nft", "list"]:
+            return _Proc(0)
+        if cmd[:3] == ["nft", "-j", "list"]:
+            return _Proc(0, _nft_json([]))
+        if cmd[:4] == ["ip", "-4", "route", "replace"]:
+            return _Proc(2, "", "RTNETLINK answers: Operation not permitted") if cmd[5] == DED_FSN else _Proc(0)
+        if cmd[:5] == ["ip", "-4", "route", "show", "type"]:
+            return _Proc(0, f"blackhole {DED_HEL} proto static\n")
+        if cmd[:2] == ["nft", "-f"]:
+            applied.append(kw["input"])
+            return _Proc(0)
+        return _Proc(0)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert sbn._ensure_blackholes([DED_HEL, DED_FSN]) == [DED_FSN]
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", ""))
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: L(d))
+    sbn.reconcile_egress_dedicated(d, ded(), pools())
+    assert applied and "add element" not in applied[-1] and "flush map" in applied[-1]
+    # unreadable route table: every block counts as missing
+    monkeypatch.setattr(sbn, "_blackholes_present", lambda: None)
+    assert sbn._ensure_blackholes([DED_HEL]) == [DED_HEL]
+    assert sbn._ensure_blackholes([]) == []
+
+
+def test_sync_egress_firestore_failure_empties_dedicated_maps_and_keeps_pools(sbn, monkeypatch):
+    """Codex r2 #7: the servers stream fails before the lock."""
+    class Broken(_ServersFS):
+        def stream(self):
+            if self.name == "servers":
+                raise RuntimeError("unavailable")
+            return super().stream()
+    seen = _sync_egress_world(sbn, monkeypatch, Broken({}), dict(pools(), enabled=True), ded())
+    closed = []
+    monkeypatch.setattr(sbn, "ded_fail_closed", lambda motivo: closed.append(motivo))
+    before = sbn.STATE_FILE.read_text()
+    with pytest.raises(SystemExit):
+        sbn.sync_egress()
+    assert closed and "servidores" in closed[0]
+    assert seen == {} and sbn.STATE_FILE.read_text() == before     # pools: untouched, as always
+    closed.clear()
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    with pytest.raises(SystemExit):
+        sbn.sync_egress()
+    assert closed and "Firebase" in closed[0]
+
+
+def test_ded_fail_closed_only_skips_when_both_maps_are_verified_empty(sbn, monkeypatch):
+    flushed = []
+    monkeypatch.setattr(sbn, "_ded_flush_maps_best_effort", lambda: flushed.append(1))
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m, strict=False: {})
+    sbn.ded_fail_closed("x")
+    assert flushed == []
+    monkeypatch.setattr(sbn, "_nft_ded_elements",
+                        lambda m, strict=False: {("10.64.0.1", "tun-hp6"): "198.51.100.1"}
+                        if m.endswith("hel4") else {})
+    sbn.ded_fail_closed("x")
+    assert flushed == [1]
+    # Codex r2 #7 resto: inspection failed (None) -> try to flush anyway
+    monkeypatch.setattr(sbn, "_nft_ded_elements", lambda m, strict=False: None if strict else {})
+    sbn.ded_fail_closed("x")
+    assert flushed == [1, 1]
+    monkeypatch.setattr(sbn, "_nft_ded_elements",
+                        lambda m, strict=False: (_ for _ in ()).throw(RuntimeError("nft")))
+    sbn.ded_fail_closed("x")                                   # never raises, still flushes
+    assert flushed == [1, 1, 1]
+
+
+def test_full_and_single_sync_fail_closed_on_firestore_errors(sbn, monkeypatch):
+    closed = []
+    monkeypatch.setattr(sbn, "ded_fail_closed", lambda motivo: closed.append(motivo))
+    monkeypatch.setattr(sbn, "firestore_list_configured_servers",
+                        lambda: (_ for _ in ()).throw(RuntimeError("down")))
+    with pytest.raises(RuntimeError):
+        sbn.sync_full()
+    assert closed and "completo" in closed[0]
+    closed.clear()
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    with pytest.raises(RuntimeError):
+        sbn.sync_single_vmid(5, None, False, server_loader=lambda: (_ for _ in ()).throw(RuntimeError("down")))
+    assert closed and "sync 5" in closed[0]
+
+
+def test_retiring_query_is_releasing_only(sbn, monkeypatch):
+    seen = {}
+
+    class Q:
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            seen.setdefault("all", []).append(
+                (f.field_path, f.op_string, f.value) if f is not None else a)
+            seen["q"] = seen["all"][0]
+            return self
+
+        def stream(self):
+            return []
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, _):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    assert sbn._ded_ledger_releasing() == {}
+    q = seen["q"]
+    assert "in" in q and ["releasing"] in [list(x) if isinstance(x, (list, tuple)) else x for x in q]
+
+
+
+# ---------------------------------------------------------------------------
+# Rediseño 02/12 (revisión Codex r2): limpieza atrasada, incoherencias, vmid viejo
+# ---------------------------------------------------------------------------
+
+def test_late_ack_pass_never_cuts_the_next_binding(sbn, monkeypatch):
+    """Codex r2 #4: a pass prepared the release of slot 1 (r1); meanwhile the
+    other pass of this base acked it, the other base too, and the order got
+    it back (new binding). The late pass re-reads the slot BEFORE conntrack."""
+    key = MAIN.replace(".", "-")
+    ledger_pass = {"1": {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1",
+                         "fsn": "203.0.113.1", "vmid": 1}}
+    now = {"1": {"state": "assigned", "bindingId": "b2", "hel": "198.51.100.1",
+                 "fsn": "203.0.113.1", "vmid": 9}}
+    fs = _ack_world(sbn, monkeypatch, now)
+    ct = []
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: ct.append(a) or (_Proc(0) if a[0] == "-L" else _Proc(1)))
+    assert sbn._ded_ack_releases(set(), ledger_pass, FAR) == 0
+    assert ct == [] and fs.updates == []
+    # same if this base already acked r1 (the other pass did it)
+    now["1"] = dict(ledger_pass["1"], baseAck={key: {"releaseId": "r1"}})
+    assert sbn._ded_ack_releases(set(), ledger_pass, FAR) == 0 and ct == []
+    # and the flush of a retired pair skips a slot that is assigned again
+    now["1"] = {"state": "assigned", "bindingId": "b2", "vmid": 1}
+    monkeypatch.setattr(sbn, "_ded_flush_pair", lambda p, q: ct.append(("pair", p, q)) or True)
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+    # a Firestore error on the re-read: no conntrack either
+    monkeypatch.setattr(sbn, "_ded_slot_fresh", lambda sid: (False, None))
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+    assert sbn._ded_ack_releases(set(), ledger_pass, FAR) == 0 and ct == []
+
+
+def test_late_flush_skips_when_this_base_already_acked_the_release(sbn, monkeypatch):
+    """Model counterexample (ipded_model `release_reactivate`, bases 631fb45):
+    pass 1 removes the pair and queues its flush; pass 2 of this base acks the
+    release; pass 1 re-reads the slot (releasing) and, before its conntrack -D,
+    the other base acks, the order reactivates on the SAME vmid and a guest
+    opens a session -> the late -D cut the new binding. With this base's ack
+    already present the flush is skipped (the ack cleaned the whole IP); with
+    it missing, nobody can complete the release while ded_lock is held."""
+    key = MAIN.replace(".", "-")
+    slot = {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1",
+            "fsn": "203.0.113.1", "vmid": 1, "baseAck": {key: {"releaseId": "r1"}}}
+    now = {"1": slot}
+    _ack_world(sbn, monkeypatch, now)
+    ct = []
+    monkeypatch.setattr(sbn, "_ded_flush_pair", lambda p, q: ct.append(("pair", p, q)) or True)
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+    # the ack of an OLDER release does not count: flush
+    now["1"] = dict(slot, releaseId="r2")
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 1
+    assert ct == [("pair", "10.64.0.1", "198.51.100.1")]
+    # only the other base acked: flush (this base's ack is still pending)
+    ct.clear()
+    now["1"] = dict(slot, baseAck={"116-202-118-221": {"releaseId": "r1"}})
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 1 and len(ct) == 1
+    # unreadable MAIN_IPV4: cannot tell, leave it to the ack
+    ct.clear()
+    monkeypatch.setattr(sbn, "MAIN_IPV4", "nope")
+    assert sbn._ded_flush_retired([("10.64.0.1", "198.51.100.1", "1")], FAR) == 0 and ct == []
+
+
+def test_ack_deletes_the_retired_pair_then_the_whole_ip_and_rechecks_the_live_map(sbn, monkeypatch):
+    slots = {"1": {"state": "releasing", "releaseId": "r1", "hel": "198.51.100.1",
+                   "fsn": "203.0.113.1", "vmid": 5}}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    ct = []
+    monkeypatch.setattr(sbn, "_conntrack", lambda a: ct.append(a) or (_Proc(0) if a[0] == "-L" else _Proc(1)))
+    # still in a live map NOW (re-read under ded_lock): no ack, no conntrack
+    monkeypatch.setattr(sbn, "_ded_live_ips", lambda: {"203.0.113.1"})
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 0 and ct == []
+    monkeypatch.setattr(sbn, "_ded_live_ips", lambda: None)          # unreadable: same
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 0 and ct == []
+    monkeypatch.setattr(sbn, "_ded_live_ips", lambda: set())
+    assert sbn._ded_ack_releases(set(), slots, FAR) == 1
+    assert ct[0] == ["-D", "-s", "10.64.0.5", "-q", "198.51.100.1"]
+    assert ["-D", "-q", "198.51.100.1"] in ct and ["-L", "-q", "203.0.113.1"] in ct
+
+
+def test_ded_after_lock_runs_under_its_own_lock(sbn, monkeypatch):
+    seen = []
+    import contextlib as _cl
+
+    @_cl.contextmanager
+    def fake_lock():
+        seen.append("in")
+        yield
+        seen.append("out")
+    monkeypatch.setattr(sbn, "ded_lock", fake_lock)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_ack_releases", lambda b, l, dl: seen.append("acks") or 0)
+    sbn._DED_PENDING["acks"] = (set(), {})
+    sbn.ded_after_lock()
+    assert seen == ["in", "acks", "out"]
+
+
+@pytest.mark.parametrize("ipv4", ["", "basura", "192.168.1.5"])
+def test_backed_pair_with_unreadable_or_foreign_private_empties_both_maps(sbn, ipv4):
+    """Codex r2 #9 resto."""
+    d = desired(sbn, vm1=("10.64.0.1", "198.51.100.1", "203.0.113.1"),
+                vm2=(ipv4, "198.51.100.2", "203.0.113.2"))
+    plan, notas, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L(d), ())
+    assert plan == {"hel": {}, "fsn": {}} and any("INCOHERENCIA" in n for n in notas)
+    # an UNBACKED pair with a bad private is just ignored (sanitized)
+    plan, notas, _ = sbn.dedicated_plan(d, ded(), pools(), MAIN, L({1: d[1]}), ())
+    assert F(plan)["hel"] == {"10.64.0.1": "198.51.100.1"}
+
+
+def test_bloqueante2_late_old_vmid_sync_keeps_the_new_owner(sbn, monkeypatch):
+    """Codex r2 bloqueante 2, reproducido por el camino REAL: el disparador
+    manda `sync <vmid viejo>` (sin `del`) DESPUES de que otro cliente (sin
+    add-on) haya recibido ese vmid y su red este instalada. La base relee el
+    dueño ACTUAL bajo su lock y lo conserva; nunca `desired.pop` a ciegas."""
+    state = {500: sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                                    egress_hel="192.0.2.5", egress_fsn="192.0.2.69")}
+    sbn.write_state(sbn._state_payload(state))
+    docs = {"sC": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                   "ipv4": "10.64.1.244", "userId": "u3"},
+            "sA": {"proxmoxId": 800, "ipv6": "2a01:4f9:c01f:e::800", "nodeId": NODE,
+                   "ipv4": "10.64.3.32", "userId": "u"}}
+
+    class Q:
+        def __init__(self, v):
+            self.v = v
+
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            return Q(f.value if f is not None else a[2])
+
+        def limit(self, n):
+            return self
+
+        def stream(self):
+            class S:
+                def __init__(self, i, d):
+                    self.id, self._d = i, d
+
+                def to_dict(self):
+                    return dict(self._d)
+            return [S(i, d) for i, d in docs.items() if _matches(d["proxmoxId"], self.v)]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, name):
+            assert name == "servers"
+            return Q(None)
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: False)
+    seen = {}
+    for name in ("reconcile_dynamic_dnat_rules", "reconcile_vm_routes", "reconcile_sin_internet",
+                 "reconcile_base_ipv6_policy"):
+        monkeypatch.setattr(sbn, name, lambda desired, _n=name: seen.setdefault(_n, dict(desired)))
+    monkeypatch.setattr(sbn, "reconcile_egress_pools", lambda desired, cfg: None)
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated", lambda desired, raw, p: None)
+    monkeypatch.setattr(sbn, "validate_config", lambda: None)
+    monkeypatch.setattr(sbn.sys, "argv", ["sync-base-nat.py", "sync", "500"])
+    sbn.main()          # exactly what _nat64_run_on_all_bases sends for the OLD vmid
+    after = sbn.desired_from_state()
+    assert 500 in after and after[500]["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::c500")
+    assert 500 in seen["reconcile_dynamic_dnat_rules"]
+    # vmid nobody owns any more -> it leaves (correct), still without `del`
+    docs.pop("sC")
+    sbn.main()
+    assert 500 not in sbn.desired_from_state()
+    # an owner stored with the vmid as TEXT is seen too (same view as the full sync)
+    docs["sC"] = {"proxmoxId": "500", "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                  "ipv4": "10.64.1.244"}
+    sbn.main()
+    assert 500 in sbn.desired_from_state()
+
+
+def _matches(pid, v):
+    """Firestore equality / `in` on proxmoxId (types never coerced)."""
+    if isinstance(v, list):
+        return any(type(pid) is type(x) and pid == x for x in v)
+    return type(pid) is type(v) and pid == v
+
+
+def _vmid_fs(sbn, monkeypatch, docs, fail=(), flip=False):
+    """Fake Firestore for `sync <vmid>`: a non-empty `fail` makes the owner
+    query raise; `flip` switches every proxmoxId between int and text right
+    BEFORE each query runs (a type change landing between two queries)."""
+    class S:
+        def __init__(self, i, d):
+            self.id, self._d = i, d
+
+        def to_dict(self):
+            return dict(self._d)
+
+    class Q:
+        def __init__(self, v=None):
+            self.v = v
+
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            return Q(f.value if f is not None else a[2])
+
+        def limit(self, n):
+            return self
+
+        def stream(self):
+            if fail:
+                raise RuntimeError("deadline exceeded")
+            if flip:
+                for d in docs.values():
+                    d["proxmoxId"] = int(d["proxmoxId"]) if isinstance(d["proxmoxId"], str) \
+                        else str(d["proxmoxId"])
+            return [S(i, d) for i, d in docs.items() if _matches(d["proxmoxId"], self.v)]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, name):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: True)
+
+
+def _drive_sync(sbn, monkeypatch, vmid, extra=()):
+    seen = {}
+    for name in ("reconcile_dynamic_dnat_rules", "reconcile_vm_routes", "reconcile_sin_internet",
+                 "reconcile_base_ipv6_policy"):
+        monkeypatch.setattr(sbn, name, lambda desired, _n=name: seen.setdefault(_n, dict(desired)))
+    monkeypatch.setattr(sbn, "reconcile_egress_pools", lambda desired, cfg: None)
+    monkeypatch.setattr(sbn, "reconcile_egress_dedicated",
+                        lambda desired, raw, p: seen.setdefault("ded", dict(desired)))
+    monkeypatch.setattr(sbn, "validate_config", lambda: None)
+    monkeypatch.setattr(sbn, "require_base_ipv6_policy", lambda: None)
+    monkeypatch.setattr(sbn.sys, "argv", ["sync-base-nat.py", "sync", str(vmid)] + list(extra))
+    try:
+        sbn.main()
+        seen["exit"] = 0
+    except SystemExit as e:
+        seen["exit"] = e.code
+    return seen
+
+
+def test_owner_lookup_prefers_the_live_doc_over_one_being_deleted(sbn, monkeypatch):
+    """Codex r3 #3a: a doc being deleted listed BEFORE the live owner won."""
+    docs = {"sDel": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::dead", "nodeId": NODE,
+                     "deletionStatus": "queued"},
+            "sLive": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                      "ipv4": "10.64.1.244"}}
+    _vmid_fs(sbn, monkeypatch, docs)
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: False)
+    got = sbn.firestore_server_for_vmid(500)
+    assert got["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::c500")
+    # only the doc being deleted left: it keeps its network (as the full sync), no dedicated
+    docs.pop("sLive")
+    assert sbn.firestore_server_for_vmid(500)["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::dead")
+    # two LIVE owners: no single owner -> incomplete, never one of them at random
+    docs["sLive"] = {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE}
+    docs["sOther"] = {"proxmoxId": "500", "ipv6": "2a01:4f9:c01f:e::c501", "nodeId": NODE}
+    with pytest.raises(sbn.LecturaIncompleta):
+        sbn.firestore_server_for_vmid(500)
+    # confirmed absence: both queries OK and empty
+    docs.clear()
+    assert sbn.firestore_server_for_vmid(500) is None
+    monkeypatch.setattr(sbn, "ensure_firebase", lambda: False)
+    with pytest.raises(sbn.LecturaIncompleta):
+        sbn.firestore_server_for_vmid(500)
+
+
+def test_partial_read_never_removes_the_network_of_a_vm(sbn, monkeypatch):
+    """Codex r3 #3b: numeric query empty + text query failing returned None
+    and the caller did desired.pop(vmid): a VM WITHOUT add-on lost its DNAT
+    and pool. Now its last valid entry is kept."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                            egress_hel="192.0.2.5", egress_fsn="192.0.2.69")
+    sbn.write_state(sbn._state_payload({500: ent}))
+    _vmid_fs(sbn, monkeypatch, {}, fail=("query",))
+    assert _drive_sync(sbn, monkeypatch, 500)["exit"] == 75      # pending, never success
+    assert sbn.desired_from_state()[500] == ent
+    # query OK and empty: confirmed absence -> it leaves
+    _vmid_fs(sbn, monkeypatch, {})
+    assert _drive_sync(sbn, monkeypatch, 500)["exit"] == 0
+    assert 500 not in sbn.desired_from_state()
+
+
+def test_partial_read_does_not_publish_a_doubtful_dedicated_ip(sbn, monkeypatch):
+    """Codex r3 #3c: a numeric owner with a valid mirror and the text query
+    failing published the dedicated IP although a second owner could not be
+    ruled out. Now DNAT/pool stay and the dedicated pair is withdrawn."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                            egress_hel="192.0.2.5", egress_fsn="192.0.2.69",
+                            ded_hel="198.51.100.1", ded_fsn="203.0.113.1")
+    sbn.write_state(sbn._state_payload({500: ent}))
+    docs = {"s0": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                   "ipv4": "10.64.1.244", "egressIpv4": {"hel": "192.0.2.5", "fsn": "192.0.2.69"},
+                   "egressDedicatedIpv4": MIRROR}}
+    _vmid_fs(sbn, monkeypatch, docs, fail=("query",))
+    monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: True)
+    monkeypatch.setattr(sbn, "_ded_slot", lambda idx: dict(SLOT, serverId="s0", vmid=500))
+    seen = _drive_sync(sbn, monkeypatch, 500)
+    after = sbn.desired_from_state()[500]
+    assert (after["egressDedHel"], after["egressDedFsn"]) == ("", "")
+    assert dict(after, egressDedHel="198.51.100.1", egressDedFsn="203.0.113.1") == ent
+    assert seen["ded"][500]["egressDedHel"] == ""
+    # with both queries OK the validated dedicated pair is published again
+    _vmid_fs(sbn, monkeypatch, docs)
+    _drive_sync(sbn, monkeypatch, 500)
+    assert sbn.desired_from_state()[500]["egressDedHel"] == "198.51.100.1"
+
+
+def test_firewall_change_with_partial_read_is_pending_never_success(sbn, monkeypatch):
+    """Codex r4 #1: VM WITHOUT add-on, state allows RDP, the doc asks to close
+    it, the owner query fails. The base keeps the last DNAT (right) but used
+    to finish with SUCCESS and the Cloud Function confirmed the change. Now it
+    keeps the network AND exits EXIT_PENDIENTE (75) -> retryable failure."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", rdp=True, ipv4="10.64.1.244", node_id=NODE)
+    sbn.write_state(sbn._state_payload({500: ent}))
+    docs = {"s0": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                   "ipv4": "10.64.1.244", "firewall": {"rdpEnabled": False}}}
+    _vmid_fs(sbn, monkeypatch, docs, fail=("query",))
+    seen = _drive_sync(sbn, monkeypatch, 500, extra=("--require-ipv6-policy",))
+    assert seen["exit"] == sbn.EXIT_PENDIENTE == 75
+    assert sbn.desired_from_state()[500]["rdp"] is True          # network kept, not applied
+    assert seen["reconcile_dynamic_dnat_rules"][500]["rdp"] is True
+    # a VM the base did not have: nothing invented, still pending (not success)
+    sbn.write_state(sbn._state_payload({}))
+    seen = _drive_sync(sbn, monkeypatch, 500, extra=("--require-ipv6-policy",))
+    assert seen["exit"] == 75 and 500 not in sbn.desired_from_state()
+    # read OK -> applied and success
+    sbn.write_state(sbn._state_payload({500: ent}))
+    _vmid_fs(sbn, monkeypatch, docs)
+    seen = _drive_sync(sbn, monkeypatch, 500, extra=("--require-ipv6-policy",))
+    assert seen["exit"] == 0 and sbn.desired_from_state()[500]["rdp"] is False
+
+
+def test_owner_rule_is_the_same_for_single_full_and_egress_sync(sbn, monkeypatch):
+    """Codex r4 #4: with a live owner and a doc being deleted for the same
+    vmid (listed AFTER it), the single sync took the live one, the full sync
+    (boot) the one being deleted and `sync egress` the first pair. One rule."""
+    servers = {"a-live": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::1", "nodeId": NODE,
+                          "ipv4": "10.64.1.244",
+                          "egressIpv4": {"hel": "192.0.2.5", "fsn": "192.0.2.69"}},
+               "z-del": {"proxmoxId": 500, "ipv6": "2a01:4f9:c01f:e::2", "nodeId": NODE,
+                         "ipv4": "10.64.1.250", "deletionStatus": "queued",
+                         "egressIpv4": {"hel": "192.0.2.6", "fsn": "192.0.2.70"}}}
+    for order in (("a-live", "z-del"), ("z-del", "a-live")):
+        ordered = {k: servers[k] for k in order}
+        _vmid_fs(sbn, monkeypatch, ordered)
+        single = sbn.firestore_server_for_vmid(500)
+        monkeypatch.setattr(sbn, "firestore", _FS(ordered, {}), raising=False)
+        full = sbn.firestore_list_configured_servers()[500]
+        assert single["ipv6"] == full["ipv6"] == sbn.normalize_ipv6("2a01:4f9:c01f:e::1")
+        assert (full["egressHel"], full["egressFsn"]) == ("192.0.2.5", "192.0.2.69")
+        seen = _sync_egress_world(sbn, monkeypatch, _ServersFS(ordered),
+                                  dict(pools(), enabled=True), ded())
+        sbn.write_state(sbn._state_payload({500: single}))
+        sbn.sync_egress()
+        assert seen["pools"][500] == ("192.0.2.5", "192.0.2.69")
+    # two LIVE owners: the egress sync keeps the pair it had, no dedicated
+    both = dict(servers)
+    both["z-del"] = {k: v for k, v in servers["z-del"].items() if k != "deletionStatus"}
+    seen = _sync_egress_world(sbn, monkeypatch, _ServersFS(both), dict(pools(), enabled=True), ded())
+    prev = dict(single, egressHel="192.0.2.7", egressFsn="192.0.2.71", egressDedHel="198.51.100.1")
+    sbn.write_state(sbn._state_payload({500: prev}))
+    sbn.sync_egress()
+    assert seen["pools"][500] == ("192.0.2.7", "192.0.2.71") and seen["ded"][500] == ""
+
+
+def test_owner_type_change_between_queries_is_never_an_absence(sbn, monkeypatch):
+    """Codex r4 #4: proxmoxId switching from text to integer between the two
+    queries (int, then text) made both come back empty -> false absence ->
+    desired.pop. One `in` query with both types sees it in one snapshot."""
+    ent = sbn._server_entry("2a01:4f9:c01f:e::c500", ipv4="10.64.1.244", node_id=NODE,
+                            egress_hel="192.0.2.5", egress_fsn="192.0.2.69")
+    sbn.write_state(sbn._state_payload({500: ent}))
+    docs = {"s0": {"proxmoxId": "500", "ipv6": "2a01:4f9:c01f:e::c500", "nodeId": NODE,
+                   "ipv4": "10.64.1.244", "egressIpv4": {"hel": "192.0.2.5", "fsn": "192.0.2.69"}}}
+    _vmid_fs(sbn, monkeypatch, docs, flip=True)
+    seen = _drive_sync(sbn, monkeypatch, 500)
+    assert seen["exit"] == 0 and sbn.desired_from_state()[500]["ipv6"] == ent["ipv6"]
+    # 10 docs or more for one vmid: not an exhaustive read -> pending, network kept
+    many = {f"s{i}": {"proxmoxId": 500, "ipv6": f"2a01:4f9:c01f:e::{i + 1}", "nodeId": NODE,
+                      "deletionStatus": "queued"} for i in range(10)}
+    _vmid_fs(sbn, monkeypatch, many)
+    seen = _drive_sync(sbn, monkeypatch, 500)
+    assert seen["exit"] == 75 and sbn.desired_from_state()[500]["ipv6"] == ent["ipv6"]
+
+
+def test_many_invalidations_under_the_lock_cost_two_rpcs(sbn, monkeypatch):
+    """Codex r4 #5: 126 invalidations (the whole pool leaving at once, e.g.
+    `enabled=false`) were 126 transactions under the lock shared with DNAT and
+    migrations. Now: one get_all + one commit with update-time preconditions;
+    a slot changed in between makes that commit fail and falls back to one
+    transaction per slot (same guarantees)."""
+    key = MAIN.replace(".", "-")
+    slots = {str(i): {"state": "assigned", "bindingId": f"b{i}", "applied": {key: f"b{i}"}}
+             for i in range(1, 127)}
+    slots["5"]["applied"] = {}                  # already withdrawn: nothing to write
+    fs = _ack_world(sbn, monkeypatch, slots)
+    items = [(str(i), f"b{i}", False, f"b{i}") for i in range(1, 127)]
+    assert sbn._ded_write_applied(items, 0.0) == 125         # budget exhausted: still all
+    assert fs.rpcs == 2 and len(fs.updates) == 125
+    path = f"applied.`{key}`"
+    assert all(u[1] == {path: sbn._delete_field()} for u in fs.updates)
+    # a slot rebound between the read and the commit: the commit fails as a
+    # whole, the per-slot transaction then refuses the stale binding
+    fs.updates.clear()
+    real_get_all = fs.get_all
+
+    def racing_get_all(refs):
+        out = real_get_all(refs)
+        slots["7"] = {"state": "assigned", "bindingId": "b7-new"}
+        return out
+    monkeypatch.setattr(fs, "get_all", racing_get_all)
+    fs.rpcs = 0
+    # 1..10 minus slot 7 (rebound) and slot 5 (already withdrawn: the re-read skips it)
+    assert sbn._ded_write_applied(items[:10], 0.0) == 8
+    assert "7" not in [u[0] for u in fs.updates]
+    # Codex r5 #3: the conflict does NOT send the whole batch to per-slot
+    # transactions: the batch is re-read and split; the re-read drops slot 7
+    assert fs.rpcs <= 6                         # 2 reads + 2 commits, no per-slot transactions
+
+
+def test_sync_egress_keeps_the_pair_of_a_vm_queued_for_deletion(sbn, monkeypatch):
+    """Codex r5 #1 (regression of r4, customers WITHOUT add-on): `sync egress`
+    projected no `ipv6`; _owner_pick needs it when only a doc being deleted
+    is left -> no owner -> its shared pair emptied while the VM still runs.
+    The fake now honours the `select` projection, so this is caught."""
+    servers = {"s0": {"proxmoxId": 5, "ipv4": "10.64.0.5", "ipv6": "2a01::5",
+                      "deletionStatus": "queued", "nodeId": NODE,
+                      "egressIpv4": {"hel": "192.0.2.9", "fsn": "192.0.2.73"}}}
+    fs = _ServersFS(servers)
+    for ded_raw in (None, ded()):                          # dedicated absent / configured
+        seen = _sync_egress_world(sbn, monkeypatch, fs, dict(pools(), enabled=True), ded_raw)
+        if ded_raw is None:
+            monkeypatch.setattr(sbn, "_ded_maps_exist", lambda: False)
+        sbn.sync_egress()
+        assert seen["pools"][5] == ("192.0.2.9", "192.0.2.73")
+        assert sbn.desired_from_state()[5]["egressHel"] == "192.0.2.9"
+    # the projection carries every field the owner rule reads
+    assert set(sbn.OWNER_FIELDS) <= set(fs.selected[-1])
+
+
+def test_every_select_in_the_base_projects_the_owner_fields(sbn):
+    """Static guard: each `.select(` of sync-base-nat.py goes through a list
+    that contains OWNER_FIELDS (today only sync egress)."""
+    import inspect
+    src = inspect.getsource(sbn)
+    assert src.count(".select(") == 1
+    assert "cols = sorted(set(OWNER_FIELDS) |" in src
+
+
+def test_a_slot_in_persistent_conflict_is_the_only_one_done_alone(sbn, monkeypatch):
+    """Codex r5 #3: the other base's ack changing ONE slot between read and
+    commit sent the 126 withdrawals to 126 per-slot transactions. Now the
+    batch is split and re-read; only the slot that keeps conflicting goes to
+    its own transaction (bounded by its own budget)."""
+    key = MAIN.replace(".", "-")
+    slots = {str(i): {"state": "assigned", "bindingId": f"b{i}", "applied": {key: f"b{i}"}}
+             for i in range(1, 127)}
+    fs = _ack_world(sbn, monkeypatch, slots)
+    singles = []
+
+    def transactional(fn):
+        def run(txn):
+            singles.append(1)
+            return fn(txn)
+        return run
+    monkeypatch.setattr(fs, "transactional", transactional)
+    real_get_all = fs.get_all
+
+    def churning_get_all(refs):
+        out = real_get_all(refs)
+        slots["42"] = dict(slots["42"], n=slots["42"].get("n", 0) + 1)   # touched on every read
+        return out
+    monkeypatch.setattr(fs, "get_all", churning_get_all)
+    items = [(str(i), f"b{i}", False, f"b{i}") for i in range(1, 127)]
+    fs.rpcs = 0
+    assert sbn._ded_write_applied(items, 0.0) == 126
+    assert len(singles) == 1                                  # only slot 42, alone
+    assert sorted(u[0] for u in fs.updates) == sorted(str(i) for i in range(1, 127))
+    assert fs.rpcs <= 40                                      # ~2*log2(126) reads + commits
+    # a Firestore failure is not a conflict: no splitting; the per-slot path
+    # has its OWN budget (here exhausted): nothing more under the lock
+    fs.updates.clear()
+    singles.clear()
+    monkeypatch.setattr(fs, "get_all", lambda refs: (_ for _ in ()).throw(RuntimeError("unavailable")))
+    monkeypatch.setattr(sbn, "DED_INVALIDATE_SINGLE_BUDGET_S", -1.0)
+    assert sbn._ded_write_applied(items[:5], time.monotonic() + 10.0) == 0
+    assert singles == [] and fs.updates == []
+
+
+def test_small_query_also_returns_slots_this_base_still_acks(sbn, monkeypatch):
+    """Codex r6 #6: the last dedicated element left during an incomplete read;
+    once Firestore is back the state has no dedicated pair and the maps are
+    empty, so the pass uses the small query. It must also bring the `assigned`
+    slots that still carry applied.<this base>, so the FIRST good pass
+    withdraws the ack (I3) even with the map empty."""
+    key = MAIN.replace(".", "-")
+    queries = []
+    slots = {"1": {"state": "assigned", "bindingId": "bX", "vmid": 1, "applied": {key: "bX"},
+                   "hel": "198.51.100.1", "fsn": "203.0.113.1"},
+             "2": {"state": "releasing", "releaseId": "r2"},
+             "3": {"state": "assigned", "bindingId": "b3", "vmid": 3}}
+
+    class Snap:
+        def __init__(self, i):
+            self.id = i
+
+        def to_dict(self):
+            return dict(slots[self.id])
+
+    class Q:
+        def __init__(self, f=None):
+            self.f = f
+
+        def where(self, *a, **kw):
+            f = kw.get("filter")
+            f = (f.field_path, f.op_string, f.value) if f is not None else a
+            queries.append(f)
+            return Q(f)
+
+        def stream(self):
+            field, op, value = self.f
+            if op == "in":
+                return [Snap(i) for i, d in slots.items() if d.get("state") in value]
+            assert (field, op, value) == (f"applied.`{key}`", ">", "")
+            return [Snap(i) for i, d in slots.items() if (d.get("applied") or {}).get(key)]
+
+    class FS:
+        def client(self):
+            return self
+
+        def collection(self, _):
+            return Q()
+    monkeypatch.setattr(sbn, "firestore", FS(), raising=False)
+    got = sbn._ded_ledger_releasing()
+    assert sorted(got) == ["1", "2"] and len(queries) == 2
+    # unreadable MAIN_IPV4: only the releasing query (cannot name the key)
+    queries.clear()
+    monkeypatch.setattr(sbn, "MAIN_IPV4", "nope")
+    assert sorted(sbn._ded_ledger_releasing()) == ["2"] and len(queries) == 1
+    monkeypatch.setattr(sbn, "MAIN_IPV4", MAIN)
+
+    # the first good pass withdraws applied of slot 1 with the map EMPTY
+    events = []
+    ledger = {"1": dict(slots["1"])}
+    _applied_world(sbn, monkeypatch, ledger, events)
+    monkeypatch.setattr(sbn, "_ded_ledger_releasing", lambda: {k: dict(v) for k, v in ledger.items()})
+    monkeypatch.setattr(sbn, "_ded_ledger_all", lambda: (_ for _ in ()).throw(AssertionError("all")))
+    nobody = {7: sbn._server_entry("2a01::7", ipv4="10.64.0.7", node_id=NODE)}
+    sbn.reconcile_egress_dedicated(nobody, ded(), pools())
+    assert ("applied-del", "1") in events
+    assert ledger["1"]["applied"] == {}
