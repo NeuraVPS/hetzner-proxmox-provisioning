@@ -206,7 +206,7 @@ class Sandbox:
         self.tc = tc
         self.t = Path(tempfile.mkdtemp(prefix="restore-into."))
         tc.addCleanup(self._cleanup)
-        for d in ("bin", "box", "zroot", "zsnap", "state", "fakepy/firebase_admin", "perl/PVE", "pve", "up", "wk"):
+        for d in ("bin", "box", "zroot", "zsnap", "state", "keep", "fakepy/firebase_admin", "perl/PVE", "pve", "up", "wk"):
             (self.t / d).mkdir(parents=True)
         (self.t / "fakepy/firebase_admin/__init__.py").write_text(FAKE_FIREBASE)
         (self.t / "perl/PVE/QemuServer.pm").write_text(FAKE_PVE_QEMUSERVER)
@@ -288,7 +288,7 @@ class Sandbox:
         e = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", BOX=str(self.t / "box"),
                  ZROOT=str(self.t / "zroot"), ZSNAP=str(self.t / "zsnap"), ZLOG=str(self.t / "zfs.log"),
                  RESTORE_STATE_DIR=str(self.t / "state"), PERL5LIB=str(self.t / "perl"),
-                 RESTORE_LOCK_DIR=str(self.t / "lock"),
+                 RESTORE_LOCK_DIR=str(self.t / "lock"), RESTORE_KEEP_DIR=str(self.t / "keep"),
                  RESTORE_ZVOL_DEV_ROOT=str(self.t / "zroot"),
                  QMSTATUS=str(self.t / "qmstatus"), PYTHONPATH=str(self.t / "fakepy"),
                  FAKE_SERVERS=str(self.t / "servers.json"), FAKE_FS_LOG=str(self.t / "fs.log"),
@@ -1079,6 +1079,9 @@ class CodexR10(unittest.TestCase):
         self.assertNotIn("lock", conf)
         self.assertFalse(s.state().exists())
         self.assertFalse((s.t / "state/777.conf.before").exists())
+        kept = list((s.t / "keep").glob("restore-777-*.conf.before"))            # the VM's previous config
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(), TARGET_CONF)
 
     # -- B6: values, through PVE's parser -------------------------------------------
     def test_dry_run_rejects_invalid_values_with_the_pve_parser(self):

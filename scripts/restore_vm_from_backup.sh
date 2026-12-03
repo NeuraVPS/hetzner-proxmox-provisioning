@@ -1367,7 +1367,8 @@ else
   assert_target "config"
   assert_plan "config"             # regenerates the final config: identical to the approved one
   if [[ "$CONFIG_STATE" == "pending" ]]; then
-    cp -p "$CONF_PATH" "$CONF_BEFORE" || die "cannot keep the previous config in ${CONF_BEFORE}"
+    # the VM's own config, without the restore's lock line
+    grep -vx "lock: ${LOCK_VALUE}" "$CONF_PATH" >"$CONF_BEFORE" || die "cannot keep the previous config in ${CONF_BEFORE}"
     CONFIG_STATE="installing"
     state_write
     printf 'lock: %s\n' "$LOCK_VALUE" >>"$FINAL_TMP"
@@ -1379,7 +1380,13 @@ else
   fi
   qm unlock "$VMID" || die "config written but 'qm unlock ${VMID}' failed: finish with --continue-locked"
   LOCK_TAKEN=0
-  rm -f "$STATE_FILE" "$CONF_BEFORE"
+  kept="${RESTORE_KEEP_DIR:-/root}/restore-${VMID}-$(date -u +%Y%m%dT%H%M%SZ).conf.before"
+  if mv "$CONF_BEFORE" "$kept" 2>/dev/null; then
+    echo "Previous config of VM ${VMID} kept in ${kept}"
+  else
+    echo "WARNING: could not move ${CONF_BEFORE} to ${kept}; it stays where it is" >&2
+  fi
+  rm -f "$STATE_FILE"
   echo "Wrote the backup's config into VM ${VMID} (identity and specs of the backup, name kept): ${CONF_PATH}"
 fi
 
