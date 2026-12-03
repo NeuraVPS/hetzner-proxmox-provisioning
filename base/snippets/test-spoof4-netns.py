@@ -8,7 +8,10 @@ nodes) and two guests behind `tap229i0` / `tap230i0`. Proves:
   3. a guest using ANOTHER VM's 10.64 IP is COUNTED (tap . ip in hit4/hitarp)
      but NOT dropped (count mode changes no traffic)
   4. DHCP-style 0.0.0.0 and non-10.64 sources are not counted
-  5. drop mode is refused; a second --apply-count is a no-op
+  3b. --mode drop: the spoofer's IPv4 and ARP are DROPPED (its ping dies),
+     the legit VM still passes, the pairs and the total keep counting;
+     --mode count puts traffic back (rollback)
+  5. a bare --apply-drop is refused; a second --apply-count is a no-op
   6. volcar writes the report; --remove deletes the table
 Run: python3 base/snippets/test-spoof4-netns.py
 """
@@ -88,7 +91,32 @@ def run_inside():
         sh("ip", "neigh", "flush", "dev", "vmbr0")
         g(229, "ip", "neigh", "flush", "dev", "eth0")
         ok("count mode drops nothing (the spoofer's ping still got answers)", r.returncode == 0)
-        ok("no drop in the table", "ATENCION" not in est)
+        ok("count mode in the rules", "MODO=count" in est)
+
+        print("3b) --mode drop: the spoofer is cut, the legit VM is not; --mode count rolls back")
+        def pk(text, tag):
+            m = re.search(tag + r": paquetes=(\d+)", text)
+            return int(m.group(1)) if m else -1
+        out = sh(*SCRIPT, "--mode", "drop").stdout
+        ok("drop applied", "modo drop aplicado" in out and "MODO=drop" in out)
+        ok("pairs kept across the switch", "tap230i0 . 10.64.0.229" in out)
+        tot0 = pk(out, "nv-spoof4-total")
+        r = g(230, "ping", "-c2", "-W1", "10.64.255.1", check=False)
+        ok("spoofer's ping DROPPED", r.returncode != 0)
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        ok("legit vm229 still passes in drop", g(229, "ping", "-c1", "-W1", "10.64.255.1", check=False).returncode == 0)
+        est = sh(*SCRIPT, "estado").stdout
+        ok("drops counted (ipv4 or arp)", pk(est, "nv-spoof4") + pk(est, "nv-spoof4-arp") > 0)
+        ok("total still counts (it is first)", pk(est, "nv-spoof4-total") > tot0)
+        ok("legit vm229 never counted in drop", "tap229i0" not in est)
+        ok("a second --mode drop is idempotent", "MODO=drop" in sh(*SCRIPT, "--mode", "drop").stdout)
+        out = sh(*SCRIPT, "--mode", "count").stdout
+        ok("rollback to count", "MODO=count" in out)
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        g(230, "ip", "neigh", "flush", "dev", "eth0")
+        ok("spoofer passes again after rollback", g(230, "ping", "-c2", "-W1", "10.64.255.1", check=False).returncode == 0)
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        g(229, "ip", "neigh", "flush", "dev", "eth0")
 
         print("4) sources outside 10.64/16 are ignored")
         before = sh(*SCRIPT, "estado").stdout
@@ -98,9 +126,11 @@ def run_inside():
         after = sh(*SCRIPT, "estado").stdout
         ok("no new pairs for 192.168", "192.168" not in after and after.count("\n  ") == before.count("\n  "))
 
-        print("5) drop refused; second apply is a no-op")
+        print("5) bare --apply-drop refused; --mode needs a table; second apply is a no-op")
         r = sh(*SCRIPT, "--apply-drop", check=False)
-        ok("drop refused", r.returncode != 0 and "requiere el OK" in (r.stdout + r.stderr))
+        ok("bare --apply-drop refused", r.returncode != 0 and "--mode drop" in (r.stdout + r.stderr))
+        r = sh(*SCRIPT, "--mode", "nope", check=False)
+        ok("--mode with a bad value refused", r.returncode != 0)
         ok("second apply keeps counters", "ya presente" in sh(*SCRIPT, "--apply-count").stdout)
 
         print("6) volcar + remove")
@@ -111,6 +141,8 @@ def run_inside():
            "nv-spoof4:" in txt and "tap230i0" in txt and txt.count("tap") < 50)
         ok("removed", "quitada" in sh(*SCRIPT, "--remove").stdout)
         ok("table gone", sh("nft", "list", "table", "bridge", "nvxspoof4", check=False).returncode != 0)
+        r = sh(*SCRIPT, "--mode", "drop", check=False)
+        ok("--mode without a table refused", r.returncode != 0 and "tabla ausente" in (r.stdout + r.stderr))
         print("ALL OK")
     finally:
         for p in procs:
