@@ -202,8 +202,16 @@ def _ensure_locked(mode: str) -> int:
             return 1
         print(f"nvx-spoof4: tabla repuesta en modo {mode}")
         return 0
-    have = current_mode(sh("nft", "list", "table", "bridge", TABLE).stdout)
-    if have == mode:
+    out = sh("nft", "list", "table", "bridge", TABLE).stdout
+    have = current_mode(out)
+    complete = all(f'comment "{t}"' in out for t in ("nv-spoof4-total", "nv-spoof4", "nv-spoof4-arp"))
+    if have == mode and complete:
+        return 0
+    if not complete:
+        # A `flush chain` (or a hand edit) left the table without all its rules:
+        # put them back in MODE (sets and pair counters stay).
+        switch_mode(mode)
+        print(f"nvx-spoof4: reglas incompletas repuestas en modo {mode}")
         return 0
     switch_mode(mode)
     print(f"nvx-spoof4: modo {have} -> {mode} (sets y contadores conservados)")

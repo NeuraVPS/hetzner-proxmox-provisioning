@@ -80,7 +80,9 @@ Mismo patrón que `nvx-node64` (`base/docs` de esa guarda y `scripts/despliega-n
   `scripts/adoptar-nodo-externo.sh` (fase tunnels) los instala con `put_heredoc` y comprueba el timer y la tabla.
 
 **Marcha atrás.** De modo: repetir el desplegador con el otro `--modo` (o, en el nodo, drop-in
-`MODE=count` + `systemctl start nvx-spoof4.service`). Total:
+`MODE=count` + `systemctl daemon-reload` + `systemctl start nvx-spoof4.service`). ⚠️ Con la
+persistencia puesta, un `nvx-spoof4.py --mode count` a mano NO es marcha atrás: el timer vuelve a
+aplicar el `MODE` del drop-in en ≤ 5 min. Total:
 `despliega-spoof4.py --quitar`, o en el nodo
 `systemctl disable --now nvx-spoof4.timer nvx-spoof4.service; python3 /usr/local/sbin/nvx-spoof4.py --remove`
 (deja los ficheros, inertes). Tests: `python3 -m unittest tests.test_nvx_spoof4` y el de netns.

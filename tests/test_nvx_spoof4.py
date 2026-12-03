@@ -142,6 +142,29 @@ class EnsureTests(unittest.TestCase):
         self.assertIn(('nft', '-f', '-'), calls)
         self.assertEqual(state['mode'], 'drop')
 
+    def test_incomplete_chain_is_rebuilt_in_mode(self):
+        """A table present but missing rules (a `flush chain`) is repaired, even
+        in the same mode, rules only (the sets stay)."""
+        for mode in ('count', 'drop'):
+            state = {'full': False}
+
+            def fake_sh(*args, stdin=None):
+                if args[:3] == ('nft', 'list', 'table'):
+                    full = mod.render('x', mode)
+                    if not state['full']:
+                        full = '\n'.join(l for l in full.splitlines() if 'comment "nv-spoof4' not in l)
+                    return subprocess.CompletedProcess(args, 0, full, '')
+                if args[:2] == ('nft', '-f'):
+                    self.assertTrue(stdin.startswith('flush chain bridge nvxspoof4 pre'))
+                    self.assertNotIn('set own4', stdin)
+                    state['full'] = True
+                return subprocess.CompletedProcess(args, 0, '', '')
+            env = {'NVX_SPOOF4_LOCK': os.path.join(tempfile.mkdtemp(), 'lock')}
+            with mock.patch.object(mod, 'sh', fake_sh), mock.patch.object(mod, 'table_exists', lambda: True), \
+                    mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mod.ensure(mode), 0)
+            self.assertTrue(state['full'], mode)
+
     def test_bad_mode_errors_without_touching(self):
         for bad in ('', 'DROP', 'x', 'both'):
             rc, calls = self.run_ensure(bad, True, 'count')
