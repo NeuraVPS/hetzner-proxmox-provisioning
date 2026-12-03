@@ -1621,6 +1621,16 @@ class CodexR15(unittest.TestCase):
         r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"))
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_an_absolute_folder_path_is_matched_by_its_name(self):
+        # Codex r16: /…/backups/<folder>/ is the same copy as <folder>
+        s = CodexR10._vm749(self)
+        absolute = f"/home/backups/{VM749_FOLDER}/"
+        r = s.run(absolute, "--into", "749", "--expect-server", SID749, "--disks", "scsi0", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("approval sha256", r.stdout)
+        fs = [json.loads(l) for l in (s.t / "fs.log").read_text().splitlines()]
+        self.assertIn(["remoteFolder", "==", VM749_FOLDER], fs)
+
 
 class RemovedForms(unittest.TestCase):
     def test_old_forms_abort_with_the_new_procedure(self):

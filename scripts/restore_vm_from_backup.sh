@@ -1496,12 +1496,14 @@ fi
 # so an old copy of "749" may belong to another customer's instance.
 if [[ -n "$DISKS_ARG" ]]; then
   rc=0
-  copy_owner_check "${ARG_FOLDER%/}" "$EXPECT_SERVER" || rc=$?
+  COPY_FOLDER="${ARG_FOLDER%/}"
+  COPY_FOLDER="${COPY_FOLDER##*/}"     # the producer's remoteFolder is the bare name (Codex r16: an absolute path too)
+  copy_owner_check "$COPY_FOLDER" "$EXPECT_SERVER" || rc=$?
   if [[ "$rc" -eq 7 ]]; then
     die "--disks: this pre-reinstall copy does not belong to servers/${EXPECT_SERVER} (see above): the VMID may have been reused by a new instance. Nothing was done: ESCALATE (runbook E)."
   elif [[ "$rc" -ne 0 ]]; then
-    [[ "${COPY_CHECKED:-}" == "${ARG_FOLDER%/}:${EXPECT_SERVER}" ]] \
-      || die "--disks: cannot read reinstall_backups from this node (Kademar?), so the owner of the copy is unknown. Nothing was done. Check from the workstation that its record says serverId ${EXPECT_SERVER} (runbook E) and re-run with COPY_CHECKED=${ARG_FOLDER%/}:${EXPECT_SERVER}"
+    [[ "${COPY_CHECKED:-}" == "${COPY_FOLDER}:${EXPECT_SERVER}" ]] \
+      || die "--disks: cannot read reinstall_backups from this node (Kademar?), so the owner of the copy is unknown. Nothing was done. Check from the workstation that its record says serverId ${EXPECT_SERVER} (runbook E) and re-run with COPY_CHECKED=${COPY_FOLDER}:${EXPECT_SERVER}"
     echo "NOTE: Firestore not readable here; the copy's owner was checked by the operator (COPY_CHECKED)." >&2
   fi
 fi
