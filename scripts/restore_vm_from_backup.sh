@@ -44,7 +44,7 @@ set -euo pipefail
 #
 # Since 19/11/2026 backups are written with `zstd -3 --long=30|31` (1-2 GiB
 # window, ~13 % smaller). Decompression therefore needs `zstd -d --long=31`
-# (plain `zstd -d` refuses with "Frame requires too much memory", rc 1) and up
+# (decompressing without that flag refuses with "Frame requires too much memory", rc 1) and up
 # to ~2 GiB of RAM on the restoring node. Older backups decompress identically.
 
 die() {
