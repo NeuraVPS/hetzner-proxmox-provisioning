@@ -420,7 +420,7 @@ Environment:
 Removed on 03/12/2026 (they chose or re-created a VMID): the positional
 [target_vmid], NEW-VM, RELOCATE (KEEP_UUIDS=1), the implicit DATA-RESTORE and
 the IN-PLACE restore to a VMID whose VM is gone. See the runbook (NeuraVPS
-docs/PREREINSTALL_BACKUP_RESTORE_RUNBOOK.md, "Restoring a full backup").
+docs/PREREINSTALL_BACKUP_RESTORE_RUNBOOK.md, "Restoring with restore_vm_from_backup.sh --into").
 EOF
 }
 
