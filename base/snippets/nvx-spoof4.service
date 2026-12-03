@@ -1,0 +1,16 @@
+[Unit]
+Description=NeuraVPS: guarda IPv4 anti-suplantacion 10.64 de los invitados (bridge nvxspoof4)
+# ⚠️ Mismo motivo que nvx-node64.service: /etc/nftables.conf empieza por
+# `flush ruleset`. NI Requires= NI Wants= sobre nftables.service. After= conserva
+# el orden; el timer repone la tabla si un flush la borra (<= 5 min) y PartOf=
+# la repone si alguien reinicia nftables mientras corre.
+After=nftables.service network-online.target pve-firewall.service
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+# MODE lo fija el operador por drop-in (Environment=MODE=count|drop); defecto drop.
+ExecStart=/usr/bin/python3 /usr/local/sbin/nvx-spoof4.py --ensure
+
+[Install]
+WantedBy=multi-user.target

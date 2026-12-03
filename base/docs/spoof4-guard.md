@@ -1,7 +1,7 @@
 # nvx-spoof4: guarda IPv4 anti-suplantación en los nodos
 
 **Estado (03/12/2026, plan acelerado con OK de Iván):** modo COUNT en toda la flota con VMs, y
-DROP en los pilotos 0000234 → 0000266 → 0000242. Todavía sin persistir. El drop en la flota y la
+DROP en los pilotos 0000234 → 0000266 → 0000242. La persistencia (unidad + timer, ver «Persistencia») está implementada en esta rama pero SIN desplegar. El drop en la flota y la
 persistencia solo llegan con 6–8 h de pilotos en drop sin incidencias y el conteo de la flota a
 ~24 h limpio.
 
@@ -52,6 +52,38 @@ A las 24 h, una unidad transitoria (`systemd-run --on-active=24h`,
   - una IP de otra VM tras una migración o restauración (el set es estático, así que no debería
     ocurrir);
   - DHCP (`0.0.0.0`, no cuenta por diseño).
+
+## Persistencia
+
+Mismo patrón que `nvx-node64` (`base/docs` de esa guarda y `scripts/despliega-node64.py`).
+
+- **Script:** `/usr/local/sbin/nvx-spoof4.py`. `--ensure` lee `MODE` del entorno (`count|drop`,
+  defecto **drop**; otro valor = error sin tocar nada). Tabla ausente → la carga ya en `MODE` (una
+  transacción, validada con `nft -c`). Presente en el mismo modo → **no hace nada** (sets y
+  contadores sobreviven). Presente en el otro modo → cambia solo las reglas (camino de `--mode`).
+  Lleva cerrojo (`/run/nvx-spoof4.lock`).
+- **Unidad:** `nvx-spoof4.service` (oneshot, `ExecStart=… --ensure`; `After=nftables.service
+  network-online.target pve-firewall.service`, `PartOf=nftables.service`, **sin** `Requires=`/`Wants=`
+  porque `/etc/nftables.conf` empieza por `flush ruleset`). `nvx-spoof4.timer`: 45 s tras el arranque
+  y cada 5 min, así que repone la tabla tras un flush en ≤ 5 min.
+- **Drop-in:** `/etc/systemd/system/nvx-spoof4.service.d/mode.conf` con `Environment=MODE=count|drop`.
+  Lo escribe el desplegador. **Altas nuevas (install.sh) y el nodo externo no llevan drop-in: arrancan
+  en drop por el defecto del script**, a propósito (un nodo nuevo no tiene VMs heredadas; igual que
+  node64). Para canario en un nodo concreto, poner el drop-in con `MODE=count`.
+- **`--mirar`:** una línea `TABLA=si|no MODO=count|drop|- SPOOF= ARP= TOTAL= PARES4= PARESARP= SERVICIO= TIMER=`.
+- **Desplegador (sandbox):** `scripts/despliega-spoof4.py --modo count|drop [--nodos a,b] [--hilos N]
+  [--base b1|b0] [--solo-mirar | --quitar]`. Orden por nodo: drop-in, `daemon-reload`, unidad y timer,
+  ejecutable, `enable`, `start` del timer y del servicio, `--mirar`, veredicto OK/MAL (sale 1 si hay
+  alguno MAL). Repetir el mismo modo no reinicia contadores; en los pilotos, que hoy tienen la tabla
+  cargada a mano, la tabla viva se conserva. Primero `--solo-mirar` para ver el estado.
+- **Fresh:** `install.sh` incrusta los tres ficheros y hace `systemctl enable` de servicio y timer;
+  `scripts/adoptar-nodo-externo.sh` (fase tunnels) los instala con `put_heredoc` y comprueba el timer y la tabla.
+
+**Marcha atrás.** De modo: repetir el desplegador con el otro `--modo` (o, en el nodo, drop-in
+`MODE=count` + `systemctl start nvx-spoof4.service`). Total:
+`despliega-spoof4.py --quitar`, o en el nodo
+`systemctl disable --now nvx-spoof4.timer nvx-spoof4.service; python3 /usr/local/sbin/nvx-spoof4.py --remove`
+(deja los ficheros, inertes). Tests: `python3 -m unittest tests.test_nvx_spoof4` y el de netns.
 
 ## Pruebas
 

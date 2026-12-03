@@ -1,0 +1,10 @@
+[Unit]
+Description=NeuraVPS: reconcilia la guarda IPv4 anti-suplantacion 10.64
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

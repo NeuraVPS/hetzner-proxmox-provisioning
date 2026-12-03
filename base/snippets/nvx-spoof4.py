@@ -28,19 +28,29 @@ SOLO las reglas de la cadena en una transaccion (flush chain + reglas),
 validada antes con nft -c: own4, hit4 y hitarp (y sus contadores) se quedan.
 Marcha atras: `--mode count` o `--remove`.
 
-NO persiste: no toca /etc/nftables.conf ni crea unidades. Un reinicio la quita.
+PERSISTENCIA (03/12): `--ensure` + nvx-spoof4.service/.timer (patron de nvx-node64).
+`--ensure` lee MODE del entorno (count|drop; defecto drop; otro valor = error, sin
+tocar nada) y reconcilia: tabla ausente -> la carga ya en MODE (una transaccion,
+validada con nft -c); presente en el mismo modo -> NO HACE NADA (sets y contadores
+sobreviven); presente en el otro modo -> mismo camino que --mode. Idempotente: el
+timer lo corre cada 5 min y repone la tabla tras un `flush ruleset`. El script se
+instala en /usr/local/sbin/nvx-spoof4.py; MODE lo fija un drop-in del servicio.
+Sin --ensure no se persiste nada: --apply-count / --mode siguen siendo manuales.
 
 Uso (en el nodo, como root):
     nvx-spoof4.py                 SIMULACRO: genera la tabla y la valida con nft -c
     nvx-spoof4.py --apply-count   carga la tabla en modo count (una transaccion)
     nvx-spoof4.py --mode drop     tabla presente: pasa sus reglas a drop (una transaccion)
     nvx-spoof4.py --mode count    tabla presente: vuelve a count (marcha atras)
+    nvx-spoof4.py --ensure        reconcilia con MODE=count|drop del entorno (defecto drop)
+    nvx-spoof4.py --mirar         estado en UNA linea KEY=VALOR (TABLA, MODO, SPOOF, ARP, TOTAL, ...)
     nvx-spoof4.py estado          contadores y pares tap . IP contados
     nvx-spoof4.py volcar FICHERO  como estado, a un fichero (para el temporizador)
     nvx-spoof4.py --remove        nft delete table bridge nvxspoof4
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import subprocess
@@ -85,11 +95,15 @@ def current_mode(out: str) -> str:
     return "drop" if re.search(r"\bdrop\b", body) else "count"
 
 
-def render(stamp: str) -> str:
+def render(stamp: str, mode: str = "count") -> str:
+    """The whole table, loaded directly in `mode` (count|drop)."""
+    if mode not in ("count", "drop"):
+        raise ValueError(f"modo invalido: {mode}")
+    desc = "(descarta)" if mode == "drop" else "(sin drop)"
     els = ",\n        ".join(own_elements())
-    chain = "\n        ".join(rules("count"))
+    chain = "\n        ".join(rules(mode))
     return f"""table bridge {TABLE} {{
-    comment "nvx-spoof4 modo=count (sin drop) desde {stamp}"
+    comment "nvx-spoof4 modo={mode} {desc} desde {stamp}"
     set own4 {{
         type ifname . ipv4_addr
         size 65536
@@ -154,6 +168,72 @@ def estado() -> str:
     return "\n".join(lines) + "\n"
 
 
+def switch_mode(mode: str) -> None:
+    """Swap the chain's rules on the loaded table (one transaction, nft -c first)."""
+    text = render_mode(mode)
+    check(text)
+    r = sh("nft", "-f", "-", stdin=text)
+    if r.returncode != 0:
+        sys.exit(f"ABORTO al cambiar de modo (transaccion atomica, sigue como estaba): {r.stderr.strip()}")
+    now = current_mode(sh("nft", "list", "table", "bridge", TABLE).stdout)
+    if now != mode:
+        sys.exit(f"ABORTO: tras el cambio el modo es {now}, no {mode}")
+
+
+def ensure(mode: str) -> int:
+    """Reconcile the live table with `mode`. Idempotent; never touches a table
+    that is already right (counters and sets survive)."""
+    if mode not in ("count", "drop"):
+        print("nvx-spoof4: MODE debe ser count o drop", file=sys.stderr)
+        return 2
+    with open(os.environ.get("NVX_SPOOF4_LOCK", "/run/nvx-spoof4.lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _ensure_locked(mode)
+
+
+def _ensure_locked(mode: str) -> int:
+    if not table_exists():
+        text = render(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"), mode)
+        check(text)
+        r = sh("nft", "-f", "-", stdin=text)
+        if r.returncode != 0:
+            print(f"nvx-spoof4: ERROR al cargar (transaccion atomica, no quedo nada): {r.stderr.strip()}",
+                  file=sys.stderr)
+            return 1
+        print(f"nvx-spoof4: tabla repuesta en modo {mode}")
+        return 0
+    have = current_mode(sh("nft", "list", "table", "bridge", TABLE).stdout)
+    if have == mode:
+        return 0
+    switch_mode(mode)
+    print(f"nvx-spoof4: modo {have} -> {mode} (sets y contadores conservados)")
+    return 0
+
+
+def unit(prop: str, name: str) -> str:
+    out = sh("systemctl", prop, name).stdout.strip()
+    return out.split()[0] if out else "?"
+
+
+def mirar() -> str:
+    tail = (f"SERVICIO={unit('is-enabled', 'nvx-spoof4.service')} "
+            f"TIMER={unit('is-enabled', 'nvx-spoof4.timer')}")
+    if not table_exists():
+        return f"TABLA=no MODO=- SPOOF=0 ARP=0 TOTAL=0 PARES4=0 PARESARP=0 {tail}"
+    out = sh("nft", "list", "table", "bridge", TABLE).stdout
+
+    def pk(tag: str) -> str:
+        c = re.search(r'counter packets (\d+) bytes \d+ (?:drop )?comment "' + re.escape(tag) + '"', out)
+        return c.group(1) if c else "?"
+
+    def pares(name: str) -> int:
+        s = sh("nft", "list", "set", "bridge", TABLE, name).stdout
+        return len(re.findall(r'"[^"]+" \. [0-9.]+ counter packets', s))
+
+    return (f"TABLA=si MODO={current_mode(out)} SPOOF={pk('nv-spoof4')} ARP={pk('nv-spoof4-arp')} "
+            f"TOTAL={pk('nv-spoof4-total')} PARES4={pares('hit4')} PARESARP={pares('hitarp')} {tail}")
+
+
 def main() -> None:
     args = sys.argv[1:]
     if args[:1] == ["estado"]:
@@ -167,6 +247,11 @@ def main() -> None:
             fh.write(re.sub(r"set own4 \{.*?\n\t\}\n", "set own4 { ... }\n", full, flags=re.S))
         print(f"volcado en {args[1]}")
         return
+    if args[:1] == ["--mirar"]:
+        print(mirar())
+        return
+    if args[:1] == ["--ensure"]:
+        sys.exit(ensure(os.environ.get("MODE", "drop")))
     if args[:1] == ["--remove"]:
         if not table_exists():
             print("tabla ausente: nada que quitar")
@@ -181,14 +266,7 @@ def main() -> None:
             sys.exit("uso: --mode count|drop")
         if not table_exists():
             sys.exit("ABORTO: tabla ausente; primero --apply-count")
-        text = render_mode(args[1])
-        check(text)
-        r = sh("nft", "-f", "-", stdin=text)
-        if r.returncode != 0:
-            sys.exit(f"ABORTO al cambiar de modo (transaccion atomica, sigue como estaba): {r.stderr.strip()}")
-        now = current_mode(sh("nft", "list", "table", "bridge", TABLE).stdout)
-        if now != args[1]:
-            sys.exit(f"ABORTO: tras el cambio el modo es {now}, no {args[1]}")
+        switch_mode(args[1])
         print(f"modo {args[1]} aplicado (sets y contadores de pares conservados, sin persistir)")
         print(estado(), end="")
         return

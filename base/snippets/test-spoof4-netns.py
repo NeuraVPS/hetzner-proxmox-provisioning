@@ -13,6 +13,9 @@ nodes) and two guests behind `tap229i0` / `tap230i0`. Proves:
      --mode count puts traffic back (rollback)
   5. a bare --apply-drop is refused; a second --apply-count is a no-op
   6. volcar writes the report; --remove deletes the table
+  7. --ensure (MODE env): absent -> loads directly in MODE=drop; a second run is a
+     no-op that keeps counters and pairs; MODE=count switches back; a bad MODE
+     fails without touching; --mirar prints one KEY=VALUE line
 Run: python3 base/snippets/test-spoof4-netns.py
 """
 import os
@@ -143,6 +146,45 @@ def run_inside():
         ok("table gone", sh("nft", "list", "table", "bridge", "nvxspoof4", check=False).returncode != 0)
         r = sh(*SCRIPT, "--mode", "drop", check=False)
         ok("--mode without a table refused", r.returncode != 0 and "tabla ausente" in (r.stdout + r.stderr))
+        print("7) --ensure + --mirar")
+        def ens(mode):
+            env = dict(os.environ, NVX_SPOOF4_LOCK=str(Path(tempfile.mkdtemp()) / "lock"))
+            if mode is not None:
+                env["MODE"] = mode
+            return subprocess.run([*SCRIPT, "--ensure"], capture_output=True, text=True, env=env)
+        r = ens("bogus")
+        ok("bad MODE fails and loads nothing", r.returncode != 0
+           and sh("nft", "list", "table", "bridge", "nvxspoof4", check=False).returncode != 0)
+        ok("--mirar with no table", "TABLA=no MODO=-" in sh(*SCRIPT, "--mirar").stdout)
+        ok("absent -> loaded in MODE=drop", ens("drop").returncode == 0)
+        mi = sh(*SCRIPT, "--mirar").stdout.strip()
+        ok("--mirar: one line, TABLA=si MODO=drop", "\n" not in mi and "TABLA=si MODO=drop" in mi)
+        ok("table comment says drop", 'modo=drop (descarta)' in sh("nft", "list", "table", "bridge", "nvxspoof4").stdout)
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        g(229, "ip", "neigh", "flush", "dev", "eth0")
+        g(230, "ip", "addr", "flush", "dev", "eth0")
+        g(230, "ip", "addr", "add", "10.64.0.229/16", "dev", "eth0")
+        ok("ensure-loaded drop cuts the spoofer", g(230, "ping", "-c2", "-W1", "10.64.255.1", check=False).returncode != 0)
+        before = sh(*SCRIPT, "--mirar").stdout.strip()
+        kv = lambda t: dict(x.split("=") for x in t.split())
+        ok("pairs and drops counted", int(kv(before)["PARES4"]) + int(kv(before)["PARESARP"]) > 0
+           and int(kv(before)["SPOOF"]) + int(kv(before)["ARP"]) > 0)
+        r = ens("drop")
+        ok("same mode: no-op (no output)", r.returncode == 0 and not r.stdout.strip())
+        ok("counters and pairs survive the no-op", sh(*SCRIPT, "--mirar").stdout.strip().split(" SERVICIO")[0]
+           == before.split(" SERVICIO")[0])
+        ok("MODE unset defaults to drop (no-op on a drop table)", ens(None).returncode == 0
+           and "MODO=drop" in sh(*SCRIPT, "--mirar").stdout)
+        ok("MODE=count switches back", ens("count").returncode == 0 and "MODO=count" in sh(*SCRIPT, "--mirar").stdout)
+        after = kv(sh(*SCRIPT, "--mirar").stdout.strip())
+        ok("switch kept the pairs", after["PARES4"] == kv(before)["PARES4"] and after["PARESARP"] == kv(before)["PARESARP"])
+        sh("ip", "neigh", "flush", "dev", "vmbr0")
+        g(230, "ip", "neigh", "flush", "dev", "eth0")
+        ok("count passes the spoofer again", g(230, "ping", "-c2", "-W1", "10.64.255.1", check=False).returncode == 0)
+        sh(*SCRIPT, "--remove")
+        ok("ensure after a flush restores the table", ens("count").returncode == 0
+           and "TABLA=si MODO=count" in sh(*SCRIPT, "--mirar").stdout)
+        sh(*SCRIPT, "--remove")
         print("ALL OK")
     finally:
         for p in procs:
