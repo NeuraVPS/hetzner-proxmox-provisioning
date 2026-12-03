@@ -94,6 +94,10 @@ En ellos rc 0 tiene que significar «aplicado», así que se aplican dos reglas
 más:
 
 - **W3 nunca se admite.** La nueva debe devolver 75.
+- **Comandos externos iguales** (Codex r7 #5): con rc 0 nueva, los comandos que no son
+  `nft`/`ip` (recarga de nginx, `systemctl`…) tienen que ser IGUALES a los de la vieja o a
+  los de la referencia, no un subconjunto. Omitir un efecto externo ahí también sería
+  «confirmado sin aplicar».
 - **W2 con rc 0 nueva solo se admite si la nueva acaba en el mismo estado de
   kernel y de ficheros que la REFERENCIA.** La referencia es la versión
   desplegada ejecutada sobre el almacén limpio (sin el fallo inyectado ni el

@@ -138,6 +138,21 @@ class W2OnConfirmingPaths(unittest.TestCase):
         self.assertEqual(bad, [])
         self.assertEqual({d["rule"] for d in ok}, {"fault:conserva_red", "estado_final:explicado_por_sus_diferencias"})
 
+    def test_confirming_rc0_cannot_omit_an_external_effect(self):
+        # Codex r7 #5: rc 0 everywhere, identical kernel/files hashes; the old
+        # one and the reference reload nginx, the new one omits it
+        reload = [{"cmd": "systemctl", "args": ["reload", "nginx"], "rc": 0}]
+        old = [rec(0, FW, 0, cmds=reload)]
+        new = [rec(0, FW, 0)]
+        bad, _ok = run(old, new, [rec(0, FW, 0, cmds=reload)])
+        self.assertIn("cmds", {d["what"] for d in bad})
+        # equal to the reference (which did not reload either): admitted
+        bad, ok = run(old, new, [rec(0, FW, 0)])
+        self.assertEqual(bad, [])
+        # off a confirming path the sub-multiset rule stays
+        bad, _ok = run([rec(0, PLAIN, 0, cmds=reload)], [rec(0, PLAIN, 0)], [rec(0, PLAIN, 0, cmds=reload)])
+        self.assertEqual(bad, [])
+
     def test_confirming_pending_keeps_network_without_reference(self):
         old = [rec(0, FW, 0, kernel=TOUCHED, cmds=NFT, khash=K_AFTER)]
         new = [rec(0, FW, 75)]
