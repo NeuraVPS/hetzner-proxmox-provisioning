@@ -54,8 +54,10 @@ are compared EXACTLY even inside the synthetic variant: no rule applies.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
+from collections import Counter
 
 EXIT_PENDING = 75
 
@@ -64,7 +66,7 @@ EXIT_PENDING = 75
 RULES: list = []
 
 
-_FLAG_ARG = re.compile(r"^(rdp|samba|ssh|internet|ipv6)=", re.I)
+_FLAG_ARG = re.compile(r"^(rdp|samba|ssh|internet|ipv6|node)=", re.I)
 
 
 def confirms_change(step: dict) -> bool:
@@ -108,14 +110,104 @@ def _removed_added(kdiff: dict):
     return rem, add
 
 
-def _state_entries(files: dict):
-    for p, txt in (files or {}).items():
-        if p.endswith("/state.json") and txt:
-            try:
-                return json.loads(txt)
-            except ValueError:
-                return None
+def _load_json(txt):
+    if txt is None:
+        return None
+    try:
+        v = json.loads(txt)
+    except ValueError:
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def _vm_index(doc):
+    """(by_vmid, rest) for a JSON file keyed by VMID, or None: state.json
+    ({"<vmid>": {...}}) and documents with `entries: [{vmid: ...}]`
+    (ipv6-policy.json)."""
+    if not isinstance(doc, dict):
+        return None
+    if doc and all(str(k).isdigit() for k in doc):
+        return ({str(k): v for k, v in doc.items()}, {})
+    ent = doc.get("entries")
+    if isinstance(ent, list) and all(isinstance(e, dict) and "vmid" in e for e in ent):
+        by = {}
+        for e in ent:
+            by.setdefault(str(e["vmid"]), []).append(e)
+        return (by, {k: v for k, v in doc.items() if k != "entries"})
     return None
+
+
+def vm_tokens_from(state: dict, docs=(), ipv6_policy=None) -> dict:
+    """vmid -> identity tokens, from the pristine state.json entries and the
+    server docs: private IPv4, IPv6 (compressed), RDP/SMB/SSH ports and the
+    dedicated pair. Shared egress IPs are NOT tokens (many VMs share them)."""
+    out = {}
+    for k, e in (state or {}).items():
+        if not str(k).isdigit() or not isinstance(e, dict):
+            continue
+        t = out.setdefault(int(k), set())
+        for f in ("ipv4", "egressDedHel", "egressDedFsn"):
+            if e.get(f):
+                t.add(str(e[f]))
+        if e.get("ipv6"):
+            try:
+                t.add(str(ipaddress.ip_address(str(e["ipv6"]))))
+            except ValueError:
+                t.add(str(e["ipv6"]))
+        for f in ("rdp", "samba", "ssh"):
+            if isinstance(e.get(f), int):
+                t.add(str(e[f]))
+    for e in ((ipv6_policy or {}).get("entries") or []):
+        if isinstance(e, dict) and str(e.get("vmid", "")).isdigit():
+            t = out.setdefault(int(e["vmid"]), set())
+            for f in ("public", "target"):
+                if e.get(f):
+                    try:
+                        t.add(str(ipaddress.ip_address(str(e[f]))))
+                    except ValueError:
+                        pass
+    for d in docs or ():
+        try:
+            v = int(str(d.get("proxmoxId")))
+        except (TypeError, ValueError):
+            continue
+        t = out.setdefault(v, set())
+        if d.get("ipv6"):
+            try:
+                t.add(str(ipaddress.ip_address(str(d["ipv6"]))))
+            except ValueError:
+                pass
+        ded = d.get("egressDedicatedIpv4") if isinstance(d.get("egressDedicatedIpv4"), dict) else {}
+        for x in ded.values():
+            if isinstance(x, str) and x.count(".") == 3:
+                t.add(x)
+    return {v: sorted(t) for v, t in out.items()}
+
+
+_INNER_LIST = re.compile(r"\{([^{}]*)\}")
+
+
+def _fragments(text: str):
+    """Text split into comparable fragments: a line without `{...}` is one
+    fragment; a line with lists gives ONE fragment per list element, carrying
+    the text before its list (`add element ip nat egress_fsn4 { a }`, or a
+    one-line `map x { ...; elements = { a, b } }`). Attributing the element
+    then attributes the change; the list prefix never shows up alone."""
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        groups = list(_INNER_LIST.finditer(line))
+        if not groups:
+            out.append(line)
+            continue
+        for m in groups:
+            head = line[:m.start()].strip()
+            for e in m.group(1).split(","):
+                if e.strip():
+                    out.append(f"{head} {{ {e.strip()} }}")
+    return out
 
 
 class FaultPolicy(Exact):
@@ -123,8 +215,72 @@ class FaultPolicy(Exact):
     conservative — it keeps the network (removes / changes nothing the old one
     kept, adds nothing the old one did not add) or answers pending (75)."""
 
-    def __init__(self, fault):
+    def __init__(self, fault, vm_tokens=None, pristine=None):
         self.fault = fault
+        # vmid -> identity tokens (private IPv4, IPv6, RDP/SMB/SSH ports,
+        # dedicated pair): which kernel / file lines belong to a VM
+        self.vm_tokens = vm_tokens or {}
+        # path -> content of the file in the pristine state (None if absent)
+        self.pristine = pristine or (lambda path: None)
+        self._rx = {}
+
+    @staticmethod
+    def _step_vms(step) -> list:
+        """The VMs a step may affect: its vmid, or the explicit list of the
+        synthetic VMs (full sync / sync egress over the synthetic docs)."""
+        if step.get("vms") is not None:
+            return [int(v) for v in step["vms"]]
+        return [int(step["vmid"])] if step.get("vmid") is not None else []
+
+    def _regex(self, vmid):
+        if vmid not in self._rx:
+            toks = sorted(self.vm_tokens.get(vmid) or (), key=len, reverse=True)
+            self._rx[vmid] = (re.compile(r"(?<![0-9A-Za-z.:])(" + "|".join(re.escape(t) for t in toks)
+                                         + r")(?![0-9A-Za-z.:])") if toks else None)
+        return self._rx[vmid]
+
+    def _belongs(self, line, vms) -> bool:
+        return any(rx is not None and rx.search(line) for rx in (self._regex(v) for v in vms))
+
+    def _files_ok(self, o, n, vms) -> bool:
+        fo, fn = o["files_changed"] or {}, n["files_changed"] or {}
+        allowed = {str(v) for v in vms}
+        for path in sorted(set(fo) | set(fn)):
+            if path in fo and path in fn and fo[path] == fn[path]:
+                continue
+            pr_raw = self.pristine(path)
+            pr = _vm_index(_load_json(pr_raw)) if pr_raw is not None else ({}, {})
+            so = _vm_index(_load_json(fo[path])) if path in fo else pr
+            sn = _vm_index(_load_json(fn[path])) if path in fn else pr
+            if pr is not None and so is not None and sn is not None:
+                # JSON indexed by VMID (state.json, ipv6-policy.json entries):
+                # every VM entry equal to the old one's except the step's VMs,
+                # which may be the old one's or the pristine one (kept); the
+                # rest of the document identical (Codex r6 #4)
+                if so[1] != sn[1]:
+                    return False
+                for k in set(so[0]) | set(sn[0]):
+                    a, b = so[0].get(k), sn[0].get(k)
+                    if a == b:
+                        continue
+                    if k not in allowed or b not in (a, pr[0].get(k)):
+                        return False
+                continue
+            if path in fn:
+                return False             # the new one changed a file differently / the old did not
+            # the old one changed it, the new one left it as it was: only
+            # fragments of the step's VMs. Fragments, not lines: the persisted
+            # .nft files keep a whole `elements = { a, b, ... }` on ONE line,
+            # so dropping one VM's element would otherwise show as a line
+            # without that VM's token
+            before = Counter(_fragments(self.pristine(path) or ""))
+            after = Counter(_fragments(fo[path] or ""))
+            # fragments the old one removed or added (multiset difference:
+            # linear, order-insensitive, enough to attribute them to a VM)
+            changed = list((before - after).elements()) + list((after - before).elements())
+            if not changed or not all(self._belongs(l, vms) for l in changed):
+                return False
+        return True
 
     def match(self, d, o, n, r=None):
         rid = super().match(d, o, n, r)
@@ -147,31 +303,28 @@ class FaultPolicy(Exact):
             # rc 0 on a confirming path while doing less than the old one: only
             # valid if the right state was already there (== reference run)
             return None
+        vms = self._step_vms(d.get("step") or {})
         if what == "kernel":
+            # the new one does nothing the old one did not do, and what it does
+            # NOT do (old-only lines) concerns ONLY the step's VMs (Codex r6 #4)
             ro, ao = _removed_added(o["kernel_changed"])
             rn, an = _removed_added(n["kernel_changed"])
-            return "fault:conserva_red" if rn <= ro and an <= ao else None
-        if what == "cmds":
-            # judged by their effect (kernel / files / writes); conntrack -D only if the old did it
-            co = [c for c in o["cmds"] if c["cmd"] == "conntrack" and "-D" in c["args"]]
-            cn = [c for c in n["cmds"] if c["cmd"] == "conntrack" and "-D" in c["args"]]
-            return "fault:conserva_red" if all(c in co for c in cn) else None
-        if what == "files":
-            fo, fn = o["files_changed"] or {}, n["files_changed"] or {}
-            if all(p in fo and fo[p] == t for p, t in fn.items()):
-                return "fault:conserva_red"          # new changed nothing the old did not change the same way
-            so, sn = _state_entries(fo), _state_entries(fn)
-            v = str(d["step"].get("vmid"))
-            if so is None and sn is None:
+            if not (rn <= ro and an <= ao):
                 return None
-            # the new one may leave state.json untouched (kept) or write the same entry
-            if sn is None:
-                return "fault:conserva_red"
-            if so is not None and sn.get(v) == so.get(v):
-                return "fault:conserva_red"
-            return None
+            less = (ro - rn) | (ao - an)
+            return "fault:conserva_red" if all(self._belongs(l, vms) for _k, l in less) else None
+        if what == "cmds":
+            # nft / ip are judged by their effect on the kernel (above); every
+            # OTHER command (conntrack -D, systemctl, systemd-run, nginx, ssh,
+            # scp...) must be an exact sub-multiset of the old one's
+            def ext(cmds):
+                return Counter(json.dumps(c, sort_keys=True, default=str) for c in cmds
+                               if c and c[0] not in ("nft", "ip"))
+            return "fault:conserva_red" if not (ext(d["new"]) - ext(d["old"])) else None
+        if what == "files":
+            return "fault:conserva_red" if self._files_ok(o, n, vms) else None
         if what == "writes":
-            return "fault:conserva_red" if all(w in o["writes"] for w in n["writes"]) else None
-        if what == "state_hash":
-            return "fault:conserva_red"      # each step is judged by its own deltas above
+            return "fault:conserva_red" if not (
+                Counter(json.dumps(w, sort_keys=True, default=str) for w in d["new"])
+                - Counter(json.dumps(w, sort_keys=True, default=str) for w in d["old"])) else None
         return None

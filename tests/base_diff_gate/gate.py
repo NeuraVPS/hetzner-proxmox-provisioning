@@ -144,6 +144,25 @@ def categories(fs: dict, state: dict) -> dict:
     return {k: sorted(x) for k, x in cats.items()}
 
 
+def migration_targets(fs: dict, state: dict) -> dict:
+    """vmid -> (origin node, destination node) for the migration path
+    (`migrate_vm.sh`: `sync <vmid> <ipv6> node=<destination>`, a CONFIRMING
+    path): Kademar 266 VMs go to the busiest AX162 node and the others to
+    Kademar (both directions of the ip6gre tunnel), as in production."""
+    nodes = {}
+    for v, e in state.items():
+        if str(v).isdigit() and isinstance(e, dict) and e.get("nodeId"):
+            nodes[int(v)] = e["nodeId"]
+    count = {}
+    for n in nodes.values():
+        count[n] = count.get(n, 0) + 1
+    kdm = sorted(n for n in count if "0000266" in n)
+    ax = sorted((n for n in count if "AX162" in n), key=lambda n: (-count[n], n))
+    if not kdm or not ax:
+        return {}
+    return {v: (n, ax[0] if n in kdm else kdm[0]) for v, n in nodes.items()}
+
+
 def plan_steps(fs: dict, state: dict, vmids_mode: str, seed: int = 20261202, fw_sample: int = 300):
     all_v = sorted({_int_vmid(d.get("proxmoxId")) for d in fs.get("servers", {}).values()
                     if _int_vmid(d.get("proxmoxId")) is not None}
@@ -180,6 +199,26 @@ def plan_steps(fs: dict, state: dict, vmids_mode: str, seed: int = 20261202, fw_
     rnd = random.Random(seed + 1)
     nat64 = sorted(rnd.sample([v for v in vm if v in ipv6], min(40, len([v for v in vm if v in ipv6]))))
     steps += [{"argv": ["sync", str(v), ipv6[v]], "kind": "nat64", "vmid": v} for v in nat64]
+    # migration (confirming path, Codex r6 #5): there and back, Kademar both ways
+    mig = migration_targets(fs, state)
+    kdm_vms = [v for v in cats["kademar_266"] if v in vm and v in ipv6 and v in mig]
+    others = [v for v in vm if v in ipv6 and v in mig and v not in set(cats["kademar_266"])]
+    moved = sorted(set(kdm_vms[:10]) | set(rnd.sample(others, min(20, len(others)))))
+    for v in moved:
+        steps.append({"argv": ["sync", str(v), ipv6[v], f"node={mig[v][1]}"], "kind": "migrate", "vmid": v})
+        steps.append({"argv": ["sync", str(v), ipv6[v], f"node={mig[v][0]}"], "kind": "migrate_back",
+                      "vmid": v})
+    # explicit flags (confirming path): change, then back to the VM's own flags
+    flagged = sorted(rnd.sample([v for v in vm if v in ipv6 and isinstance(state.get(str(v)), dict)],
+                                min(20, len(vm))))
+    for v in flagged:
+        e = state[str(v)]
+        back = [f"{k}={int(bool(e.get(f, True)))}" for k, f in
+                (("rdp", "rdpEnabled"), ("samba", "sambaEnabled"), ("ssh", "sshEnabled"),
+                 ("internet", "internetEnabled"))]
+        steps.append({"argv": ["sync", str(v), ipv6[v], "rdp=0", "internet=0"], "kind": "flags",
+                      "vmid": v})
+        steps.append({"argv": ["sync", str(v), ipv6[v]] + back, "kind": "flags_back", "vmid": v})
     dels = sorted(set(cats["deleting"]) & set(vm))[:30]
     dels += sorted(rnd.sample([v for v in vm if v not in dels], min(10, len(vm))))
     steps += [{"argv": ["sync", str(v), "del"], "kind": "del", "vmid": v} for v in sorted(set(dels))]
@@ -195,6 +234,12 @@ def fault_steps(fs: dict, state: dict, cats: dict, vm: list, seed: int = 7):
     live = [v for v in vm if v not in cats["deleting"]]
     sample = sorted(set(rnd.sample(live, min(120, len(live)))) | set(cats["deleting"][:30])
                     | set(cats["odd_proxmoxId"][:10]) | set(cats["kademar_266"][:10]))
+    mig = migration_targets(fs, state)
+    ipv6 = {}
+    for d in fs.get("servers", {}).values():
+        v = _int_vmid(d.get("proxmoxId"))
+        if v is not None and d.get("ipv6") and not d.get("deletionStatus"):
+            ipv6.setdefault(v, d["ipv6"])
     out = []
     for fault in ("text_query", "fs_down", "deleting_first", "type_flip"):
         st = []
@@ -203,9 +248,12 @@ def fault_steps(fs: dict, state: dict, cats: dict, vm: list, seed: int = 7):
             st.append({"argv": ["sync", str(v)], "kind": "vmid", "vmid": v, "fault": f})
             st.append({"argv": ["sync", str(v), "--require-ipv6-policy"], "kind": "vmid_fw",
                        "vmid": v, "fault": f})
+            if v in mig and v in ipv6:
+                st.append({"argv": ["sync", str(v), ipv6[v], f"node={mig[v][1]}"], "kind": "migrate",
+                           "vmid": v, "fault": f})
         if fault in ("fs_down", "text_query"):
-            st.append({"argv": ["sync"], "kind": "full", "fault": fault})
-            st.append({"argv": ["sync", "egress"], "kind": "egress", "fault": fault})
+            st.append({"argv": ["sync"], "kind": "full", "fault": fault, "vms": []})
+            st.append({"argv": ["sync", "egress"], "kind": "egress", "fault": fault, "vms": []})
         for x in st:
             x["reset"] = True
         out.append((fault, st, sample))
@@ -344,10 +392,26 @@ def _net_setup(b: Path, seq: Path):
     _sh("ip", "-batch", "-", input="\n".join(batch) + "\n", check=False)
     _sh("ip", "link", "set", "lo", "up")
     _routes_and_addrs(b)
-    rs, emptied = strip_dynamic_sets((b / "ruleset.nft").read_text(), _scripts_text())
+    snap_rs = (b / "ruleset.nft").read_text()
+    rs, removed = strip_dynamic_sets(snap_rs, _scripts_text())
     (seq / "ruleset-loaded.nft").write_text(rs)
     _sh("nft", "-f", str(seq / "ruleset-loaded.nft"))
-    return emptied
+    # the initial ruleset of the sandbox = the snapshot except EXACTLY the
+    # listed timer elements (Codex r6 #3); otherwise the harness fails
+    diffs = check_loaded_ruleset(snap_rs, _sh("/usr/bin/nft", "list", "ruleset").stdout, removed)
+    (seq / "timer_elements_removed.json").write_text(json.dumps(
+        {"removed": removed, "by_set": _count_by_set(removed), "load_diffs": diffs}, indent=1))
+    if diffs:
+        raise RuntimeError(f"sandbox ruleset != snapshot minus timer elements: {diffs[:3]}")
+    return _count_by_set(removed)
+
+
+def _count_by_set(removed) -> dict:
+    out = {}
+    for f, t, n, _e in removed:
+        k = f"{f} {t} {n}"
+        out[k] = out.get(k, 0) + 1
+    return out
 
 
 def _routes_and_addrs(b: Path):
@@ -372,40 +436,187 @@ def _scripts_text() -> str:
     return os.environ.get("GATE_SCRIPTS_TEXT_FILE") and Path(os.environ["GATE_SCRIPTS_TEXT_FILE"]).read_text() or ""
 
 
-_SET_HDR = re.compile(r"^\t(set|map) (\S+) \{")
+_TABLE_HDR = re.compile(r"^table (\S+) (\S+) \{\s*$")
+_BLOCK_HDR = re.compile(r"^\t(.+?) (\S+) \{\s*$")
+_ELEM_START = re.compile(r"^(\s*)elements = \{(.*)$")
+_STATS = re.compile(r"\b(packets|bytes) \d+")
+
+
+def _split_top(text: str, sep: str = ",") -> list:
+    """Split on `sep` outside double quotes."""
+    out, cur, q = [], [], False
+    for ch in text:
+        if ch == '"':
+            q = not q
+        if ch == sep and not q:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _unquoted(text: str) -> str:
+    return re.sub(r'"[^"]*"', '""', text)
+
+
+def _elem_dynamic(e: str) -> bool:
+    """An element with a REAL kernel timer: `timeout` / `expires` outside quotes."""
+    return bool(re.search(r"\b(expires|timeout)\b", _unquoted(e)))
+
+
+def _norm_elem(e: str) -> str:
+    return re.sub(r"\s+", " ", _STATS.sub(r"\1 0", e)).strip()
+
+
+def _norm_fmt(line: str) -> str:
+    """Only formatting differences between nft versions (snapshot printed by
+    the base's nft, sandbox by the local one): the `# count N` annotation of
+    set sizes and quotes around flowtable device names."""
+    line = re.sub(r" # count \d+$", "", line)
+    if line.startswith("devices = {"):
+        line = line.replace('"', "")
+    return line
+
+
+def parse_ruleset(text: str):
+    """Structural view of `nft list ruleset`: [(key, kind, payload)] where key =
+    (family, table, block header, block name); kind "line" (a normalized line
+    of the block) or "elements" (list of the set/map elements). Comments in
+    chains can never be attributed to a set: blocks are delimited by their
+    own header and closing brace, per family and table (Codex r6 #3)."""
+    out = []
+    fam = tab = None
+    blk = None
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _TABLE_HDR.match(line)
+        if m:
+            fam, tab, blk = m.group(1), m.group(2), None
+            out.append(((fam, tab, "", ""), "line", line))
+            i += 1
+            continue
+        if line == "}" and fam is not None:
+            out.append(((fam, tab, "", ""), "line", line))
+            fam = tab = blk = None
+            i += 1
+            continue
+        if fam is not None:
+            m = _BLOCK_HDR.match(line)
+            if m and blk is None:
+                blk = (m.group(1), m.group(2))
+                out.append(((fam, tab) + blk, "line", line))
+                i += 1
+                continue
+            if line == "\t}" and blk is not None:
+                out.append(((fam, tab) + blk, "line", line))
+                blk = None
+                i += 1
+                continue
+            m = _ELEM_START.match(line)
+            if m and blk is not None:
+                body, depth = [m.group(2)], 1
+                # collect until the closing brace of `elements = {` (quote-aware)
+                txt = m.group(2)
+                while True:
+                    done = False
+                    q = False
+                    cnt = 0
+                    for ch in txt:
+                        if ch == '"':
+                            q = not q
+                        elif not q and ch == "{":
+                            depth += 1
+                        elif not q and ch == "}":
+                            depth -= 1
+                            if depth == 0:
+                                done = True
+                                break
+                        cnt += 1
+                    if done:
+                        body[-1] = txt[:cnt]
+                        break
+                    i += 1
+                    txt = lines[i]
+                    body.append(txt)
+                elems = [e.strip() for e in _split_top(" ".join(b.strip() for b in body)) if e.strip()]
+                out.append(((fam, tab) + blk, "elements", elems))
+                i += 1
+                continue
+            key = (fam, tab) + (blk or ("", ""))
+            out.append((key, "line", line))
+        else:
+            out.append((("", "", "", ""), "line", line))
+        i += 1
+    return out
 
 
 def strip_dynamic_sets(ruleset: str, scripts_text: str):
-    """Empty the sets whose elements carry `expires` (kernel timers that run on
-    their own and would make two runs differ) — ONLY if no script under test
-    names them (they belong to other components: bf_* guard, cust_* trust).
-    Returns (ruleset, [emptied set names])."""
-    dyn = set()
-    cur = None
-    for line in ruleset.splitlines():
-        m = _SET_HDR.match(line)
-        if m:
-            cur = m.group(2)
-        elif "expires" in line and cur:
-            dyn.add(cur)
-    named = sorted(n for n in dyn if re.search(rf"\b{re.escape(n)}\b", scripts_text))
+    """Remove ONLY the set/map elements that carry a real kernel timer
+    (`expires` / `timeout`): they run on their own and would make two runs
+    differ. Permanent elements of the same sets stay (cust_closed,
+    cust_trust_pub6…: drop/return rules use them). Refused if a script under
+    test names a set that has such elements. Returns (ruleset, removed) with
+    removed = [[family, table, set, element], ...]."""
+    parsed = parse_ruleset(ruleset)
+    removed, sets_with = [], set()
+    for key, kind, payload in parsed:
+        if kind == "elements":
+            for e in payload:
+                if _elem_dynamic(e):
+                    removed.append([key[0], key[1], key[3], e])
+                    sets_with.add(key[3])
+    named = sorted(n for n in sets_with if re.search(rf"\b{re.escape(n)}\b", scripts_text))
     if named:
         raise RuntimeError(f"dynamic sets named by the scripts, cannot empty them: {named}")
-    out, cur, skipping = [], None, False
-    for line in ruleset.splitlines():
-        m = _SET_HDR.match(line)
-        if m:
-            cur = m.group(2)
-        if skipping:
-            if line.rstrip().endswith("}"):
-                skipping = False
+    out = []
+    for key, kind, payload in parsed:
+        if kind == "line":
+            out.append(payload)
             continue
-        if cur in dyn and line.strip().startswith("elements = {"):
-            if not line.rstrip().endswith("}"):
-                skipping = True
+        keep = [e for e in payload if not _elem_dynamic(e)]
+        if keep:
+            out.append("\t\telements = { " + ",\n\t\t\t     ".join(keep) + " }")
+    return "\n".join(out) + "\n", removed
+
+
+def ruleset_view(text: str, removed=None) -> dict:
+    """Comparable form: {block key: (lines, frozenset(elements))}, counter
+    statistics zeroed; `removed` elements taken out."""
+    drop = {(f, t, n, _norm_elem(e)) for f, t, n, e in (removed or [])}
+    view = {}
+    for key, kind, payload in parse_ruleset(text):
+        lines, elems = view.setdefault(key, ([], set()))
+        if kind == "line":
+            l = _norm_fmt(_norm_elem(payload))
+            if l:
+                lines.append(l)
+        else:
+            for e in payload:
+                ne = _norm_elem(e)
+                if (key[0], key[1], key[3], ne) not in drop:
+                    elems.add(ne)
+    return {k: (tuple(v[0]), frozenset(v[1])) for k, v in view.items()}
+
+
+def check_loaded_ruleset(snapshot: str, loaded: str, removed) -> list:
+    """The sandbox's initial ruleset must be the snapshot's except EXACTLY the
+    listed timer elements. Returns the differences (empty = OK)."""
+    want, got = ruleset_view(snapshot, removed), ruleset_view(loaded)
+    diffs = []
+    for k in sorted(set(want) | set(got), key=str):
+        if want.get(k) == got.get(k):
             continue
-        out.append(line)
-    return "\n".join(out) + "\n", sorted(dyn)
+        w, g = want.get(k, ((), frozenset())), got.get(k, ((), frozenset()))
+        diffs.append({"block": list(k),
+                      "missing_lines": [l for l in w[0] if l not in g[0]][:5],
+                      "extra_lines": [l for l in g[0] if l not in w[0]][:5],
+                      "missing_elements": sorted(w[1] - g[1])[:5],
+                      "extra_elements": sorted(g[1] - w[1])[:5]})
+    return diffs
 
 
 def _mounts(root: Path):
@@ -699,9 +910,12 @@ def compare(old: list, new: list, ctx: dict, wl, ref: list | None = None) -> tup
         vo, vn = step_view(o), step_view(n)
         same_state = (o["kernel_hash"] == n["kernel_hash"] and o["files_hash"] == n["files_hash"]
                       and o["fs_hash"] == n["fs_hash"])
+        step_bad = 0
+        differed = set()
         for field in ("rc", "cmds", "writes", "kernel", "files", "killed"):
             if vo[field] == vn[field]:
                 continue
+            differed.add(field)
             d = {"ctx": ctx, "n": o["n"], "step": o["step"], "what": field,
                  "old": vo[field], "new": vn[field], "diverged_before": diverged}
             if r is not None:
@@ -713,8 +927,25 @@ def compare(old: list, new: list, ctx: dict, wl, ref: list | None = None) -> tup
                 ok.append(d)
             else:
                 bad.append(d)
+                step_bad += 1
         if o["step"].get("reset"):
-            continue                       # independent steps: judged by their own deltas
+            # independent steps (same pristine state): the final state is fully
+            # determined by the deltas, so a different final hash must come with
+            # field differences, ALL of them accepted (Codex r6 #4: never skip it)
+            if not same_state and not step_bad:
+                d = {"ctx": ctx, "n": o["n"], "step": o["step"], "what": "state_hash",
+                     "old": [o["kernel_hash"], o["files_hash"], o["fs_hash"]],
+                     "new": [n["kernel_hash"], n["files_hash"], n["fs_hash"]]}
+                # each part of the end state that differs needs ITS accepted delta
+                need = {f for f, h in (("kernel", "kernel_hash"), ("files", "files_hash"),
+                                       ("writes", "fs_hash")) if o[h] != n[h]}
+                if need <= differed:
+                    d["rule"] = "estado_final:explicado_por_sus_diferencias"
+                    ok.append(d)
+                else:
+                    d["unexplained_parts"] = sorted(need - differed)
+                    bad.append(d)
+            continue
         if not same_state:
             if not diverged:
                 d = {"ctx": ctx, "n": o["n"], "step": o["step"], "what": "state_hash",
@@ -742,8 +973,12 @@ def main_run(a):
             "old_md5": hashlib.md5(Path(a.old).read_bytes()).hexdigest(),
             "new_md5": hashlib.md5(Path(a.new).read_bytes()).hexdigest(),
             "snapshot": str(snap), "sequences": {}}
+    tokens = {}
     for base in a.bases.split(","):
         state = json.loads((snap / base / "state" / "state.json").read_text())
+        pol6 = snap / base / "state" / "ipv6-policy.json"
+        tokens[base] = wl.vm_tokens_from(state, fs.get("servers", {}).values(),
+                                         json.loads(pol6.read_text()) if pol6.is_file() else None)
         steps, cats, vm = plan_steps(fs, state, a.vmids)
         meta["sequences"][base] = {"vmids": len(vm), "steps": len(steps),
                                    "categories": {k: len(set(v) & set(vm)) for k, v in cats.items()}}
@@ -762,14 +997,16 @@ def main_run(a):
             # each step from the SAME pristine state (independent steps); the
             # owner / type categories may only be MORE conservative, the
             # firewall ones (code unchanged) must be identical.
-            ssteps = [{"argv": ["sync", "egress"], "kind": "egress", "policy": "conservative"}]
+            cons = sorted(v for v in sv if pol[v] == "conservative")
+            ssteps = [{"argv": ["sync", "egress"], "kind": "egress", "policy": "conservative",
+                       "vms": cons}]
             ssteps += [{"argv": ["sync", str(v)], "kind": "vmid", "vmid": v, "policy": pol[v],
                         "cat": catof[v]} for v in sv]
             ssteps += [{"argv": ["sync", str(v), "--require-ipv6-policy"], "kind": "vmid_fw",
                         "vmid": v, "policy": pol[v], "cat": catof[v]} for v in sv]
-            ssteps += [{"argv": ["sync"], "kind": "full", "policy": "conservative"},
+            ssteps += [{"argv": ["sync"], "kind": "full", "policy": "conservative", "vms": cons},
                        {"argv": ["sync", "policy", "--require-smb-policy"], "kind": "smb",
-                        "policy": "conservative"}]
+                        "policy": "conservative", "vms": cons}]
             for st in ssteps:
                 st["reset"] = True
             meta["sequences"].setdefault(f"{base}-synthetic", {"categories": scats, "steps": len(ssteps)})
@@ -819,7 +1056,14 @@ def main_run(a):
         ctx = json.loads(key)
         old, new = load_results(p["old"]), load_results(p["new"])
         ref = load_results(p["ref"]) if "ref" in p else None
-        policy = wl.FaultPolicy(ctx["fault"]) if ctx["fault"] else wl.Exact()
+        if ctx["fault"]:
+            pdir = p["old"] / "pristine"
+            policy = wl.FaultPolicy(
+                ctx["fault"], vm_tokens=tokens[ctx["base"]],
+                pristine=lambda path, pdir=pdir: ((pdir / path.lstrip("/")).read_text(errors="replace")
+                                                  if (pdir / path.lstrip("/")).is_file() else None))
+        else:
+            policy = wl.Exact()
         policy.exact = wl.Exact()
         bad, ok = compare(old, new, ctx, policy, ref)
         bad_all += bad
