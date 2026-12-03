@@ -388,7 +388,12 @@ script never chooses nor creates a VMID.
                         (node_health: critical if the flock is held and the journal
                         is untouched >= 1 h).
                         A --disks copy goes only into the VM it was taken from (the
-                        vmid of its config's disk); any other -> refused: escalate.
+                        vmid of its config's disk) AND the same server: its
+                        reinstall_backups record must say serverId = --expect-server
+                        (a VMID is reused after a deletion); any other, no record,
+                        or Firestore unreadable -> refused (on a node without
+                        Firestore: check from the workstation, then
+                        COPY_CHECKED=<folder>:<serverId>).
   --node <name>         PVE node name (default: hostname -s / hostname).
 
 Without --disks the backup's disk keys must be EXACTLY the target's (e.g.
@@ -632,6 +637,41 @@ try:
         sys.exit(7)
     if d.get("nodeId") != node:
         print(f"servers/{expected} is on node {d.get('nodeId')!r}, not {node!r}", file=sys.stderr)
+        sys.exit(7)
+    sys.exit(0)
+except SystemExit:
+    raise
+except Exception as e:  # noqa: BLE001
+    print(f"Firestore check failed: {e!r}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+# Owner of a pre-reinstall copy (Codex r15): the producer records each copy in
+# reinstall_backups with its serverId and remoteFolder. exit 0 = there are
+# records for this folder and ALL say the expected serverId; 7 = none, or
+# another serverId (message on stderr); 2 = cannot check.
+copy_owner_check() {
+  python3 - "$@" <<'PY'
+import os, sys
+try:
+    import firebase_admin
+    from firebase_admin import credentials, firestore
+    folder, expected = sys.argv[1], sys.argv[2]
+    cred = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
+    if not os.path.isfile(cred):
+        print(f"no credentials at {cred}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        firebase_admin.get_app()
+    except ValueError:
+        firebase_admin.initialize_app(credentials.Certificate(cred))
+    db = firestore.client()
+    owners = sorted({(s.to_dict() or {}).get("serverId") or "?"
+                     for s in db.collection("reinstall_backups").where("remoteFolder", "==", folder).stream()})
+    if owners != [expected]:
+        print(f"reinstall_backups records of {folder}: serverId {owners or 'none'} (expected only {expected})",
+              file=sys.stderr)
         sys.exit(7)
     sys.exit(0)
 except SystemExit:
@@ -1451,6 +1491,19 @@ ORIG_VMID="$(sed -nE 's/.*vm-([0-9]+)-disk-[0-9]+.*/\1/p' <<<"${BACKUP_TOKENS[0]
 # Another VM's copy into this one is a different operation: escalate.
 if [[ -n "$DISKS_ARG" && "$ORIG_VMID" != "$VMID" ]]; then
   die "--disks: this pre-reinstall copy is of VM ${ORIG_VMID:-?} (its config holds ${BACKUP_TOKENS[0]}), not of VM ${VMID}. A partial copy is restored only into its own VM. Nothing was done: ESCALATE (runbook E)."
+fi
+# ... and of the same SERVER (Codex r15): a VMID is reused after a deletion,
+# so an old copy of "749" may belong to another customer's instance.
+if [[ -n "$DISKS_ARG" ]]; then
+  rc=0
+  copy_owner_check "${ARG_FOLDER%/}" "$EXPECT_SERVER" || rc=$?
+  if [[ "$rc" -eq 7 ]]; then
+    die "--disks: this pre-reinstall copy does not belong to servers/${EXPECT_SERVER} (see above): the VMID may have been reused by a new instance. Nothing was done: ESCALATE (runbook E)."
+  elif [[ "$rc" -ne 0 ]]; then
+    [[ "${COPY_CHECKED:-}" == "${ARG_FOLDER%/}:${EXPECT_SERVER}" ]] \
+      || die "--disks: cannot read reinstall_backups from this node (Kademar?), so the owner of the copy is unknown. Nothing was done. Check from the workstation that its record says serverId ${EXPECT_SERVER} (runbook E) and re-run with COPY_CHECKED=${ARG_FOLDER%/}:${EXPECT_SERVER}"
+    echo "NOTE: Firestore not readable here; the copy's owner was checked by the operator (COPY_CHECKED)." >&2
+  fi
 fi
 
 # --- mapping: backup disk key -> the target's dataset of the same key ---------

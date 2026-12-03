@@ -67,12 +67,13 @@ class _Snap:
     def __init__(self, i, d): self.id, self._d = i, d
     def to_dict(self): return dict(self._d)
 class _Q:
-    def __init__(self, field, op, value): self.field, self.op, self.value = field, op, value
+    def __init__(self, field, op, value, coll="servers"):
+        self.field, self.op, self.value, self.coll = field, op, value, coll
     def stream(self):
         if os.environ.get("FAKE_FS_FAIL"): raise RuntimeError("unavailable")
         with open(os.environ["FAKE_FS_LOG"], "a") as log:
             log.write(json.dumps([self.field, self.op, self.value]) + "\\n")
-        docs = json.load(open(os.environ["FAKE_SERVERS"]))
+        docs = json.load(open(os.environ["FAKE_SERVERS" if self.coll == "servers" else "FAKE_REINSTALL_BACKUPS"]))
         if self.op == "==":
             out = [_Snap(i, d) for i, d in docs if d.get(self.field) == self.value]
         else:
@@ -82,9 +83,10 @@ class _Q:
             os.replace(flip, os.environ["FAKE_SERVERS"])
         return out
 class _Coll:
-    def __init__(self, name): assert name == "servers", name
+    def __init__(self, name):
+        assert name in ("servers", "reinstall_backups"), name; self.name = name
     def where(self, field, op, value):
-        assert op in ("==", "in"), op; return _Q(field, op, value)
+        assert op in ("==", "in"), op; return _Q(field, op, value, self.name)
 class _Client:
     def collection(self, name): return _Coll(name)
 class firestore:
@@ -317,6 +319,7 @@ class Sandbox:
 
     def run(self, *args, env=None):
         (self.t / "servers.json").write_text(json.dumps(self.servers))
+        (self.t / "reinstall_backups.json").write_text(json.dumps(getattr(self, "reinstall_backups", [])))
         inner = (
             f"mount -t overlay overlay -o lowerdir=/etc,upperdir={self.t}/up,workdir={self.t}/wk /etc"
             f" && mount --bind {self.t}/pve /etc/pve 2>/dev/null"
@@ -331,6 +334,7 @@ class Sandbox:
                  RESTORE_ZVOL_DEV_ROOT=str(self.t / "zroot"),
                  QMSTATUS=str(self.t / "qmstatus"), PYTHONPATH=str(self.t / "fakepy"),
                  FAKE_SERVERS=str(self.t / "servers.json"), FAKE_FS_LOG=str(self.t / "fs.log"),
+                 FAKE_REINSTALL_BACKUPS=str(self.t / "reinstall_backups.json"),
                  FIREBASE_CREDENTIALS_FILE=str(self.t / "cred.json"))
         e.pop("KEEP_UUIDS", None)
         e.pop("VM_NAME", None)
@@ -974,6 +978,7 @@ class CodexR10(unittest.TestCase):
                                "vm-749-disk-1": "EFI-vars-of-749", "vm-749-disk-2": "TPM-state-of-749"})
         s.backup(VM749_FOLDER, VM749_CONF + "digest: 5555\n", ["WIN-of-749-before-reinstall"])
         s.servers = [[SID749, {"proxmoxId": 749, "nodeId": NODE}]]
+        s.reinstall_backups = [["rb749", {"serverId": SID749, "remoteFolder": VM749_FOLDER, "vmid": 749}]]
         return s
 
     @staticmethod
@@ -1576,6 +1581,45 @@ class CodexR14(unittest.TestCase):
         r = s.run(*into("--expect-sha256", s.sha()), env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertGreater(int(mt.read_text()), time.time() - 600)
+
+
+class CodexR15(unittest.TestCase):
+    """A partial copy only into the SAME server: the VMID can be reused."""
+
+    def test_an_old_copy_of_a_reused_vmid_is_refused(self):
+        s = CodexR10._vm749(self)
+        s.servers = [["newInstance749", {"proxmoxId": 749, "nodeId": NODE}]]   # 749 now another server
+        for extra in (("--dry-run",), ("--expect-sha256", "0" * 64)):
+            r = s.run(VM749_FOLDER, "--into", "749", "--expect-server", "newInstance749", "--disks", "scsi0", *extra)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(f"serverId ['{SID749}'] (expected only newInstance749)", r.stderr)
+            self.assertIn("does not belong to servers/newInstance749", r.stderr)
+            self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.writes(), [])
+        self.assertNotIn("lock:", s.conf(749))
+        self.assertFalse(s.state(749).exists())
+
+    def test_no_record_or_an_unreadable_store_is_refused_unless_checked(self):
+        s = CodexR10._vm749(self)
+        s.reinstall_backups = []
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("serverId none", r.stderr)
+        s = CodexR10._vm749(self)
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"), env={"FAKE_FS_FAIL": "1", "TARGET_CHECKED": f"749:{SID749}"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read reinstall_backups from this node", r.stderr)
+        self.assertNotIn("approval sha256", r.stdout)
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"),
+                  env={"FAKE_FS_FAIL": "1", "TARGET_CHECKED": f"749:{SID749}", "COPY_CHECKED": f"{VM749_FOLDER}:{SID749}"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the copy's owner was checked by the operator (COPY_CHECKED)", r.stderr)
+        self.assertEqual(s.writes(), [])
+
+    def test_its_own_server_passes(self):
+        s = CodexR10._vm749(self)
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"))
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class RemovedForms(unittest.TestCase):
