@@ -364,8 +364,14 @@ script never chooses nor creates a VMID.
                         error reading it refuses (no sha) or stops the run locked.
                         A FULL backup with a missing stream is refused, never --disks.
                         Requires --config keep (the copy's config.conf is post-reinstall).
-  --keep-old-disks <suffix>  keep the target's current zvols as
-                        <dataset>-<suffix> (neuravps:keep set) instead of overwriting them.
+  --keep-old-disks <suffix>  the name under which the target's current zvols are KEPT
+                        (default pre-restore): <dataset>-<suffix>, neuravps:keep set.
+                        The old disks are ALWAYS kept (Codex r12): each one is renamed
+                        aside and its stream goes into a NEW dataset (zfs receive
+                        without -F, which never overwrites nor destroys anything).
+                        The dry run checks that every pool holds the restored disks in
+                        full (max(backup size=, volsize) + 3 % per disk); not enough ->
+                        refused with the numbers, no sha: free space or escalate.
   --node <name>         PVE node name (default: hostname -s / hostname).
 
 Without --disks the backup's disk keys must be EXACTLY the target's (e.g.
@@ -375,10 +381,14 @@ resolved from the FULL volume id (storage:volume) through /etc/pve/storage.cfg
 (zfspool only), never by the volume name alone. The streams on the storage box
 must be exactly disk0 .. disk{n-1}.stream.zst. A target with snapshots (PVE or
 ZFS) is refused, and a failure to list snapshots refuses too (no approval sha).
-The restore NEVER destroys a snapshot: a name does not prove who made it. Right
-after each receive the disk must carry exactly the snapshot the stream brings
-(@backup, or @prereinstall for *_reinstall copies); at the end those are listed
-for the operator to check and remove by hand. Any other snapshot (another name,
+The restore NEVER destroys anything (no snapshot, no disk): a name does not
+prove who made it. Right after each receive the disk must carry exactly the
+snapshot the stream brings (@backup, or @prereinstall for *_reinstall copies);
+its guid is recorded in the state, and only then is the disk `verified`
+(received != verified). At the end the NOTE lists each received snapshot and
+each kept old disk WITH the guid this run recorded: remove one later ONLY if
+`zfs get -Hp -o value guid <name>` still prints exactly that guid; otherwise
+keep it. A verified disk whose snapshot guid changed later is UNSAFE. Any other snapshot (another name,
 one appearing mid-run, one on a disk whose receive was cut) stops the run with
 the VM locked: escalate.
 A target volume that any other guest config of the cluster references (every
@@ -409,16 +419,20 @@ A VM that is already locked is refused, except by --continue-locked.
 Interrupted runs: from the lock on, the run keeps its state in
 $RESTORE_STATE_DIR/<vmid>.state (default /var/lib/neuravps-restore): per disk
 pending / renamed (copy at <dataset>-<suffix>, dataset absent) / receiving /
-received, and the config phase (--config backup: pending / installing /
+received / verified (with the received snapshot's guid and the old disk's), and the config phase (--config backup: pending / installing /
 installed, the previous config saved as <vmid>.conf.before). If it stops after
 writing a disk it prints that table and: (a) finish with --continue-locked,
 still locked (a cut after installing the config, e.g. a failed unlock, only
-re-verifies and unlocks); (b) ONLY if a FRESH full check (owner, plan,
-mapping, references, snapshots) passes when the run stops and the config phase
-has not started, with --keep-old-disks, the commands back to the
-copies (zfs destroy -r <dataset>; zfs rename <dataset>-<suffix> <dataset>; rm
-the state; qm unlock LAST). Without --keep-old-disks there is no copy: (a) is
-the only way. A dry run on a VM in that state prints the same diagnosis.
+re-verifies and unlocks; a disk left `received` is verified again, never
+trusted); (b) ONLY if a FRESH full check (owner, plan, mapping, references,
+snapshots) passes when the run stops and the config phase has not started,
+the commands back to the old disks, RENAMES ONLY, nothing destroyed (zfs
+rename <dataset> <dataset>-restore-aborted-<suffix>; zfs rename
+<dataset>-<suffix> <dataset>; rm the state; qm unlock LAST). The parked
+*-restore-aborted-* datasets are cleaned up later, by guid (runbook D). A
+dataset that exists at the name of a disk whose receive was cut is UNSAFE: the
+operator inspects it and renames it aside by hand. A dry run on a VM in that
+state prints the same diagnosis.
 
 Environment:
   STORAGE_BOX_HOST, STORAGE_BOX_USER, STORAGE_BOX_PORT
@@ -507,6 +521,9 @@ if [[ "$LIST" -eq 0 ]]; then
   [[ "$EXPECT_SERVER" =~ ^[A-Za-z0-9_-]{6,128}$ ]] || removed_usage "--expect-server <serverId> is required (the servers doc of VMID ${VMID})"
   [[ "$CONFIG_MODE" == "keep" || "$CONFIG_MODE" == "backup" ]] || die "--config must be keep or backup"
   [[ -z "$KEEP_OLD" || "$KEEP_OLD" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "--keep-old-disks suffix: letters, digits, . _ - only"
+  # ALWAYS kept aside (Codex r12): the target disk is renamed, the stream goes
+  # into a NEW dataset with its name, never `receive -F` over a disk
+  [[ -n "$KEEP_OLD" ]] || KEEP_OLD="pre-restore"
   # ONE key: the only partial copies are the reinstall safety copies, ONE
   # stream (disk0) = the primary disk; no stream order to guess.
   [[ -z "$DISKS_ARG" || "$DISKS_ARG" =~ ^(scsi|virtio|sata|ide)[0-9]+$ ]] \
@@ -729,7 +746,7 @@ PLAN=""
 CONFIG_STATE="pending"  # --config backup: pending -> installing -> installed (journaled)
 CONF0=""                # sha of the target's config (without our lock) the plan approved
 STREAM_SNAP=""          # the ONE snapshot the streams carry (producer's name), registered before each receive
-declare -a STATE=() OWN=() UNTOUCHED_KEYS=() UNTOUCHED_DS=()
+declare -a STATE=() OWN=() GUID=() OLDGUID=() UNTOUCHED_KEYS=() UNTOUCHED_DS=()
 
 unsafe() {   # an ownership / snapshot / state check failed: no recipe, keep the lock
   UNSAFE="$1"
@@ -802,6 +819,46 @@ resolve_map() {
 }
 
 ds_exists() { grep -qxF "$1" "$ZFS_LIST_TMP"; }
+
+# PVE size (e.g. 45G, 528K, 1T) -> bytes; empty if none
+pve_size_bytes() {
+  local v="${1:-}" num unit
+  [[ "$v" =~ ^([0-9]+)([KMGT]?)$ ]] || return 0
+  num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2]}"
+  case "$unit" in
+    K) echo $((num * 1024)) ;; M) echo $((num * 1048576)) ;;
+    G) echo $((num * 1073741824)) ;; T) echo $((num * 1099511627776)) ;; *) echo "$num" ;;
+  esac
+}
+
+# The old disks are KEPT and the streams go into NEW datasets (Codex r12):
+# the pool must hold every restored disk in full. Upper bound per disk = the
+# larger of the backup's size= and the target zvol's volsize, plus 3 %. Not enough ->
+# refused with the numbers; the operator decides (free space, escalate).
+check_space() {
+  local i ds parent want vol bsz avail line
+  declare -A need=()
+  for ((i = 0; i < n; i++)); do
+    ds="${LOCAL_DATASETS[i]}"
+    parent="${ds%/*}"
+    bsz="$(pve_size_bytes "$(sed -nE "s/^${BACKUP_KEYS[i]}:[[:space:]].*(:|,)size=([0-9]+[KMGT]?)(,.*)?\$/\\2/p" "$CONFIG_TMP" | head -n1)")"
+    vol="$(zfs get -Hp -o value volsize "$ds" 2>/dev/null)" || die "cannot read the volsize of ${ds}"
+    [[ "$vol" =~ ^[0-9]+$ ]] || die "bad volsize of ${ds}: ${vol}"
+    want="$vol"
+    [[ -z "$bsz" || "$bsz" -le "$want" ]] || want="$bsz"
+    # +3 % for zvol metadata on the new dataset
+    need[$parent]=$(( ${need[$parent]:-0} + want + want * 3 / 100 ))
+  done
+  for parent in "${!need[@]}"; do
+    avail="$(zfs get -Hp -o value available "$parent" 2>/dev/null)" || die "cannot read the free space of ${parent}"
+    [[ "$avail" =~ ^[0-9]+$ ]] || die "bad free space of ${parent}: ${avail}"
+    line="space on ${parent}: up to $((need[$parent] / 1073741824)) GiB needed (the restored disks in full; the old ones are kept), $((avail / 1073741824)) GiB available"
+    if [[ "$avail" -lt "${need[$parent]}" ]]; then
+      die "NOT ENOUGH ${line}. Nothing was done. Free space on that pool or escalate; the restore never overwrites a disk in place."
+    fi
+    echo "  ${line}"
+  done
+}
 
 # The primary disk key of a PVE config, as the reinstall producer picks it.
 primary_disk_key() {
@@ -953,16 +1010,24 @@ check_disks() {
   for ((i = 0; i < n; i++)); do
     ds="${LOCAL_DATASETS[i]}"
     case "${STATE[i]}" in
-      pending|received) ds_exists "$ds" || unsafe "[${where}] ${ds} (${BACKUP_KEYS[i]}) does not exist$(kept_hint "$ds")" ;;
+      pending|received|verified) ds_exists "$ds" || unsafe "[${where}] ${ds} (${BACKUP_KEYS[i]}) does not exist$(kept_hint "$ds")" ;;
       renamed) ! ds_exists "$ds" || unsafe "[${where}] ${ds} exists but the run had renamed it away: inspect it by hand" ;;
+      receiving) ! ds_exists "$ds" || unsafe "[${where}] ${ds} exists although its receive was cut: nobody can tell what it holds; inspect it by hand" ;;
     esac
     ds_exists "$ds" || continue
     snaps="$(ds_snaps "$ds")" || unsafe "[${where}] cannot list the snapshots of ${ds}; refusing"
     while IFS= read -r snap; do
       [[ -z "$snap" ]] && continue
-      # the one its receive left, verified right after that receive
-      [[ "${STATE[i]}" == "received" && -n "${OWN[i]}" && "$snap" == "${OWN[i]}" ]] || bad+=" ${ds}@${snap}"
+      # the one its receive left (verified right after that receive)
+      [[ ( "${STATE[i]}" == "received" || "${STATE[i]}" == "verified" ) && -n "${OWN[i]}" && "$snap" == "${OWN[i]}" ]] \
+        || bad+=" ${ds}@${snap}"
     done <<<"$snaps"
+    if [[ "${STATE[i]}" == "verified" ]]; then
+      local g
+      g="$(zfs get -Hp -o value guid "${ds}@${OWN[i]}" 2>/dev/null)" || g=""
+      [[ -n "${GUID[i]}" && "$g" == "${GUID[i]}" ]] \
+        || unsafe "[${where}] ${ds}@${OWN[i]} is not the snapshot this run received (guid ${g:-none}, recorded ${GUID[i]:-none})"
+    fi
   done
   [[ -z "$bad" ]] || unsafe "[${where}] ZFS snapshots on the target disks:${bad}. This restore never destroys a snapshot: check them (zfs get guid,creation) and decide by hand."
   local -a pairs=()
@@ -1020,7 +1085,8 @@ state_write() {
     printf 'vmid\t%s\nserver\t%s\nfolder\t%s\nmode\t%s\nkeep\t%s\ndisks\t%s\nplan\t%s\nconf0\t%s\nconfig\t%s\nsnap\t%s\n' \
       "$VMID" "$EXPECT_SERVER" "$ARG_FOLDER" "$CONFIG_MODE" "${KEEP_OLD:--}" "${DISKS_ARG:--}" "$PLAN" "$CONF0" "$CONFIG_STATE" "$STREAM_SNAP"
     for ((i = 0; i < n; i++)); do
-      printf 'disk\t%s\t%s\t%s\t%s\t%s\n' "$i" "${BACKUP_KEYS[i]}" "${LOCAL_DATASETS[i]}" "${STATE[i]}" "${OWN[i]:--}"
+      printf 'disk\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "${BACKUP_KEYS[i]}" "${LOCAL_DATASETS[i]}" "${STATE[i]}" \
+        "${OWN[i]:--}" "${GUID[i]:--}" "${OLDGUID[i]:--}"
     done
   } >"$tmp" || die "cannot write ${tmp}"
   mv -f "$tmp" "$STATE_FILE" || die "cannot write ${STATE_FILE}"
@@ -1028,15 +1094,16 @@ state_write() {
 }
 
 state_load() {
-  local tag a b c d e
+  local tag a b c d e f g
   S_VMID="" S_SERVER="" S_FOLDER="" S_MODE="" S_KEEP="" S_DISKS="" S_PLAN="" S_SNAP=""
-  S_KEYS=() S_DSL=() STATE=() OWN=()
-  while IFS=$'\t' read -r tag a b c d e; do
+  S_KEYS=() S_DSL=() STATE=() OWN=() GUID=() OLDGUID=()
+  while IFS=$'\t' read -r tag a b c d e f g; do
     case "$tag" in
       vmid) S_VMID="$a" ;; server) S_SERVER="$a" ;; folder) S_FOLDER="$a" ;;
       mode) S_MODE="$a" ;; keep) S_KEEP="$a" ;; disks) S_DISKS="$a" ;; plan) S_PLAN="$a" ;;
       conf0) CONF0="$a" ;; config) CONFIG_STATE="$a" ;; snap) S_SNAP="$a" ;;
-      disk) S_KEYS[a]="$b"; S_DSL[a]="$c"; STATE[a]="$d"; OWN[a]="${e/#-/}" ;;
+      disk) S_KEYS[a]="$b"; S_DSL[a]="$c"; STATE[a]="$d"; OWN[a]="${e/#-/}"
+            GUID[a]="${f/#-/}"; OLDGUID[a]="${g/#-/}" ;;
     esac
   done <"$STATE_FILE"
   [[ "$S_VMID" == "$VMID" && "$S_SERVER" == "$EXPECT_SERVER" && "$S_FOLDER" == "$ARG_FOLDER" \
@@ -1049,8 +1116,7 @@ state_table() {
   echo "  disk  key        dataset                                   state     now"
   for ((i = 0; i < n; i++)); do
     ds="${LOCAL_DATASETS[i]}"
-    copy=""
-    [[ -n "$KEEP_OLD" ]] && copy="  copy ${ds}-${KEEP_OLD}: $(ds_exists "${ds}-${KEEP_OLD}" && echo present || echo absent)"
+    copy="  copy ${ds}-${KEEP_OLD}: $(ds_exists "${ds}-${KEEP_OLD}" && echo present || echo absent)"
     printf '  %-5s %-10s %-41s %-9s %s%s\n' "disk${i}" "${BACKUP_KEYS[i]}" "$ds" "${STATE[i]}" \
       "$(ds_exists "$ds" && echo present || echo ABSENT)" "$copy"
   done
@@ -1060,10 +1126,26 @@ state_table() {
 # The way back for an interrupted run, from its state (never a fixed pool).
 print_left_snaps() {
   [[ -n "${LEFT_SNAPS:-}" ]] || return 0
-  echo "NOTE: the snapshot(s) the streams brought are LEFT in place (this script never destroys"
-  echo "      a snapshot). They pin the restored data and grow as the guest writes. Once the VM"
-  echo "      works, check them (zfs get guid,creation <snapshot>) and remove them by hand:"
+  echo "NOTE: nothing was destroyed. Left in place, with the guid this run recorded:"
   printf '%s' "$LEFT_SNAPS"
+  echo "      Once the VM works, remove each one by hand ONLY if \`zfs get -Hp -o value guid <name>\`"
+  echo "      prints exactly that guid (zfs destroy <name>, never -r). If it differs, KEEP it: it is"
+  echo "      not this restore's (another backup can reuse the name @backup)."
+}
+
+# Right after a receive (or when resuming a received disk): the disk must
+# carry exactly the snapshot the stream brings; its guid is recorded, then the
+# disk is `verified` (Codex r12: received != verified).
+verify_disk() {
+  local i="$1" ds="${LOCAL_DATASETS[$1]}" snaps g
+  snaps="$(ds_snaps "$ds")" || unsafe "cannot list the snapshots of ${ds}; refusing"
+  [[ "$snaps" == "${OWN[i]}" ]] \
+    || unsafe "[disk${i}] ${ds} carries snapshot(s) '$(tr '\n' ' ' <<<"$snaps" | sed 's/ $//')', not exactly the expected @${OWN[i]}"
+  g="$(zfs get -Hp -o value guid "${ds}@${OWN[i]}" 2>/dev/null)" || g=""
+  [[ "$g" =~ ^[0-9]+$ ]] || unsafe "[disk${i}] cannot read the guid of ${ds}@${OWN[i]}"
+  GUID[i]="$g"
+  STATE[i]="verified"
+  state_write
 }
 
 # The whole check, read only, in a subshell: owner, config, plan, mapping,
@@ -1072,8 +1154,8 @@ safe_now() {
   ( assert_target "recovery-check" && assert_plan "recovery-check" ) >&2
 }
 
-# Destructive commands only when a FRESH full check passes and the config
-# phase has not started.
+# Recovery commands (renames only, nothing destroyed) only when a FRESH full
+# check passes and the config phase has not started.
 print_recovery() {
   local i ds cmds="" touched=""
   echo "State of the restore of VM ${VMID} (${STATE_FILE}):" >&2
@@ -1095,24 +1177,22 @@ print_recovery() {
     echo "     Finish (a) or ESCALATE. Do not unlock." >&2
     return 0
   fi
+  # nothing is destroyed (Codex r12): what was received goes aside under
+  # another name, the kept disk comes back to its name
   for ((i = 0; i < n; i++)); do
     [[ "${STATE[i]}" == "pending" ]] && continue
     ds="${LOCAL_DATASETS[i]}"
-    touched+=" ${ds}"
-    if [[ -n "$KEEP_OLD" ]]; then
-      [[ "${STATE[i]}" == "renamed" ]] || cmds+="       zfs destroy -r ${ds}"$'\n'
-      cmds+="       zfs rename ${ds}-${KEEP_OLD} ${ds}"$'\n'
+    if ds_exists "$ds"; then
+      cmds+="       zfs rename ${ds} ${ds}-restore-aborted-${KEEP_OLD}"$'\n'
     fi
+    cmds+="       zfs rename ${ds}-${KEEP_OLD} ${ds}"$'\n'
   done
-  if [[ -n "$KEEP_OLD" ]]; then
-    echo "  b) ROLL BACK to the disks it had before (in this order, VM still locked):" >&2
-    printf '%s' "$cmds" >&2
-    echo "       rm ${STATE_FILE}" >&2
-    echo "       qm unlock ${VMID}      # LAST, once the commands above succeeded" >&2
-  else
-    echo "  b) there is NO copy of the disks already overwritten (${touched# }): finishing (a) is the" >&2
-    echo "     only way back to a consistent set. Do not unlock a half-restored VM." >&2
-  fi
+  echo "  b) BACK to the disks it had before, renames only, nothing destroyed (in this order," >&2
+  echo "     VM still locked; a rename that fails = stop and escalate):" >&2
+  printf '%s' "$cmds" >&2
+  echo "       rm ${STATE_FILE}" >&2
+  echo "       qm unlock ${VMID}      # LAST, once the commands above succeeded" >&2
+  echo "     The *-restore-aborted-${KEEP_OLD} datasets stay; clean them up later, by guid (runbook D)." >&2
 }
 
 # --- backup ------------------------------------------------------------------
@@ -1283,10 +1363,10 @@ if [[ "$INTERRUPTED" -eq 1 ]]; then
   # A cut between a step and its state line: reconcile with what exists.
   for ((i = 0; i < n; i++)); do
     ds="${LOCAL_DATASETS[i]}"
-    if [[ "${STATE[i]}" == "pending" && -n "$KEEP_OLD" ]] && ! ds_exists "$ds" && ds_exists "${ds}-${KEEP_OLD}"; then
+    if [[ "${STATE[i]}" == "pending" ]] && ! ds_exists "$ds" && ds_exists "${ds}-${KEEP_OLD}"; then
       STATE[i]="renamed"
     fi
-    if [[ -n "$KEEP_OLD" && "${STATE[i]}" != "pending" ]] && ! ds_exists "${ds}-${KEEP_OLD}"; then
+    if [[ "${STATE[i]}" != "pending" ]] && ! ds_exists "${ds}-${KEEP_OLD}"; then
       unsafe "${ds}: state ${STATE[i]} but its copy ${ds}-${KEEP_OLD} is gone; inspect by hand"
     fi
   done
@@ -1294,12 +1374,16 @@ else
   CONF0="$(conf_id)"
   for ((i = 0; i < n; i++)); do
     STATE[i]="pending"
-    OWN[i]=""
+    OWN[i]="" GUID[i]="" OLDGUID[i]=""
     ds="${LOCAL_DATASETS[i]}"
-    if [[ -n "$KEEP_OLD" ]] && ds_exists "${ds}-${KEEP_OLD}"; then
-      die "${ds}-${KEEP_OLD} already exists (--keep-old-disks): choose another suffix"
+    if ds_exists "${ds}-${KEEP_OLD}"; then
+      die "${ds}-${KEEP_OLD} already exists (the previous disk is kept under that name): pass another --keep-old-disks <suffix>"
+    fi
+    if ds_exists "${ds}-restore-aborted-${KEEP_OLD}"; then
+      die "${ds}-restore-aborted-${KEEP_OLD} already exists (a roll back would park the received disk there): pass another --keep-old-disks <suffix>"
     fi
   done
+  check_space
 fi
 
 if [[ "$CONFIG_MODE" == "backup" ]]; then
@@ -1385,13 +1469,19 @@ for ((i = 0; i < n; i++)); do
   remote_file="${REMOTE_BASE}/disk${i}.stream.zst"
   assert_target "disk${i}"
   assert_plan "disk${i}"
+  if [[ "${STATE[i]}" == "verified" ]]; then
+    echo "[${i}/$((n - 1))] ${local_ds}: already restored and verified by the interrupted run, not rewritten"
+    continue
+  fi
   if [[ "${STATE[i]}" == "received" ]]; then
-    echo "[${i}/$((n - 1))] ${local_ds}: already restored by the interrupted run, not rewritten"
+    echo "[${i}/$((n - 1))] ${local_ds}: received by the interrupted run but NOT verified: verifying"
+    verify_disk "$i"
     continue
   fi
   echo "[${i}/$((n - 1))] ${remote_file} -> ${local_ds}"
   DISKS_TOUCHED=1
-  if [[ -n "$KEEP_OLD" && "${STATE[i]}" == "pending" ]]; then
+  if [[ "${STATE[i]}" == "pending" ]]; then
+    OLDGUID[i]="$(zfs get -Hp -o value guid "$local_ds" 2>/dev/null)" || die "cannot read the guid of ${local_ds}"
     zfs rename "$local_ds" "${local_ds}-${KEEP_OLD}" || die "zfs rename ${local_ds} failed"
     STATE[i]="renamed"
     state_write
@@ -1409,19 +1499,15 @@ for ((i = 0; i < n; i++)); do
 
   "${SSH_BASE[@]}" "dd if='${remote_file}' bs=4M" \
     | zstd -d --long=31 \
-    | zfs receive -F "$local_ds" || die "[disk${i}] receive into ${local_ds} failed"
+    | zfs receive "$local_ds" || die "[disk${i}] receive into ${local_ds} failed"
 
-  zfs set refreservation=none "$local_ds" || true
   STATE[i]="received"
   state_write
-  # the stream must have brought exactly the snapshot registered for it
-  snaps="$(ds_snaps "$local_ds")" || unsafe "cannot list the snapshots of ${local_ds}; refusing"
-  if [[ "$snaps" != "${OWN[i]}" ]]; then
-    unsafe "[disk${i}] the stream left snapshot(s) '$(tr '\n' ' ' <<<"$snaps" | sed 's/ $//')' on ${local_ds}, not the expected @${OWN[i]}"
-  fi
+  zfs set refreservation=none "$local_ds" || true
+  verify_disk "$i"
 done
 
-# Everything written: the whole plan once more (untouched disks included).
+# Everything written and verified: the whole plan once more.
 assert_target "verify"
 assert_plan "verify"
 
@@ -1429,8 +1515,9 @@ assert_plan "verify"
 # not prove who made it). Listed for the operator to remove by hand.
 LEFT_SNAPS=""
 for ((i = 0; i < n; i++)); do
-  [[ -n "${OWN[i]}" ]] || continue
-  LEFT_SNAPS+="    zfs destroy ${LOCAL_DATASETS[i]}@${OWN[i]}"$'\n'
+  ds="${LOCAL_DATASETS[i]}"
+  [[ -z "${OWN[i]}" ]] || LEFT_SNAPS+="    snapshot ${ds}@${OWN[i]}  guid ${GUID[i]}"$'\n'
+  [[ -z "${OLDGUID[i]}" ]] || LEFT_SNAPS+="    old disk ${ds}-${KEEP_OLD}  guid ${OLDGUID[i]}"$'\n'
 done
 
 if [[ "$CONFIG_MODE" == "keep" ]]; then

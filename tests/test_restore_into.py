@@ -124,6 +124,9 @@ case "$1" in
   receive)
     ds="${@: -1}"
     hook "FAKE_BEFORE_RECEIVE_$(grep -c '^zfs receive' "$ZLOG")"
+    if [[ " $* " != *" -F "* && -e "$ZROOT/$ds" ]]; then     # like zfs: no -F, no existing destination
+      echo "cannot receive new filesystem stream: destination '$ds' exists" >&2; cat >/dev/null; exit 1
+    fi
     for x in "$(sn "$ds@")"*; do         # like zfs: a full stream never replaces a dataset with snapshots
       [[ -e "$x" ]] && { echo "cannot receive: destination has snapshots" >&2; cat >/dev/null; exit 1; }
     done
@@ -132,6 +135,9 @@ case "$1" in
     hook "FAKE_AFTER_RECEIVE_$(grep -c '^zfs receive' "$ZLOG")"
     exit 0 ;;
   rename) mv "$(f "$2")" "$(f "$3")"
+    for x in "$(sn "$2@")"*; do                   # like zfs: snapshots follow the dataset
+      [[ -e "$x" ]] && mv "$x" "$(sn "$3@")${x#"$(sn "$2@")"}"
+    done
     hook "FAKE_AFTER_RENAME_$(grep -c '^zfs rename' "$ZLOG")"
     exit 0 ;;
   destroy)
@@ -140,10 +146,15 @@ case "$1" in
     else rm -f "$(f "$t")" "$(sn "$t@")"*; fi
     exit 0 ;;
   get)   # -Hp -o value <props> <ds>: guid = inode, written = md5(mtime), volsize/used = size
-    p="$ZROOT/${@: -1}"; [[ -f "$p" ]] || { echo "dataset does not exist" >&2; exit 1; }
+    t="${@: -1}"; props="${@: -2:1}"
+    if [[ "$props" == available ]]; then echo "${FAKE_AVAIL:-10995116277760}"; exit 0; fi
+    if [[ "$t" == *@* ]]; then                     # a snapshot: guid = inode of its file
+      [[ -e "$(sn "$t")" ]] || { echo "dataset does not exist" >&2; exit 1; }
+      stat -c '%i' "$(sn "$t")"; exit 0
+    fi
+    p="$ZROOT/$t"; [[ -f "$p" ]] || { echo "dataset does not exist" >&2; exit 1; }
     [[ -z "${FAKE_ZFS_GET_FAIL:-}" ]] || { echo "zfs get failed" >&2; exit 1; }
     [[ -z "${FAKE_ZFS_GET_FAIL_FILE:-}" || ! -e "$FAKE_ZFS_GET_FAIL_FILE" ]] || { echo "zfs get failed" >&2; exit 1; }
-    props="${@: -2:1}"
     for prop in ${props//,/ }; do
       case "$prop" in
         guid) stat -c '%i' "$p" ;;
@@ -737,14 +748,18 @@ class CodexR9(unittest.TestCase):
         self.assertEqual(s.snaps(), [f"rpool/data/vm-777-disk-{i}@backup" for i in (0, 1, 2)])
         self.assertEqual([l for l in s.zlog() if l.startswith("zfs destroy")], [])
         for i in (0, 1, 2):
-            self.assertIn(f"    zfs destroy rpool/data/vm-777-disk-{i}@backup", r.stdout)
-        self.assertIn("remove them by hand", r.stdout)
+            g = re.search(rf"snapshot rpool/data/vm-777-disk-{i}@backup  guid (\d+)", r.stdout).group(1)
+            self.assertEqual(g, str(s.snap(f"rpool/data/vm-777-disk-{i}@backup").stat().st_ino))   # the received one
+            g0 = re.search(rf"old disk rpool/data/vm-777-disk-{i}-pre-restore  guid (\d+)", r.stdout).group(1)
+            self.assertEqual(g0, str(s.ds(f"rpool/data/vm-777-disk-{i}-pre-restore").stat().st_ino))
+        self.assertIn("ONLY if", r.stdout)
+        self.assertIn("KEEP it", r.stdout)
         # a stream carrying another snapshot name: stops right after that receive,
         # destroys nothing, keeps the lock and prints no destructive recipe
         s = Sandbox(self)
         r = s.run(*into("--expect-sha256", s.sha()), env={"FAKE_STREAM_SNAP": "weekly"})
         self.assertEqual(r.returncode, 1)
-        self.assertIn("[disk0] the stream left snapshot(s) 'weekly' on rpool/data/vm-777-disk-0, not the expected @backup", r.stderr)
+        self.assertIn("[disk0] rpool/data/vm-777-disk-0 carries snapshot(s) 'weekly', not exactly the expected @backup", r.stderr)
         self.assertIn("do NOT unlock it: ESCALATE", r.stderr)
         self.assertNotIn("zfs rename", r.stderr)
         self.assertIn("lock: create", s.conf())
@@ -817,7 +832,7 @@ class CodexR9(unittest.TestCase):
         r = s.run(*into("--continue-locked", "--expect-sha256", sha, *opts))
         self.assertEqual(r.returncode, 0, r.stderr)
         recv = [l for l in s.zlog() if l.startswith("zfs receive")][before:]
-        self.assertEqual(recv, ["zfs receive -F rpool/data/vm-777-disk-1", "zfs receive -F rpool/data/vm-777-disk-2"])
+        self.assertEqual(recv, ["zfs receive rpool/data/vm-777-disk-1", "zfs receive rpool/data/vm-777-disk-2"])
         self.assertNotIn("qm set 777 --lock create", s.zlog()[-20:])
         for i, want in enumerate(STREAMS):
             self.assertEqual(s.ds(f"rpool/data/vm-777-disk-{i}").read_text(), want)
@@ -834,18 +849,18 @@ class CodexR9(unittest.TestCase):
         self.assertEqual(r.returncode, -9)
         st = s.state().read_text()
         self.assertIn("disk\t1\tscsi0\trpool/data/vm-777-disk-1\treceiving\tbackup", st)   # registered before the receive; cut before "received"
-        # the receive had finished: disk1 carries @backup with its state still
-        # "receiving" -> nobody can prove whose it is: escalate, never destroyed
+        # the receive had finished: a NEW dataset exists at the name of a disk
+        # still "receiving" -> nobody can tell what it holds: escalate
         r = s.run(*into("--dry-run", "--config", "backup"))
         self.assertEqual(r.returncode, 1)
-        self.assertIn("ZFS snapshots on the target disks: rpool/data/vm-777-disk-1@backup", r.stderr)
+        self.assertIn("rpool/data/vm-777-disk-1 exists although its receive was cut", r.stderr)
         self.assertIn("do NOT unlock it: ESCALATE", r.stderr)
         self.assertNotIn("qm unlock 777", r.stderr)
         r = s.run(*into("--continue-locked", "--expect-sha256", sha, "--config", "backup"))
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("zfs destroy", "\n".join(s.zlog()))
-        # the operator checks it and removes it by hand; then it finishes
-        self.assertEqual(s.sh("zfs destroy rpool/data/vm-777-disk-1@backup").returncode, 0)
+        # the operator inspects it and moves it aside by hand (nothing destroyed); then it finishes
+        self.assertEqual(s.sh("zfs rename rpool/data/vm-777-disk-1 rpool/data/vm-777-disk-1-cut").returncode, 0)
         r = s.run(*into("--continue-locked", "--expect-sha256", sha, "--config", "backup"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.ds("rpool/data/vm-777-disk-1").read_text(), "WINDOWS-of-500")
@@ -864,23 +879,31 @@ class CodexR9(unittest.TestCase):
         sha = s.sha(*opts)
         # a receive that FAILS (not a safety check): the only case with a recipe
         # (like zfs: a failed receive leaves no snapshot)
-        failed = f"rm -f {s.snap('tank/vms/vm-777-disk-1@backup')}; exit 1"
+        failed = f"rm -f {s.snap('tank/vms/vm-777-disk-1@backup')} {s.ds_full('tank/vms/vm-777-disk-1')}; exit 1"
         r = s.run(*into("--expect-sha256", sha, *opts), env={"FAKE_AFTER_RECEIVE_2": failed})
         self.assertEqual(r.returncode, 1)
         self.assertIn("[disk1] receive into tank/vms/vm-777-disk-1 failed", r.stderr)
         cmds = [l.split("#")[0].strip() for l in r.stderr.splitlines()
                 if l.startswith("       ") and l.strip().startswith(("zfs ", "rm ", "qm unlock"))]
         self.assertEqual(cmds, [
-            "zfs destroy -r rpool/data/vm-777-disk-0", "zfs rename rpool/data/vm-777-disk-0-pre-r9 rpool/data/vm-777-disk-0",
-            "zfs destroy -r tank/vms/vm-777-disk-1", "zfs rename tank/vms/vm-777-disk-1-pre-r9 tank/vms/vm-777-disk-1",
+            "zfs rename rpool/data/vm-777-disk-0 rpool/data/vm-777-disk-0-restore-aborted-pre-r9",
+            "zfs rename rpool/data/vm-777-disk-0-pre-r9 rpool/data/vm-777-disk-0",
+            "zfs rename tank/vms/vm-777-disk-1-pre-r9 tank/vms/vm-777-disk-1",
             f"rm {s.state()}", "qm unlock 777"])
+        self.assertNotIn("destroy", r.stderr.replace("nothing destroyed", ""))
+        # Codex r12: a support snapshot (@sup-*) made AFTER the diagnosis survives the recipe
+        sup = s.snap("rpool/data/vm-777-disk-0@sup-20261203-1")
+        sup.write_text("")
         r = s.sh(" && ".join(cmds))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.ds("rpool/data/vm-777-disk-0").read_text(), "EFI-new")
         self.assertEqual(s.ds_full("tank/vms/vm-777-disk-1").read_text(), "WIN-on-tank")
         self.assertEqual(s.ds("rpool/data/vm-777-disk-2").read_text(), "TPM-new")
         self.assertEqual(s.conf(), TARGET_CONF.replace("local-zfs:vm-777-disk-1", "tank-zfs:vm-777-disk-1"))
-        self.assertEqual(s.snaps(), [])
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-0-restore-aborted-pre-r9").read_text(), "EFI-of-500")
+        self.assertEqual(s.snaps(), ["rpool/data/vm-777-disk-0-restore-aborted-pre-r9@backup",
+                                     "rpool/data/vm-777-disk-0-restore-aborted-pre-r9@sup-20261203-1"])
+        self.assertEqual([l for l in s.zlog() if l.startswith("zfs destroy")], [])
 
     def test_continue_needs_the_state_of_the_same_run(self):
         s = Sandbox(self)
@@ -982,12 +1005,15 @@ class CodexR10(unittest.TestCase):
         for p, (data, ino, mtime) in before.items():                       # EFI/TPM: byte-identical, same file
             self.assertEqual((p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns), (data, ino, mtime), p)
         writes = [l for l in s.writes() if l.startswith("zfs ") and not l.startswith("zfs set")]
-        self.assertEqual(writes, ["zfs receive -F rpool/data/vm-749-disk-0"])   # nothing destroyed
+        self.assertEqual(writes, ["zfs rename rpool/data/vm-749-disk-0 rpool/data/vm-749-disk-0-pre-restore",
+                                  "zfs receive rpool/data/vm-749-disk-0"])   # kept aside, NEW dataset, nothing destroyed
+        self.assertEqual(s.ds("rpool/data/vm-749-disk-0-pre-restore").read_text(), "WIN-after-failed-reinstall")
         self.assertFalse([l for l in s.zlog() if ("vm-749-disk-1" in l or "vm-749-disk-2" in l)
                           and not l.startswith("zfs get")])
         self.assertEqual(s.conf(749), VM749_CONF)                           # config untouched, unlocked
         self.assertEqual(s.snaps(), ["rpool/data/vm-749-disk-0@prereinstall"])
-        self.assertIn("    zfs destroy rpool/data/vm-749-disk-0@prereinstall", r.stdout)
+        self.assertRegex(r.stdout, r"snapshot rpool/data/vm-749-disk-0@prereinstall  guid \d+")
+        self.assertRegex(r.stdout, r"old disk rpool/data/vm-749-disk-0-pre-restore  guid \d+")
         self.assertFalse(s.state(749).exists())
 
     def test_untouched_disk_changing_is_refused(self):
@@ -1063,7 +1089,7 @@ class CodexR10(unittest.TestCase):
         self.assertIn("[pre-receive disk1]", r.stderr)
         self.assertIn("ALSO referenced by other guest configs", r.stderr)
         self.assertEqual([l for l in s.zlog() if l.startswith("zfs receive")],
-                         ["zfs receive -F rpool/data/vm-777-disk-0"])          # disk1 never received
+                         ["zfs receive rpool/data/vm-777-disk-0"])          # disk1 never received
         self.assertEqual(s.ds("rpool/data/vm-777-disk-1-pre-r10").read_text(), "WIN-new")
 
     def test_ownership_failing_mid_run_keeps_the_lock_without_a_recipe(self):
@@ -1159,22 +1185,62 @@ class CodexR11(unittest.TestCase):
         self.assertIn("are not exactly", r.stderr)
         self.assertEqual(s.writes(), [])
 
-    def test_a_foreign_snapshot_with_our_exact_name_is_never_destroyed(self):
-        # Codex: @backup made by someone else after the name was registered and
-        # before the receive; the receive fails; --continue-locked took it as ours
+    def test_a_snapshot_replaced_under_our_name_is_caught_by_its_guid(self):
+        # our disk0@backup replaced by another @backup (another producer) while
+        # disk1 is received: the recorded guid differs -> unsafe, nothing destroyed
         s = Sandbox(self)
         sha = s.sha()
-        theirs = s.snap("rpool/data/vm-777-disk-0@backup")
-        r = s.run(*into("--expect-sha256", sha), env={"FAKE_BEFORE_RECEIVE_1": f": > {theirs}"})
+        ours = s.snap("rpool/data/vm-777-disk-0@backup")
+        r = s.run(*into("--expect-sha256", sha),
+                  env={"FAKE_AFTER_RECEIVE_2": f"rm -f {ours}; : > {ours}.new; mv {ours}.new {ours}"})
         self._escalated(r, s)
+        self.assertIn("rpool/data/vm-777-disk-0@backup is not the snapshot this run received", r.stderr)
         for args in (into("--dry-run"), into("--continue-locked", "--expect-sha256", sha)):
             r = s.run(*args)
             self.assertEqual(r.returncode, 1)
-            self.assertIn("rpool/data/vm-777-disk-0@backup", r.stderr)
-            self.assertIn("ESCALATE", r.stderr)
-        self.assertTrue(theirs.exists())
+            self.assertIn("is not the snapshot this run received", r.stderr)
+        self.assertTrue(ours.exists())
         self.assertEqual([l for l in s.zlog() if l.startswith("zfs destroy")], [])
-        self.assertEqual(s.ds("rpool/data/vm-777-disk-0").read_text(), "EFI-new")
+
+    def test_received_is_not_verified(self):
+        # Codex r12: the producer retires @backup between the receive and the
+        # check: unsafe; --continue-locked re-verifies (never trusts "received")
+        s = Sandbox(self)
+        sha = s.sha()
+        ours = s.snap("rpool/data/vm-777-disk-0@backup")
+        r = s.run(*into("--expect-sha256", sha), env={"FAKE_AFTER_RECEIVE_1": f"rm -f {ours}"})
+        self._escalated(r, s)
+        self.assertIn("not exactly the expected @backup", r.stderr)
+        self.assertIn("disk\t0\tefidisk0\trpool/data/vm-777-disk-0\treceived\t", s.state().read_text())
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("received by the interrupted run but NOT verified", r.stdout)
+        self.assertIn("not exactly the expected @backup", r.stderr)
+        self.assertIn("lock: create", s.conf())
+        self.assertNotIn("guid", r.stdout.split("NOTE")[-1] if "NOTE" in r.stdout else "")
+        self.assertEqual([l for l in s.zlog() if l.startswith("qm unlock")], [])
+
+    def test_names_the_old_disk_or_a_roll_back_would_take_are_refused_up_front(self):
+        for name in ("rpool/data/vm-777-disk-1-pre-restore", "rpool/data/vm-777-disk-1-restore-aborted-pre-restore"):
+            s = Sandbox(self)
+            s.ds_full(name).write_text("someone-else")
+            r = s.run(*into("--dry-run"))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"{name} already exists", r.stderr)
+            self.assertIn("pass another --keep-old-disks", r.stderr)
+            self.assertNotIn("approval sha256", r.stdout)
+            self.assertEqual(s.writes(), [])
+
+    def test_not_enough_space_is_refused_with_the_numbers(self):
+        s = Sandbox(self)
+        r = s.run(*into("--dry-run"), env={"FAKE_AVAIL": str(10 * 2**30)})   # 10 GiB free, 45G disk
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stderr, r"NOT ENOUGH space on rpool/data: up to 4\d GiB needed .* 10 GiB available")
+        self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.writes(), [])
+        r = s.run(*into("--dry-run"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("space on rpool/data: up to 46 GiB needed", r.stdout)   # 45G+1M+4M, +3 %
 
     def test_owner_or_pool_changing_after_the_rename_stops_before_the_receive(self):
         other = json.dumps([["srvALTA9999", {"proxmoxId": 777, "nodeId": NODE}]])
