@@ -177,7 +177,7 @@ class Sandbox:
     def __init__(self, tc):
         self.tc = tc
         self.t = Path(tempfile.mkdtemp(prefix="restore-into."))
-        tc.addCleanup(shutil.rmtree, self.t, True)
+        tc.addCleanup(self._cleanup)
         for d in ("bin", "box", "zroot", "zsnap", "state", "fakepy/firebase_admin", "pve", "up", "wk"):
             (self.t / d).mkdir(parents=True)
         (self.t / "fakepy/firebase_admin/__init__.py").write_text(FAKE_FIREBASE)
@@ -194,6 +194,12 @@ class Sandbox:
         self.backup(FOLDER, BACKUP_CONF, STREAMS)
         self.vm(777, TARGET_CONF, {"vm-777-disk-0": "EFI-new", "vm-777-disk-1": "WIN-new",
                                    "vm-777-disk-2": "TPM-new"})
+
+    def _cleanup(self):
+        # overlayfs leaves its workdir (wk/work) mode 000: rmtree alone left
+        # every sandbox behind in /tmp
+        subprocess.run(["chmod", "-R", "u+rwx", str(self.t)], capture_output=True)
+        shutil.rmtree(self.t, True)
 
     def _bin(self, name, body):
         p = self.t / "bin" / name
