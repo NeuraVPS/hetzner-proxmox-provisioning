@@ -70,7 +70,8 @@ Con `--faults`, cada VM de la muestra recorre también el camino de migración.
       las VMs del paso (IPv4 privada, IPv6, puertos rdp/samba/ssh, par dedicado,
       IPv6 pública de `ipv6-policy.json`);
     - comandos externos (todo salvo `nft`/`ip`, p. ej. `systemctl reload`):
-      sub-multiconjunto exacto de los de la vieja;
+      subsecuencia ORDENADA de los de la vieja (`nginx -t` antes de la recarga,
+      nunca al revés; Codex r8);
     - ficheros: `state.json` e `ipv6-policy.json` se indexan por VMID y solo
       pueden diferir las VMs del paso, cada una igual a la vieja o a la
       prístina; en los demás ficheros la nueva no cambia nada y lo que cambia la
@@ -97,7 +98,9 @@ más:
 - **Comandos externos iguales** (Codex r7 #5): con rc 0 nueva, los comandos que no son
   `nft`/`ip` (recarga de nginx, `systemctl`…) tienen que ser IGUALES a los de la vieja o a
   los de la referencia, no un subconjunto. Omitir un efecto externo ahí también sería
-  «confirmado sin aplicar».
+  «confirmado sin aplicar». Se comparan como SECUENCIA ordenada y con la misma
+  normalización (`norm_cmd`) en la vieja, la nueva y la referencia (Codex r8: antes la
+  referencia se comparaba en crudo y como multiconjunto).
 - **W2 con rc 0 nueva solo se admite si la nueva acaba en el mismo estado de
   kernel y de ficheros que la REFERENCIA.** La referencia es la versión
   desplegada ejecutada sobre el almacén limpio (sin el fallo inyectado ni el

@@ -153,6 +153,29 @@ class W2OnConfirmingPaths(unittest.TestCase):
         bad, _ok = run([rec(0, PLAIN, 0, cmds=reload)], [rec(0, PLAIN, 0)], [rec(0, PLAIN, 0, cmds=reload)])
         self.assertEqual(bad, [])
 
+    def test_external_commands_are_an_ordered_sequence(self):
+        # Codex r8: `nginx -t` then the reload; the inverse order (or a
+        # reordered subset) is a difference even with the same multiset
+        t = {"cmd": "nginx", "args": ["-t"], "rc": 0}
+        rl = {"cmd": "systemctl", "args": ["reload", "nginx"], "rc": 0}
+        old = [rec(0, PLAIN, 1, cmds=[t, rl])]
+        bad, _ok = run(old, [rec(0, PLAIN, 1, cmds=[rl, t])], [rec(0, PLAIN, 1, cmds=[t, rl])])
+        self.assertIn("cmds", {d["what"] for d in bad})
+        # an ordered subsequence off a confirming path: admitted
+        bad, _ok = run(old, [rec(0, PLAIN, 1, cmds=[t])], [rec(0, PLAIN, 1, cmds=[t, rl])])
+        self.assertEqual(bad, [])
+        # confirming rc 0: the reference's sequence, normalized like old/new
+        # (stdin and the read-only commands drop out the same way) -> admitted
+        ro = {"cmd": "nft", "args": ["list", "ruleset"], "rc": 0}
+        bad, _ok = run([rec(0, FW, 0, cmds=[t, rl])], [rec(0, FW, 0, cmds=[t])],
+                       [rec(0, FW, 0, cmds=[ro, t])])
+        self.assertEqual(bad, [])
+        # ...and the old one's commands reordered are not, even if the
+        # reference happened to run them in that order
+        bad, _ok = run([rec(0, FW, 0, cmds=[t, rl])], [rec(0, FW, 0, cmds=[rl, t])],
+                       [rec(0, FW, 0, cmds=[rl, t])])
+        self.assertIn("cmds", {d["what"] for d in bad})
+
     def test_confirming_pending_keeps_network_without_reference(self):
         old = [rec(0, FW, 0, kernel=TOUCHED, cmds=NFT, khash=K_AFTER)]
         new = [rec(0, FW, 75)]

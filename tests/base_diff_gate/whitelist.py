@@ -80,14 +80,20 @@ def confirms_change(step: dict) -> bool:
     return any(_FLAG_ARG.match(a) for a in argv[3:])
 
 
-def ext_cmds(cmds) -> Counter:
-    """External commands (everything but nft / ip) as a multiset."""
-    out = Counter()
+def ext_cmds(cmds) -> list:
+    """External commands (everything but nft / ip) IN ORDER, already
+    normalized by the gate (step_view / norm_cmd) for old, new and reference."""
+    out = []
     for c in cmds or ():
         name = c[0] if isinstance(c, (list, tuple)) and c else (c.get("cmd") if isinstance(c, dict) else None)
         if name and name not in ("nft", "ip"):
-            out[json.dumps(c, sort_keys=True, default=str)] += 1
+            out.append(json.dumps(c, sort_keys=True, default=str))
     return out
+
+
+def is_subsequence(small: list, big: list) -> bool:
+    it = iter(big)
+    return all(any(x == y for y in it) for x in small)
 
 
 def _same_as_reference(n, r) -> bool:
@@ -326,15 +332,18 @@ class FaultPolicy(Exact):
         if what == "cmds":
             # nft / ip are judged by their effect on the kernel (above); every
             # OTHER command (conntrack -D, systemctl, systemd-run, nginx, ssh,
-            # scp...) must be an exact sub-multiset of the old one's...
-            if ext_cmds(d["new"]) - ext_cmds(d["old"]):
+            # scp...) must be an ordered subsequence of the old one's...
+            # (ordered: `nginx -t` then the reload, never the other way round;
+            # Codex r8)
+            new = ext_cmds(d["new"])
+            if not is_subsequence(new, ext_cmds(d["old"])):
                 return None
-            # ...and on a path that CONFIRMS a change with rc 0, EQUAL to the
-            # reference's or the old one's: omitting an external effect (an
-            # nginx reload) there is "confirmed without applying" (Codex r7 #5)
+            # ...and on a path that CONFIRMS a change with rc 0, the SAME
+            # sequence as the old one's or the reference's: omitting an external
+            # effect (an nginx reload) there is "confirmed without applying"
+            # (Codex r7 #5). `ref_cmds` = the reference normalized like old/new.
             if confirm and n["rc"] == 0:
-                new = ext_cmds(d["new"])
-                if new != ext_cmds(d["old"]) and new != ext_cmds((r or {}).get("cmds") or []):
+                if new != ext_cmds(d["old"]) and new != ext_cmds(d.get("ref_cmds")):
                     return None
             return "fault:conserva_red"
         if what == "files":

@@ -920,6 +920,10 @@ def compare(old: list, new: list, ctx: dict, wl, ref: list | None = None) -> tup
                  "old": vo[field], "new": vn[field], "diverged_before": diverged}
             if r is not None:
                 d["ref_rc"] = r["rc"]
+                if field == "cmds":
+                    # the reference's commands with the SAME normalization as
+                    # old/new (Codex r8: raw records were compared before)
+                    d["ref_cmds"] = step_view(r)["cmds"]
             pol = wl.exact if o["step"].get("policy") == "exact" else wl
             rule = pol.match(d, o, n, r)
             if rule:
