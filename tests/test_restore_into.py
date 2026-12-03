@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -130,7 +131,11 @@ case "$1" in
     for x in "$(sn "$ds@")"*; do         # like zfs: a full stream never replaces a dataset with snapshots
       [[ -e "$x" ]] && { echo "cannot receive: destination has snapshots" >&2; cat >/dev/null; exit 1; }
     done
-    cat >"$(f "$ds")"
+    if [[ -n "${FAKE_RECEIVE_DRIP:-}" ]]; then        # read the stream slowly, in THIS process
+      while IFS= read -r -n1 c; do printf '%s' "$c"; sleep 0.05; done >"$(f "$ds")"
+    else
+      cat >"$(f "$ds")"
+    fi
     snap="${FAKE_STREAM_SNAP-backup}"; [[ -z "$snap" ]] || : >"$(sn "$ds@$snap")"
     hook "FAKE_AFTER_RECEIVE_$(grep -c '^zfs receive' "$ZLOG")"
     exit 0 ;;
@@ -1490,6 +1495,87 @@ class CodexR13(unittest.TestCase):
         self.assertIn(f"run 'qm unlock 777', THEN 'rm {s.state()}'", r.stderr)
         self.assertIn("lock: create", s.conf())
         self.assertTrue(s.state().exists())                         # lock and journal stay together
+
+
+class CodexR14(unittest.TestCase):
+    """Codex r14: a partial copy only into its own VM; the pool read once more
+    after each receive (not accepted above 85 %), the guard fails closed, the
+    receive dies with the script, and the guard touches the journal."""
+
+    def test_a_partial_copy_of_another_vm_is_refused_before_anything(self):
+        s = CodexR10._vm749(self)
+        f748 = VM749_FOLDER.replace("_749_", "_748_")
+        s.backup(f748, VM749_CONF.replace("vm-749-", "vm-748-") + "digest: 4444\n", ["WIN-of-748"])
+        for extra in (("--dry-run",), ("--expect-sha256", "0" * 64)):
+            r = s.run(f748, "--into", "749", "--expect-server", SID749, "--disks", "scsi0", *extra)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("this pre-reinstall copy is of VM 748", r.stderr)
+            self.assertIn("not of VM 749", r.stderr)
+            self.assertIn("ESCALATE (runbook E)", r.stderr)
+            self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.writes(), [])
+        self.assertNotIn("lock:", s.conf(749))
+        self.assertFalse(s.state(749).exists())
+        self.assertEqual(s.ds("rpool/data/vm-749-disk-0").read_text(), "WIN-after-failed-reinstall")
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"))     # its own copy still passes
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_receive_that_ends_above_the_line_is_not_accepted(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        f = s.t / "alloc"
+        f.write_text(str(int(TIB * 0.50)))
+        env = {"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC_FILE": str(f), "RESTORE_POOL_POLL_S": "2",
+               "FAKE_AFTER_RECEIVE_3": f"echo {int(TIB * 0.90)} > {f}"}   # the LAST disk; the guard never sees it
+        r = s.run(*into("--expect-sha256", sha), env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("received into rpool/data/vm-777-disk-2, but pool rpool is now at 90% (limit 85%): "
+                      "the disk is NOT accepted and the VM stays locked", r.stderr)
+        st = s.state().read_text()
+        self.assertTrue(st.startswith("phase\tpool-full\n"), st)
+        self.assertRegex(st, r"disk\t2\t\w+\trpool/data/vm-777-disk-2\treceived\t")   # not verified
+        self.assertIn("lock: create", s.conf())
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha), env=env)          # still full
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pool rpool is at 90% (limit 85%): the interrupted restore of VM 777 is not resumed", r.stderr)
+        self.assertIn("\treceived\t", s.state().read_text())
+        f.write_text(str(int(TIB * 0.50)))
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha), env={**env, "FAKE_AFTER_RECEIVE_3": ""})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("lock:", s.conf())
+
+    def test_an_unreadable_pool_stops_the_receive(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        f = s.t / "alloc"
+        env = {"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(int(TIB * 0.50)), "FAKE_POOL_ALLOC_FILE": str(f),
+               "FAKE_BEFORE_RECEIVE_2": f"echo unreadable > {f}; sleep 3"}
+        r = s.run(*into("--expect-sha256", sha), env=env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("receive into rpool/data/vm-777-disk-1 STOPPED: the usage of pool rpool could not be read (fail closed)", r.stderr)
+        self.assertFalse(s.ds_full("rpool/data/vm-777-disk-1").exists())
+        st = s.state().read_text()
+        self.assertTrue(st.startswith("phase\tpool-full\n"), st)
+        self.assertIn("lock: create", s.conf())
+
+    def test_the_receive_dies_with_the_script(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        s.run(*into("--expect-sha256", sha), env={"FAKE_BEFORE_RECEIVE_1": "kill -9 $SCRIPT_PID; sleep 1"})
+        time.sleep(2)                                   # an orphaned receive would have written by now
+        self.assertFalse(s.ds_full("rpool/data/vm-777-disk-0").exists())
+        self.assertEqual(len([l for l in s.zlog() if l.startswith("zfs receive")]), 1)
+        self.assertIn("lock: create", s.conf())
+
+    def test_the_guard_touches_the_journal_while_the_receive_reads(self):
+        s = Sandbox(self)
+        st, mt = s.state(), s.t / "mtime"
+        env = {"FAKE_RECEIVE_DRIP": "1",
+               "FAKE_BEFORE_RECEIVE_1": f"touch -d '2 hours ago' {st}",
+               "FAKE_AFTER_RECEIVE_1": f"stat -c %Y {st} > {mt}"}
+        r = s.run(*into("--expect-sha256", s.sha()), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(int(mt.read_text()), time.time() - 600)
 
 
 class RemovedForms(unittest.TestCase):

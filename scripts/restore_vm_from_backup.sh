@@ -375,10 +375,20 @@ script never chooses nor creates a VMID.
                         rounded up); not enough -> refused with the numbers, no sha:
                         free space or escalate. Nor may it leave the pool above 85 %
                         (node_health's critical line: the node's other VMs share it).
-                        Checked again by --continue-locked. While a receive writes, a
-                        guard stops it if its pool passes 85 % (the estimate of a
-                        *_reinstall copy can be low: its stream is compressed and its
-                        config's size= is the new template's); the run stops locked.
+                        Checked again by --continue-locked, which also refuses while a
+                        pool is above 85 % now. While a receive writes, a guard polls
+                        its pool and stops it above 85 % or if the usage cannot be
+                        read (fail closed); the estimate of a *_reinstall copy can be
+                        low (compressed stream, the new template's size=). After each
+                        receive the pool is read ONCE MORE: above 85 % (or unreadable)
+                        the disk is NOT verified, the run stops locked with journal
+                        phase pool-full (node_health: critical). The receive runs
+                        under setpriv --pdeathsig KILL (it dies if this script dies),
+                        and while it reads its stream the guard touches the journal
+                        (node_health: critical if the flock is held and the journal
+                        is untouched >= 1 h).
+                        A --disks copy goes only into the VM it was taken from (the
+                        vmid of its config's disk); any other -> refused: escalate.
   --node <name>         PVE node name (default: hostname -s / hostname).
 
 Without --disks the backup's disk keys must be EXACTLY the target's (e.g.
@@ -563,6 +573,7 @@ need_cmd sed
 need_cmd head
 need_cmd sha256sum
 need_cmd flock
+need_cmd setpriv
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   die "Run as root on a Proxmox node"
@@ -910,22 +921,53 @@ check_space() {
   done
 }
 
-# While a receive writes: if its pool passes POOL_MAX_PCT (the estimate was
-# low, or other guests grew), stop the receive. A killed receive leaves no
-# dataset; the disk stays `receiving` and --continue-locked re-checks space.
+# While a receive writes (Codex r13/r14), every RESTORE_POOL_POLL_S:
+#  - its pool above POOL_MAX_PCT (the estimate was low, or other guests grew)
+#    -> the receive is killed (rc 3);
+#  - the pool's usage cannot be read -> the receive is killed too (rc 4, fail
+#    closed);
+#  - the receive read more of its stream since the last poll -> the journal is
+#    touched, so node_health tells a live restore (journal fresh) from a hung
+#    one (flock held, journal untouched >= 1 h).
+# A killed receive leaves no dataset; the disk stays `receiving` and
+# --continue-locked re-checks space. The receive itself runs under
+# `setpriv --pdeathsig KILL`: if this script dies, the receive dies with it.
+stop_receive() {   # kill it; return 1 if it had exited 0 on its own anyway
+  local st=0
+  kill -TERM "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || st=$?
+  [[ "$st" -ne 0 ]]
+}
 guard_receive() {
-  local rpid="$1" pool="$2" pct rest
+  local rpid="$1" pool="$2" pct rest io last=""
   while kill -0 "$rpid" 2>/dev/null; do
-    read -r pct rest < <(pool_pct "$pool") || pct=""
-    if [[ -n "$pct" && "$pct" -gt "$POOL_MAX_PCT" ]]; then
-      kill -TERM "$rpid" 2>/dev/null || true
-      wait "$rpid" 2>/dev/null || true
+    if ! read -r pct rest < <(pool_pct "$pool") || [[ ! "$pct" =~ ^[0-9]+$ ]]; then
+      stop_receive "$rpid" || return 0     # it had already finished: the final read decides
+      return 4
+    fi
+    if [[ "$pct" -gt "$POOL_MAX_PCT" ]]; then
+      stop_receive "$rpid" || return 0
       GUARD_PCT="$pct"
       return 3
+    fi
+    io="$(sed -n 's/^rchar: //p' "/proc/${rpid}/io" 2>/dev/null)" || io=""
+    if [[ -n "$io" && "$io" != "$last" ]]; then
+      touch "$STATE_FILE" 2>/dev/null || true
+      last="$io"
     fi
     sleep "${RESTORE_POOL_POLL_S:-2}"
   done
   wait "$rpid"
+}
+
+# The pool must be at or under POOL_MAX_PCT NOW (Codex r14): after each
+# receive, before its disk is accepted, and before a resume writes anything.
+# Unreadable = refused.
+pool_ok_now() {
+  local pool="$1" pct rest
+  read -r pct rest < <(pool_pct "$pool") || pct=""
+  POOL_NOW="${pct:-unreadable}"
+  [[ "$pct" =~ ^[0-9]+$ && "$pct" -le "$POOL_MAX_PCT" ]]
 }
 
 # The primary disk key of a PVE config, as the reinstall producer picks it.
@@ -1404,6 +1446,12 @@ if [[ "$GOT_STREAMS" != "$WANT_STREAMS" ]]; then
 fi
 
 ORIG_VMID="$(sed -nE 's/.*vm-([0-9]+)-disk-[0-9]+.*/\1/p' <<<"${BACKUP_TOKENS[0]}" | head -n1)"
+# A partial copy goes back ONLY into the VM it was taken from (Codex r14): its
+# disk0 is that VM's primary disk and the EFI/TPM it pairs with stayed there.
+# Another VM's copy into this one is a different operation: escalate.
+if [[ -n "$DISKS_ARG" && "$ORIG_VMID" != "$VMID" ]]; then
+  die "--disks: this pre-reinstall copy is of VM ${ORIG_VMID:-?} (its config holds ${BACKUP_TOKENS[0]}), not of VM ${VMID}. A partial copy is restored only into its own VM. Nothing was done: ESCALATE (runbook E)."
+fi
 
 # --- mapping: backup disk key -> the target's dataset of the same key ---------
 resolve_map ""
@@ -1450,6 +1498,14 @@ if [[ "$INTERRUPTED" -eq 1 ]]; then
     fi
   done
   check_space                     # Codex r13: the pool may have grown since the cut
+  declare -A SEEN_POOL=()
+  for ((i = 0; i < n; i++)); do      # Codex r14: never resume with a pool above the line
+    pool="${LOCAL_DATASETS[i]%%/*}"
+    [[ -z "${SEEN_POOL[$pool]:-}" ]] || continue
+    SEEN_POOL[$pool]=1
+    pool_ok_now "$pool" \
+      || die "pool ${pool} is at ${POOL_NOW}% (limit ${POOL_MAX_PCT}%): the interrupted restore of VM ${VMID} is not resumed. Free space on that pool, then --continue-locked again."
+  done
 else
   CONF0="$(conf_id)"
   for ((i = 0; i < n; i++)); do
@@ -1588,16 +1644,31 @@ for ((i = 0; i < n; i++)); do
 
   "${SSH_BASE[@]}" "dd if='${remote_file}' bs=4M" \
     | zstd -d --long=31 \
-    | zfs receive "$local_ds" &
+    | setpriv --pdeathsig KILL zfs receive "$local_ds" &
   rc=0
   guard_receive "$!" "${local_ds%%/*}" || rc=$?
   if [[ "$rc" -eq 3 ]]; then
+    PHASE="pool-full"
+    state_write
     die "[disk${i}] receive into ${local_ds} STOPPED: pool ${local_ds%%/*} reached ${GUARD_PCT}% (limit ${POOL_MAX_PCT}%). Free space on it, then --continue-locked (it re-checks the space)."
+  fi
+  if [[ "$rc" -eq 4 ]]; then
+    PHASE="pool-full"
+    state_write
+    die "[disk${i}] receive into ${local_ds} STOPPED: the usage of pool ${local_ds%%/*} could not be read (fail closed). Check 'zpool list ${local_ds%%/*}', then --continue-locked (it re-checks the space)."
   fi
   [[ "$rc" -eq 0 ]] || die "[disk${i}] receive into ${local_ds} failed"
 
   STATE[i]="received"
   state_write
+  # the FINAL read (Codex r14): a receive that ended above the line is not
+  # accepted (not verified, the VM stays locked, journal phase pool-full,
+  # which node_health reports as critical)
+  if ! pool_ok_now "${local_ds%%/*}"; then
+    PHASE="pool-full"
+    state_write
+    die "[disk${i}] received into ${local_ds}, but pool ${local_ds%%/*} is now at ${POOL_NOW}% (limit ${POOL_MAX_PCT}%): the disk is NOT accepted and the VM stays locked. Free space on that pool (other guests share it), then --continue-locked (it re-checks the pool before verifying)."
+  fi
   zfs set refreservation=none "$local_ds" || true
   verify_disk "$i"
 done
