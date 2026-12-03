@@ -80,7 +80,9 @@ resolve_pve_node_name() {
 
 # pmxcfs: write via tmp + mv; mode/group like other *.conf on PVE (root:www-data 0640).
 install_pve_cfg_file() {
-  local src="$1" dst="$2"
+  # $3 = 1: NEVER replace an existing file (a VM config that appeared while the
+  # disks were being received belongs to another job; Codex r6 #1).
+  local src="$1" dst="$2" noclobber="${3:-0}"
   local dir tmp
   dir="$(dirname "$dst")"
   mkdir -p "$dir" || die "mkdir -p $dir failed"
@@ -92,7 +94,20 @@ install_pve_cfg_file() {
   else
     chmod 0644 "$tmp" || true
   fi
-  mv -f -- "$tmp" "$dst" || die "mv to $dst failed (pmxcfs full?)"
+  if [[ "$noclobber" == "1" ]]; then
+    if [[ -e "$dst" ]]; then
+      rm -f -- "$tmp"
+      die "Refusing to overwrite existing $dst (another job created this VMID meanwhile?)"
+    fi
+    mv -n -- "$tmp" "$dst" 2>/dev/null || true
+    if [[ -e "$tmp" ]]; then
+      rm -f -- "$tmp"
+      [[ -e "$dst" ]] && die "Refusing to overwrite $dst: it appeared while installing (another job owns VMID?)"
+      die "mv to $dst failed (pmxcfs full?)"
+    fi
+  else
+    mv -f -- "$tmp" "$dst" || die "mv to $dst failed (pmxcfs full?)"
+  fi
   [[ -f "$dst" ]] || die "Config file missing after write: $dst"
 }
 
@@ -279,10 +294,13 @@ Environment:
   STORAGE_BOX_BACKUP_PATH  (default /home/backups)
   ZFS_PARENT               (default rpool/data)
   VM_NAME                  override guest name (default: keep backed-up name)
-  ALLOW_UNCHECKED_VMID=N   when the restore creates/re-creates VM N (new-vm, relocate,
-                           in-place with the VM gone) and the node cannot read the
-                           dedicated-IP ledger: proceed AFTER checking it with
-                           `egress_dedicated_admin.py vmid-check N`
+  VMID_RESERVATION=N:TOKEN  nodes WITHOUT Firestore credentials (Kademar): the reservation
+                           of VMID N made beforehand from the workstation with
+                           `egress_dedicated_admin.py reserve-vmid N --holder ... --apply`
+                           (nodes with credentials reserve it themselves)
+  VMID_RESERVATION_TTL_S   lifetime of the reservation this run makes (default 86400)
+  ALLOW_UNCHECKED_VMID=N   EMERGENCY override: proceed WITHOUT reservation when the node
+                           cannot reserve VMID N (the allocator may race the restore)
   ALLOW_SAME_INSTANCE_VMID=N  VMID N is bound to a dedicated-IP slot: proceed only if
                            this restore re-creates THAT slot's server VM
   KEEP_UUIDS=1             when restoring to a DIFFERENT VMID, keep the VM's
@@ -369,7 +387,8 @@ echo "Fetching backup config: ${REMOTE_CONFIG}"
 CONFIG_TMP="$(mktemp)"
 TOKENS_TMP=""
 FW_TMP=""
-trap 'rm -f "$CONFIG_TMP" "${TOKENS_TMP:-}" "${FW_TMP:-}"' EXIT
+RESERVATION_TOKEN=""
+trap '_rc=$?; rm -f "$CONFIG_TMP" "${TOKENS_TMP:-}" "${FW_TMP:-}"; if [[ "$_rc" -ne 0 && -n "${RESERVATION_TOKEN:-}" ]]; then release_own_reservation; fi; exit "$_rc"' EXIT
 
 if ! "${SSH_BASE[@]}" "cat '$REMOTE_CONFIG'" >"$CONFIG_TMP"; then
   die "Failed to fetch backup config (is '${ARG_FOLDER}' a valid backup folder? try --list)"
@@ -460,31 +479,44 @@ if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
   fi
 fi
 
-# IP dedicada MT (Codex r4 #3, r5 #2): whenever this restore CREATES or
+# IP dedicada MT (Codex r4 #3, r5 #2, r6 #1): whenever this restore CREATES or
 # RE-CREATES an instance (no config for the target VMID: new-vm, relocate,
-# and in-place to the original VMID whose VM is gone), the VMID is checked
-# against the dedicated-IP ledger first, with the same rule as
-# egress_dedicated.vmids_held():
+# and in-place to the original VMID whose VM is gone), the VMID is RESERVED
+# (vmidReservations/<vmid>) in the same transaction that checks it against the
+# dedicated-IP ledger, with the same rule as egress_dedicated.vmids_held():
 #  - held by a retirement not yet acked by BOTH bases -> refused, always: a base
 #    may still map `10.64.<vmid> . tun-<node>` to an address being retired, and
 #    the restored VM would leave with it;
 #  - bound to an `assigned` slot -> refused unless the operator confirms it is
 #    the SAME instance (that slot's server doc, still with this proxmoxId)
 #    with ALLOW_SAME_INSTANCE_VMID=<vmid>;
+#  - reserved by another job -> refused;
 #  - cannot be read (no credentials, Firestore down, a slot without vmid that
-#    the preflight would block) -> refused unless the operator checked it with
-#      functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check <vmid>
-#    and confirms with ALLOW_UNCHECKED_VMID=<that same vmid>.
+#    the preflight would block) -> refused unless the operator reserved it from
+#    the workstation (VMID_RESERVATION=<vmid>:<token>, egress_dedicated_admin.py
+#    reserve-vmid) or uses the emergency override ALLOW_UNCHECKED_VMID=<vmid>.
 # Restoring INTO an existing VM (in-place with its config, data-restore) does
 # not create an instance and is not checked.
-vmid_held_status() {
-  # exit 0 = free, 3 = held by a retirement, 4 = bound to an assigned slot,
-  # anything else = could not check
-  python3 - "$1" <<'PY'
-import os, sys
+vmid_reservation() {
+  # $1 = reserve | verify | release, $2 = vmid, $3 = holder (reserve) or token,
+  # $4 = 1 to allow a VMID bound to an assigned slot (same instance), $5 = TTL s.
+  # reserve: ONE transaction reads the ledger and vmidReservations/<vmid> and
+  #   writes the reservation (functions/vmid_reservations.py, same rules).
+  #   exit 0 + token on stdout; 3 held by a retirement; 4 bound to an assigned
+  #   slot; 5 reserved by another holder; 2 cannot check (no credentials,
+  #   Firestore down, ledger unreadable).
+  # verify: 0 active reservation with that token, 6 not active / other token, 2 cannot check.
+  # release: 0 released (or nothing to release), 1 other token, 2 cannot check.
+  python3 - "$@" <<'PY'
+import os, sys, uuid
+from datetime import datetime, timedelta, timezone
 try:
     import firebase_admin
     from firebase_admin import credentials, firestore
+    action, vmid = sys.argv[1], int(sys.argv[2])
+    arg = sys.argv[3] if len(sys.argv) > 3 else ""
+    allow_bound = len(sys.argv) > 4 and sys.argv[4] == "1"
+    ttl = max(60, min(int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else 86400, 72 * 3600))
     cred = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
     if not os.path.isfile(cred):
         print(f"no credentials at {cred}", file=sys.stderr)
@@ -493,36 +525,80 @@ try:
         firebase_admin.get_app()
     except ValueError:
         firebase_admin.initialize_app(credentials.Certificate(cred))
-    vmid = int(sys.argv[1])
-    retiring, bound = set(), {}
-    for snap in firestore.client().collection("egressDedicatedSlots").stream():
-        d = snap.to_dict() or {}
-        st = d.get("state")
-        rid, req = d.get("releaseId"), d.get("ackRequired")
-        acks = d.get("baseAck") if isinstance(d.get("baseAck"), dict) else {}
-        complete = (st == "releasing" and rid and isinstance(req, list) and req
-                    and all(isinstance(acks.get(k), dict) and acks[k].get("releaseId") == rid
-                            for k in req))
-        if st == "releasing" and complete:
-            continue
-        if st not in ("assigned", "releasing"):
-            print(f"slot {snap.id}: unknown state {st!r}", file=sys.stderr)
-            sys.exit(2)
-        try:
-            v = int(d.get("vmid"))
-        except (TypeError, ValueError):
-            print(f"slot {snap.id}: {st} without vmid (run the preflight)", file=sys.stderr)
-            sys.exit(2)
-        if st == "releasing":
-            retiring.add(v)
-        else:
-            bound[v] = f"slot {snap.id}: servers/{d.get('serverId')} order {d.get('orderId')}"
-    if vmid in retiring:
-        sys.exit(3)
-    if vmid in bound:
-        print(bound[vmid], file=sys.stderr)
-        sys.exit(4)
-    sys.exit(0)
+    transactional = getattr(firestore, "transactional", None)
+    if transactional is None:
+        from google.cloud.firestore_v1 import transactional
+    db = firestore.client()
+    now = datetime.now(timezone.utc)
+    ref = db.collection("vmidReservations").document(str(vmid))
+
+    def active(d):
+        exp = (d or {}).get("expiresAt")
+        if exp is None:
+            return True
+        if isinstance(exp, datetime) and exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        return not isinstance(exp, datetime) or exp > now
+
+    if action == "verify":
+        snap = ref.get()
+        d = (snap.to_dict() or {}) if snap.exists else None
+        sys.exit(0 if d is not None and active(d) and d.get("token") == arg else 6)
+
+    if action == "release":
+        @transactional
+        def rel(txn):
+            snap = ref.get(transaction=txn)
+            if not snap.exists:
+                return 0
+            if (snap.to_dict() or {}).get("token") != arg:
+                return 1
+            txn.delete(ref)
+            return 0
+        sys.exit(rel(db.transaction()))
+
+    @transactional
+    def body(txn):
+        snap = ref.get(transaction=txn)
+        cur = (snap.to_dict() or {}) if snap.exists else None
+        if cur is not None and active(cur) and cur.get("holder") != arg:
+            return 5, f"vmid {vmid} reserved by {cur.get('holder')!r} until {cur.get('expiresAt')}"
+        retiring, bound = set(), {}
+        for s in db.collection("egressDedicatedSlots").stream(transaction=txn):
+            d = s.to_dict() or {}
+            st = d.get("state")
+            rid, req = d.get("releaseId"), d.get("ackRequired")
+            acks = d.get("baseAck") if isinstance(d.get("baseAck"), dict) else {}
+            complete = (st == "releasing" and rid and isinstance(req, list) and req
+                        and all(isinstance(acks.get(k), dict) and acks[k].get("releaseId") == rid
+                                for k in req))
+            if st == "releasing" and complete:
+                continue
+            if st not in ("assigned", "releasing"):
+                return 2, f"slot {s.id}: unknown state {st!r}"
+            try:
+                v = int(d.get("vmid"))
+            except (TypeError, ValueError):
+                return 2, f"slot {s.id}: {st} without vmid (run the preflight)"
+            if st == "releasing":
+                retiring.add(v)
+            else:
+                bound[v] = f"slot {s.id}: servers/{d.get('serverId')} order {d.get('orderId')}"
+        if vmid in retiring:
+            return 3, f"vmid {vmid}: dedicated-IP retirement not acked by both bases"
+        if vmid in bound and not allow_bound:
+            return 4, bound[vmid]
+        renewed = cur is not None and active(cur) and cur.get("holder") == arg
+        token = cur["token"] if renewed and cur.get("token") else uuid.uuid4().hex
+        txn.set(ref, {"vmid": vmid, "holder": arg, "token": token, "note": "restore_vm_from_backup.sh",
+                      "nodeId": os.environ.get("RESERVATION_NODE") or None,
+                      "createdAt": cur.get("createdAt") if renewed else now,
+                      "expiresAt": now + timedelta(seconds=ttl), "renewedAt": now if renewed else None})
+        return 0, token
+
+    code, msg = body(db.transaction())
+    print(msg, file=sys.stdout if code == 0 else sys.stderr)
+    sys.exit(code)
 except SystemExit:
     raise
 except Exception as e:  # noqa: BLE001
@@ -531,24 +607,64 @@ except Exception as e:  # noqa: BLE001
 PY
 }
 
+release_own_reservation() {
+  if vmid_reservation release "$TARGET_VMID" "$RESERVATION_TOKEN" >/dev/null 2>&1; then
+    echo "VMID ${TARGET_VMID}: reservation released (restore did not finish)." >&2
+  else
+    echo "WARNING: could not release the reservation of VMID ${TARGET_VMID}; from the workstation:" >&2
+    echo "  functions/venv/bin/python scripts/egress_dedicated_admin.py release-vmid ${TARGET_VMID} --token ${RESERVATION_TOKEN} --apply" >&2
+  fi
+}
+
+# VMID reservation (Codex r6 #1): the ledger check alone did not RESERVE the
+# number while the disks were being received, so the allocator could hand it
+# to a new VM meanwhile. Every restore that creates or re-creates an instance
+# now holds vmidReservations/<vmid> (written in the SAME transaction that reads
+# the ledger) from here until a servers doc registers the VMID or it expires
+# (24 h; VMID_RESERVATION_TTL_S); it is released if this run fails.
+# Nodes without Firestore credentials (Kademar) need the reservation made
+# beforehand from the workstation and passed as VMID_RESERVATION=<vmid>:<token>.
 if [[ "${#EXISTING_CONFS[@]}" -eq 0 && "$MODE" != "data-restore" ]]; then
-  HELD_RC=0
-  vmid_held_status "$TARGET_VMID" || HELD_RC=$?
-  if [[ "$HELD_RC" -eq 3 ]]; then
-    die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is HELD by a dedicated-IP retirement not yet acked by both bases (egressDedicatedSlots). Choose another VMID (see: egress_dedicated_admin.py status)."
-  elif [[ "$HELD_RC" -eq 4 ]]; then
-    if [[ "${ALLOW_SAME_INSTANCE_VMID:-}" == "$TARGET_VMID" ]]; then
-      echo "WARNING: VMID ${TARGET_VMID} is bound to a dedicated-IP slot; proceeding because" >&2
-      echo "         ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID} (operator: it is that slot's server)." >&2
-    else
-      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is bound to a dedicated-IP slot (see above). Only if this restore re-creates THAT server's VM, re-run with ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID}; otherwise choose another VMID."
+  RES_HOLDER="restore:${NODE}:${ARG_FOLDER##*/}"
+  if [[ -n "${VMID_RESERVATION:-}" ]]; then
+    [[ "$VMID_RESERVATION" =~ ^([0-9]+):([0-9a-f]{32})$ ]] \
+      || die "VMID_RESERVATION must be <vmid>:<token> as printed by egress_dedicated_admin.py reserve-vmid"
+    [[ "${BASH_REMATCH[1]}" == "$TARGET_VMID" ]] \
+      || die "VMID_RESERVATION is for VMID ${BASH_REMATCH[1]}, not ${TARGET_VMID}"
+    VERIFY_RC=0
+    vmid_reservation verify "$TARGET_VMID" "${BASH_REMATCH[2]}" || VERIFY_RC=$?
+    if [[ "$VERIFY_RC" -eq 6 ]]; then
+      die "VMID_RESERVATION for ${TARGET_VMID} is not active (expired, released or another token): reserve it again with egress_dedicated_admin.py reserve-vmid"
+    elif [[ "$VERIFY_RC" -ne 0 ]]; then
+      echo "NOTE: this node cannot read Firestore (e.g. Kademar): trusting VMID_RESERVATION," >&2
+      echo "      made with egress_dedicated_admin.py reserve-vmid (it checked the ledger)." >&2
     fi
-  elif [[ "$HELD_RC" -ne 0 ]]; then
-    if [[ "${ALLOW_UNCHECKED_VMID:-}" == "$TARGET_VMID" ]]; then
-      echo "WARNING: could NOT check VMID ${TARGET_VMID} against the dedicated-IP ledger;" >&2
-      echo "         proceeding because ALLOW_UNCHECKED_VMID=${TARGET_VMID} (operator checked it)." >&2
+    echo "VMID ${TARGET_VMID}: using the operator's reservation."
+  else
+    HELD_RC=0
+    ALLOW_BOUND=0
+    [[ "${ALLOW_SAME_INSTANCE_VMID:-}" == "$TARGET_VMID" ]] && ALLOW_BOUND=1
+    RES_OUT="$(RESERVATION_NODE="$NODE" vmid_reservation reserve "$TARGET_VMID" "$RES_HOLDER" "$ALLOW_BOUND" \
+               "${VMID_RESERVATION_TTL_S:-86400}")" || HELD_RC=$?
+    if [[ "$HELD_RC" -eq 0 ]]; then
+      RESERVATION_TOKEN="$RES_OUT"
+      echo "VMID ${TARGET_VMID} reserved for this restore (vmidReservations/${TARGET_VMID}, holder ${RES_HOLDER})."
+      if [[ "$ALLOW_BOUND" -eq 1 ]]; then
+        echo "WARNING: VMID ${TARGET_VMID} may be bound to a dedicated-IP slot; proceeding because" >&2
+        echo "         ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID} (operator: it is that slot's server)." >&2
+      fi
+    elif [[ "$HELD_RC" -eq 3 ]]; then
+      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is HELD by a dedicated-IP retirement not yet acked by both bases (egressDedicatedSlots). Choose another VMID (see: egress_dedicated_admin.py status)."
+    elif [[ "$HELD_RC" -eq 4 ]]; then
+      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is bound to a dedicated-IP slot (see above). Only if this restore re-creates THAT server's VM, re-run with ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID}; otherwise choose another VMID."
+    elif [[ "$HELD_RC" -eq 5 ]]; then
+      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is RESERVED by another job (see above). Choose another VMID, or release it if that job is gone: egress_dedicated_admin.py release-vmid ${TARGET_VMID} --force --apply"
+    elif [[ "${ALLOW_UNCHECKED_VMID:-}" == "$TARGET_VMID" ]]; then
+      echo "WARNING: could NOT reserve VMID ${TARGET_VMID} nor check it against the dedicated-IP ledger;" >&2
+      echo "         proceeding WITHOUT a reservation because ALLOW_UNCHECKED_VMID=${TARGET_VMID}" >&2
+      echo "         (documented emergency override: the allocator may race this restore)." >&2
     else
-      die "Could not check VMID ${TARGET_VMID} against the dedicated-IP ledger (Firestore). From the workstation run: functions/venv/bin/python scripts/egress_dedicated_admin.py vmid-check ${TARGET_VMID} ; if it is free, re-run with ALLOW_UNCHECKED_VMID=${TARGET_VMID}"
+      die "Could not reserve VMID ${TARGET_VMID} (no Firestore credentials on this node, e.g. Kademar, or Firestore down). From the workstation: functions/venv/bin/python scripts/egress_dedicated_admin.py reserve-vmid ${TARGET_VMID} --holder '${RES_HOLDER}' --node ${NODE} --apply ; then re-run with VMID_RESERVATION=${TARGET_VMID}:<token>. Emergency override WITHOUT reservation: ALLOW_UNCHECKED_VMID=${TARGET_VMID}"
     fi
   fi
 fi
@@ -613,9 +729,24 @@ case "$MODE" in
 esac
 
 # Stream each disk: ssh storagebox "dd if=... bs=4M" | zstd -d --long=31 | zfs receive -F <local_ds>
+CREATES_INSTANCE=0
+[[ "${#EXISTING_CONFS[@]}" -eq 0 && "$MODE" != "data-restore" ]] && CREATES_INSTANCE=1
+
+# A restore that creates the instance never writes over a VM that appeared
+# meanwhile (reservation bypassed, or another job): its config would be there.
+assert_vmid_still_free() {
+  [[ "$CREATES_INSTANCE" -eq 1 ]] || return 0
+  local confs
+  shopt -s nullglob
+  confs=(/etc/pve/nodes/*/qemu-server/${TARGET_VMID}.conf)
+  shopt -u nullglob
+  [[ "${#confs[@]}" -eq 0 ]]     || die "VMID ${TARGET_VMID} now has a config (${confs[0]}): another job created it; refusing to touch its disks"
+}
+
 for ((i = 0; i < n; i++)); do
   local_ds="${LOCAL_DATASETS[i]}"
   remote_file="${REMOTE_BASE}/disk${i}.stream.zst"
+  assert_vmid_still_free
   echo "[${i}/$((n - 1))] ${remote_file} -> ${local_ds}"
 
   # Destroy snapshots on the target so zfs receive -F can replace the dataset.
@@ -661,7 +792,8 @@ rm -f "$TOKENS_TMP"
 TOKENS_TMP=""
 [[ -s "$CONFIG_TMP" ]] || die "Rewrite left empty config at $CONFIG_TMP"
 
-install_pve_cfg_file "$CONFIG_TMP" "$CONF_PATH"
+assert_vmid_still_free
+install_pve_cfg_file "$CONFIG_TMP" "$CONF_PATH" "$CREATES_INSTANCE"
 echo "Wrote VM config: ${CONF_PATH}"
 
 # Optional firewall (rewrite original VMID -> target VMID in the text).
@@ -682,3 +814,8 @@ fi
 
 echo "Restore finished (${MODE}). VMID=${TARGET_VMID} config=${CONF_PATH}"
 echo "VM left STOPPED. Start it when ready: qm start ${TARGET_VMID}"
+if [[ -n "$RESERVATION_TOKEN" || -n "${VMID_RESERVATION:-}" ]]; then
+  echo "VMID ${TARGET_VMID} stays RESERVED until a servers doc registers it (then the 15-min sweep drops"
+  echo "the reservation) or it expires. If it will NOT be registered: egress_dedicated_admin.py"
+  echo "release-vmid ${TARGET_VMID} --token ${RESERVATION_TOKEN:-${VMID_RESERVATION#*:}} --apply"
+fi
