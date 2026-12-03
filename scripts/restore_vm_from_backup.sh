@@ -21,21 +21,20 @@ set -euo pipefail
 # You MUST pipe curl into bash: curl ... | bash -s -- args
 #
 # Examples (cache-bust the raw URL so you always get the latest revision):
+#   U="https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)"
 #   # List available backups on the storage box:
-#   curl -fsSL "https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)" | bash -s -- --list
+#   curl -fsSL "$U" | bash -s -- --list
 #
-#   # In-place restore (overwrite the same VM, keep VMID/MAC/UUIDs); VM must be stopped:
-#   curl -fsSL "https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)" | bash -s -- 20260518_103000_node1_100_windows-es
-#
-#   # Restore a backup's disk DATA onto an EXISTING (stopped) different VM, keeping
-#   # that VM's own config/MAC/UUIDs/firewall (e.g. backup of 611 onto VM 1312):
-#   curl -fsSL "https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)" | bash -s -- 20260518_072521_node_611_E-dev 1312
-#
-#   # Restore the backup as a NEW VM (new datasets, regenerated vmgenid/smbios uuid):
-#   curl -fsSL "https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)" | bash -s -- 20260518_103000_node1_100_windows-es 250
-#
-#   # Relocate to a different VMID but keep the SAME identity (MAC/vmgenid/smbios uuid):
-#   curl -fsSL "https://raw.githubusercontent.com/NeuraVPS/hetzner-proxmox-provisioning/refs/heads/master/scripts/restore_vm_from_backup.sh?t=$(date +%s)" | KEEP_UUIDS=1 bash -s -- 20260518_103000_node1_100_windows-es 250
+#   # ONE write mode (03/12/2026): INTO an existing, STOPPED VM whose servers doc
+#   # is the one named. First the dry run (checks + mapping + config sha256):
+#   curl -fsSL "$U" | bash -s -- 20260518_103000_node1_749_MT-x --into 749 --expect-server <serverId> --dry-run
+#   # then the real run with the sha it printed:
+#   curl -fsSL "$U" | bash -s -- 20260518_103000_node1_749_MT-x --into 749 --expect-server <serverId> \
+#        --expect-config-sha256 <sha>
+#   # New instance (re-opened order): create it by the normal path first, then
+#   # restore into it with the backup's identity/specs and its new disks kept aside:
+#   curl -fsSL "$U" | bash -s -- <backup> --into <new vmid> --expect-server <new serverId> \
+#        --expect-config-sha256 <sha> --config backup --keep-old-disks pre-restore-<date>
 #
 # Backup folders are written by NeuraVPS functions/proxmox_client.py::backup_vm_to_storagebox:
 #   <STORAGE_BOX_BACKUP_PATH>/<YYYYmmdd_HHMMSS>_<node>_<vmid>_<name>/
@@ -80,9 +79,7 @@ resolve_pve_node_name() {
 
 # pmxcfs: write via tmp + mv; mode/group like other *.conf on PVE (root:www-data 0640).
 install_pve_cfg_file() {
-  # $3 = 1: NEVER replace an existing file (a VM config that appeared while the
-  # disks were being received belongs to another job; Codex r6 #1).
-  local src="$1" dst="$2" noclobber="${3:-0}"
+  local src="$1" dst="$2"
   local dir tmp
   dir="$(dirname "$dst")"
   mkdir -p "$dir" || die "mkdir -p $dir failed"
@@ -94,20 +91,7 @@ install_pve_cfg_file() {
   else
     chmod 0644 "$tmp" || true
   fi
-  if [[ "$noclobber" == "1" ]]; then
-    if [[ -e "$dst" ]]; then
-      rm -f -- "$tmp"
-      die "Refusing to overwrite existing $dst (another job created this VMID meanwhile?)"
-    fi
-    mv -n -- "$tmp" "$dst" 2>/dev/null || true
-    if [[ -e "$tmp" ]]; then
-      rm -f -- "$tmp"
-      [[ -e "$dst" ]] && die "Refusing to overwrite $dst: it appeared while installing (another job owns VMID?)"
-      die "mv to $dst failed (pmxcfs full?)"
-    fi
-  else
-    mv -f -- "$tmp" "$dst" || die "mv to $dst failed (pmxcfs full?)"
-  fi
+  mv -f -- "$tmp" "$dst" || die "mv to $dst failed (pmxcfs full?)"
   [[ -f "$dst" ]] || die "Config file missing after write: $dst"
 }
 
@@ -242,16 +226,25 @@ def main() -> None:
     tokens_path = sys.argv[4]
     regen = sys.argv[5] == "1"
     with open(tokens_path, encoding="utf-8") as tf:
-        tokens = [ln.strip() for ln in tf if ln.strip()]
-    if not tokens:
+        lines = [ln.rstrip("\n") for ln in tf if ln.strip()]
+    if not lines:
         print("no disk tokens in file", tokens_path, file=sys.stderr)
         sys.exit(1)
     text = open(config_path, encoding="utf-8").read()
     config = parse_conf(text)
+    if all("\t" in ln for ln in lines):
+        # explicit "<backup token>\t<target volume leaf>" per disk key (--into
+        # --config backup: each backup disk lands in the target's dataset of
+        # the SAME key)
+        pairs = [ln.split("\t", 1) for ln in lines]
+        token_to_local = {a.strip(): b.strip() for a, b in pairs}
+        tokens = [a.strip() for a, _b in pairs]
+    else:
+        tokens = [ln.strip() for ln in lines]
+        token_to_local = {t: f"vm-{next_vmid}-disk-{i}" for i, t in enumerate(tokens)}
     first = tokens[0]
     m = re.match(r"vm-(\d+)-disk-\d+", first)
     remote_vmid = int(m.group(1)) if m else 100
-    token_to_local = {t: f"vm-{next_vmid}-disk-{i}" for i, t in enumerate(tokens)}
     out = rewrite(config, remote_vmid, next_vmid, name, token_to_local, regen)
     open(config_path, "w", encoding="utf-8").write(out)
 
@@ -263,51 +256,69 @@ PY
 
 usage() {
   cat <<'EOF'
-Restore a VM from a storage-box backup (folders written by
-proxmox_client.py::backup_vm_to_storagebox).
+Restore a storage-box backup (folders written by
+proxmox_client.py::backup_vm_to_storagebox) INTO an existing VM.
 
 Usage:
-  restore_vm_from_backup.sh --list [node]
-  restore_vm_from_backup.sh <backup_folder> [target_vmid] [node]
+  restore_vm_from_backup.sh --list
+  restore_vm_from_backup.sh <backup_folder> --into <vmid> --expect-server <serverId> --dry-run
+  restore_vm_from_backup.sh <backup_folder> --into <vmid> --expect-server <serverId> \
+      --expect-config-sha256 <sha256> [--config keep|backup] [--keep-old-disks <suffix>]
 
-  <backup_folder>  Folder name under $STORAGE_BOX_BACKUP_PATH (default /home/backups),
-                   e.g. 20260518_103000_node1_100_windows-es. An absolute path on the
-                   storage box is also accepted.
-  [target_vmid]    Optional. Picks the mode:
-                     omitted / equal to backed-up VMID -> IN-PLACE:
-                       overwrite that VM's datasets, restore the backed-up config
-                       (keeps VMID/MAC/UUIDs). VM must be STOPPED.
-                     different VMID, and it ALREADY EXISTS -> DATA-RESTORE:
-                       overwrite only that VM's disk DATA with the backup, keep its
-                       existing config & identity (MAC/UUIDs/hookscript/firewall).
-                       Disk layout must match the backup. VM must be STOPPED.
-                     different VMID, and it is FREE -> NEW VM:
-                       receive into fresh rpool/data/vm-<target>-disk-* datasets,
-                       regenerate vmgenid + smbios1 uuid.
-                       With KEEP_UUIDS=1 -> RELOCATE: same but keep the original
-                       MAC + vmgenid + smbios1 uuid (no reactivation).
-  [node]           Must match a name under /etc/pve/nodes/ (often `hostname -s`).
-                   If omitted, picks the first of hostname -s / hostname with qemu-server/.
+There is ONE way to write disks (03/12/2026, Codex r7): INTO an instance that
+already exists, with its servers doc and the VMID the allocator gave it. This
+script never chooses nor creates a VMID.
+  - Same VM (e.g. a failed reinstall, a recovery after an error): stop it and
+    restore into its own VMID.
+  - A NEW instance (re-opened order, a VM that was deleted): create it first by
+    the normal path (create_vm admin / the order flow), then restore into it.
+
+  <backup_folder>       folder under $STORAGE_BOX_BACKUP_PATH (default /home/backups),
+                        or an absolute path on the storage box.
+  --into <vmid>         target VM. Its config must exist on THIS node and it must be STOPPED.
+  --expect-server <id>  the servers doc that owns that VMID: exactly ONE doc with
+                        proxmoxId == vmid (int or text), that id, without
+                        deletionStatus, nodeId == this node.
+  --dry-run             all checks, print the disk mapping and the config sha256; touch nothing.
+  --expect-config-sha256 <sha>  the sha256 the dry run printed. Rechecked (with the
+                        servers doc and the stopped state) before EVERY zfs receive and
+                        before writing the config: if anything changed, abort.
+  --config keep         (default) keep the target's config: its identity (MAC,
+                        vmgenid, smbios uuid), specs, firewall. Only disk DATA changes.
+  --config backup       after the disks, write the BACKUP's config into the target
+                        (specs, CPU, machine, MAC, vmgenid, smbios uuid: the old
+                        KEEP_UUIDS relocate), each disk key pointing at the
+                        target's dataset of that key, and the target's `name`.
+                        The target's firewall file is kept.
+  --keep-old-disks <suffix>  keep the target's current zvols as
+                        <dataset>-<suffix> (neuravps:keep set) instead of overwriting them.
+  --node <name>         PVE node name (default: hostname -s / hostname).
+
+The backup's disk keys must be EXACTLY the target's (e.g. efidisk0, scsi0,
+tpmstate0); each stream goes to the target's dataset of the same key, which
+must be one of the target's own (<pool>/vm-<vmid>-disk-N).
 
 Environment:
   STORAGE_BOX_HOST, STORAGE_BOX_USER, STORAGE_BOX_PORT
   STORAGE_BOX_BACKUP_PATH  (default /home/backups)
-  ZFS_PARENT               (default rpool/data)
-  VM_NAME                  override guest name (default: keep backed-up name)
-  VMID_RESERVATION=N:TOKEN  nodes WITHOUT Firestore credentials (Kademar): the reservation
-                           of VMID N made beforehand from the workstation with
-                           `egress_dedicated_admin.py reserve-vmid N --holder ... --apply`
-                           (nodes with credentials reserve it themselves)
-  VMID_RESERVATION_TTL_S   lifetime of the reservation this run makes (default 86400)
-  ALLOW_UNCHECKED_VMID=N   EMERGENCY override: proceed WITHOUT reservation when the node
-                           cannot reserve VMID N (the allocator may race the restore)
-  ALLOW_SAME_INSTANCE_VMID=N  VMID N is bound to a dedicated-IP slot: proceed only if
-                           this restore re-creates THAT slot's server VM
-  KEEP_UUIDS=1             when restoring to a DIFFERENT VMID, keep the VM's
-                           identity (MAC, vmgenid, smbios1 uuid) instead of
-                           regenerating. Only run one of the original / restored
-                           VM at a time or they will conflict.
+  TARGET_CHECKED=<vmid>:<serverId>  ONLY on nodes without Firestore credentials
+                        (Kademar): the operator checked the servers doc from the
+                        workstation (runbook). The local checks still run every time.
+
+Removed on 03/12/2026 (they chose or re-created a VMID): the positional
+[target_vmid], NEW-VM, RELOCATE (KEEP_UUIDS=1), the implicit DATA-RESTORE and
+the IN-PLACE restore to a VMID whose VM is gone. See the runbook (NeuraVPS
+docs/PREREINSTALL_BACKUP_RESTORE_RUNBOOK.md, "Restoring a full backup").
 EOF
+}
+
+removed_usage() {
+  echo "ERROR: $*" >&2
+  echo "       Since 03/12/2026 this script only restores INTO an existing VM:" >&2
+  echo "         $0 <backup_folder> --into <vmid> --expect-server <serverId> --dry-run" >&2
+  echo "       New instance? Create it first (create_vm admin / order flow), then restore into it." >&2
+  echo "       Backup identity and specs (old KEEP_UUIDS=1): add --config backup. See --help." >&2
+  exit 1
 }
 
 [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && {
@@ -324,9 +335,56 @@ STORAGE_BOX_HOST="${STORAGE_BOX_HOST:-$DEFAULT_STORAGE_BOX_HOST}"
 STORAGE_BOX_USER="${STORAGE_BOX_USER:-$DEFAULT_STORAGE_BOX_USER}"
 STORAGE_BOX_PORT="${STORAGE_BOX_PORT:-$DEFAULT_STORAGE_BOX_PORT}"
 STORAGE_BOX_BACKUP_PATH="${STORAGE_BOX_BACKUP_PATH:-$DEFAULT_STORAGE_BOX_BACKUP_PATH}"
-ZFS_PARENT="${ZFS_PARENT:-rpool/data}"
 
 [[ -n "$STORAGE_BOX_HOST" && -n "$STORAGE_BOX_USER" ]] || die "STORAGE_BOX_HOST and STORAGE_BOX_USER are required"
+
+# --- arguments (parsed before anything touches the node) -------------------
+ARG_FOLDER=""
+INTO=""
+EXPECT_SERVER=""
+EXPECT_SHA=""
+DRY_RUN=0
+CONFIG_MODE="keep"
+KEEP_OLD=""
+ARG_NODE=""
+LIST=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --list) LIST=1; shift ;;
+    --into) INTO="${2:-}"; shift 2 || removed_usage "--into needs a VMID" ;;
+    --expect-server) EXPECT_SERVER="${2:-}"; shift 2 || removed_usage "--expect-server needs a serverId" ;;
+    --expect-config-sha256) EXPECT_SHA="${2:-}"; shift 2 || die "--expect-config-sha256 needs a value" ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --config) CONFIG_MODE="${2:-}"; shift 2 || die "--config needs keep|backup" ;;
+    --keep-old-disks) KEEP_OLD="${2:-}"; shift 2 || die "--keep-old-disks needs a suffix" ;;
+    --node) ARG_NODE="${2:-}"; shift 2 || die "--node needs a name" ;;
+    -*) die "Unknown option: $1 (see --help)" ;;
+    *)
+      if [[ -z "$ARG_FOLDER" ]]; then
+        ARG_FOLDER="$1"
+      else
+        removed_usage "positional target VMID / node ('$1') no longer exists (it picked NEW-VM/RELOCATE/IN-PLACE by itself)"
+      fi
+      shift ;;
+  esac
+done
+
+if [[ "$LIST" -eq 0 ]]; then
+  [[ -n "$ARG_FOLDER" ]] || { usage; die "Missing <backup_folder> (use --list to see available backups)"; }
+  [[ -z "${KEEP_UUIDS:-}" ]] || removed_usage "KEEP_UUIDS is gone (RELOCATE created a VMID); use --config backup on an existing VM"
+  [[ -z "${VM_NAME:-}" ]] || removed_usage "VM_NAME is gone: the target keeps its own name"
+  [[ -n "$INTO" ]] || removed_usage "--into <vmid> is required"
+  [[ "$INTO" =~ ^[0-9]+$ ]] || die "--into must be digits, got: ${INTO}"
+  VMID=$((10#$INTO))
+  [[ "$VMID" -ge 100 && "$VMID" -le 999999999 ]] || die "--into VMID out of range: ${VMID}"
+  [[ "$EXPECT_SERVER" =~ ^[A-Za-z0-9_-]{6,128}$ ]] || removed_usage "--expect-server <serverId> is required (the servers doc of VMID ${VMID})"
+  [[ "$CONFIG_MODE" == "keep" || "$CONFIG_MODE" == "backup" ]] || die "--config must be keep or backup"
+  [[ -z "$KEEP_OLD" || "$KEEP_OLD" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "--keep-old-disks suffix: letters, digits, . _ - only"
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    [[ "$EXPECT_SHA" =~ ^[0-9a-f]{64}$ ]] \
+      || die "Run with --dry-run first and pass the config sha256 it prints: --expect-config-sha256 <sha>"
+  fi
+fi
 
 need_cmd ssh
 need_cmd zstd
@@ -338,7 +396,7 @@ need_cmd mktemp
 need_cmd python3
 need_cmd sed
 need_cmd head
-need_cmd wc
+need_cmd sha256sum
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   die "Run as root on a Proxmox node"
@@ -355,168 +413,24 @@ SSH_BASE=(
 
 BACKUP_ROOT="${STORAGE_BOX_BACKUP_PATH%/}"
 
-# --list: show backup folders on the storage box and exit.
-if [[ "${1:-}" == "--list" ]]; then
+if [[ "$LIST" -eq 1 ]]; then
   echo "Backups under ${STORAGE_BOX_USER}@${STORAGE_BOX_HOST}:${BACKUP_ROOT}"
   "${SSH_BASE[@]}" "ls -1 '${BACKUP_ROOT}' 2>/dev/null" \
     || die "Could not list ${BACKUP_ROOT} on the storage box"
   exit 0
 fi
 
-ARG_FOLDER="${1:-}"
-ARG_TARGET_VMID="${2:-}"
-ARG_NODE="${3:-}"
-
-[[ -n "$ARG_FOLDER" ]] || {
-  usage
-  die "Missing <backup_folder> (use --list to see available backups)"
-}
-
-# Accept an absolute path or a bare folder name under the backup root.
-if [[ "$ARG_FOLDER" == /* ]]; then
-  REMOTE_BASE="${ARG_FOLDER%/}"
-else
-  REMOTE_BASE="${BACKUP_ROOT}/${ARG_FOLDER%/}"
-fi
-REMOTE_CONFIG="${REMOTE_BASE}/config.conf"
-
-NODE="$(resolve_pve_node_name "$ARG_NODE")"
-echo "Proxmox node directory: /etc/pve/nodes/${NODE}/ (pass [node] as 3rd arg if this is wrong)"
-
-echo "Fetching backup config: ${REMOTE_CONFIG}"
-CONFIG_TMP="$(mktemp)"
-TOKENS_TMP=""
-FW_TMP=""
-RESERVATION_TOKEN=""
-trap '_rc=$?; rm -f "$CONFIG_TMP" "${TOKENS_TMP:-}" "${FW_TMP:-}"; if [[ "$_rc" -ne 0 && -n "${RESERVATION_TOKEN:-}" ]]; then release_own_reservation; fi; exit "$_rc"' EXIT
-
-if ! "${SSH_BASE[@]}" "cat '$REMOTE_CONFIG'" >"$CONFIG_TMP"; then
-  die "Failed to fetch backup config (is '${ARG_FOLDER}' a valid backup folder? try --list)"
-fi
-[[ -s "$CONFIG_TMP" ]] || die "Empty backup config: ${REMOTE_CONFIG}"
-
-mapfile -t REMOTE_TOKENS < <(pve_sorted_disk_tokens "$CONFIG_TMP")
-[[ "${#REMOTE_TOKENS[@]}" -gt 0 ]] || die "No disk tokens in backup config (scsi|virtio|sata|ide|efidisk0|tpmstate0)"
-
-# Stream count on the box must match the number of disk tokens (no dedupe — matches the writer).
-REMOTE_LIST="$("${SSH_BASE[@]}" "ls -1 '${REMOTE_BASE}'/disk*.stream.zst 2>/dev/null" || true)"
-REMOTE_STREAM_COUNT="$(printf '%s\n' "$REMOTE_LIST" | grep -c '\.stream\.zst$' || true)"
-[[ "$REMOTE_STREAM_COUNT" =~ ^[0-9]+$ ]] || REMOTE_STREAM_COUNT=0
-[[ "$REMOTE_STREAM_COUNT" -gt 0 ]] || die "No disk*.stream.zst under ${REMOTE_BASE} on the storage box"
-if [[ "${#REMOTE_TOKENS[@]}" -ne "$REMOTE_STREAM_COUNT" ]]; then
-  die "Disk tokens in config (${#REMOTE_TOKENS[@]}) != stream files on storage (${REMOTE_STREAM_COUNT}). Backup is incomplete or mismatched."
-fi
-
-# VMID the backup was taken from (from the first disk volume token).
-ORIG_VMID="$(sed -nE 's/.*vm-([0-9]+)-disk-[0-9]+.*/\1/p' <<<"${REMOTE_TOKENS[0]}" | head -n1)"
-[[ -n "$ORIG_VMID" ]] || die "Could not determine original VMID from token '${REMOTE_TOKENS[0]}'"
-
-# Decide target VMID.
-if [[ -n "$ARG_TARGET_VMID" ]]; then
-  [[ "$ARG_TARGET_VMID" =~ ^[0-9]+$ ]] || die "<target_vmid> must be digits, got: ${ARG_TARGET_VMID}"
-  TARGET_VMID=$((10#$ARG_TARGET_VMID))
-else
-  TARGET_VMID=$((10#$ORIG_VMID))
-fi
-if [[ "$TARGET_VMID" -lt 100 || "$TARGET_VMID" -gt 999999999 ]]; then
-  die "target VMID must be between 100 and 999999999, got: ${TARGET_VMID}"
-fi
-
-# KEEP_UUIDS=1 keeps the VM's identity (MAC, vmgenid, smbios1 uuid) even when
-# restoring to a different VMID — a "relocate", not a clone. Only affects the
-# new-vm path (no effect for in-place or data-restore).
-KEEP_UUIDS="${KEEP_UUIDS:-0}"
-VM_NAME="${VM_NAME:-}"
-
-shopt -s nullglob
-EXISTING_CONFS=(/etc/pve/nodes/*/qemu-server/${TARGET_VMID}.conf)
-shopt -u nullglob
-
-# Mode:
-#   in-place     target == backup VMID            -> overwrite that VM, restore backup config
-#   data-restore target != backup VMID, EXISTS    -> overwrite that VM's disk DATA only,
-#                                                    keep its existing config & identity
-#   relocate     target != backup VMID, free, KEEP_UUIDS=1 -> new VM, keep backup identity
-#   new-vm       target != backup VMID, free      -> new VM, regenerated vmgenid/smbios uuid
-if [[ "$TARGET_VMID" -eq "$ORIG_VMID" ]]; then
-  MODE="in-place"
-  REGEN_UUIDS=0
-elif [[ "${#EXISTING_CONFS[@]}" -gt 0 ]]; then
-  MODE="data-restore"
-  REGEN_UUIDS=0
-elif [[ "$KEEP_UUIDS" == "1" ]]; then
-  MODE="relocate"
-  REGEN_UUIDS=0
-else
-  MODE="new-vm"
-  REGEN_UUIDS=1
-fi
-
-# Resolve the node + config path. data-restore uses the target VM's existing
-# node/config; the other modes write into the resolved local node.
-if [[ "$MODE" == "data-restore" ]]; then
-  CONF_PATH="${EXISTING_CONFS[0]}"
-  TARGET_NODE="$(sed -nE 's#^/etc/pve/nodes/([^/]+)/qemu-server/[0-9]+\.conf$#\1#p' <<<"$CONF_PATH")"
-  [[ -n "$TARGET_NODE" ]] || die "Could not parse node from existing config path: ${CONF_PATH}"
-else
-  TARGET_NODE="$NODE"
-  CONF_PATH="/etc/pve/nodes/${TARGET_NODE}/qemu-server/${TARGET_VMID}.conf"
-fi
-
-# Per-mode existence guard.
-if [[ "$MODE" == "new-vm" || "$MODE" == "relocate" ]]; then
-  [[ "${#EXISTING_CONFS[@]}" -eq 0 ]] \
-    || die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} already exists: ${EXISTING_CONFS[0]}"
-  if [[ "$MODE" == "relocate" ]]; then
-    shopt -s nullglob
-    ORIG_CONFS=(/etc/pve/nodes/*/qemu-server/${ORIG_VMID}.conf)
-    shopt -u nullglob
-    if [[ "${#ORIG_CONFS[@]}" -gt 0 ]]; then
-      echo "WARNING: KEEP_UUIDS relocate keeps the original MAC + vmgenid + smbios uuid," >&2
-      echo "         but VMID ${ORIG_VMID} still exists (${ORIG_CONFS[0]}). Running BOTH will" >&2
-      echo "         cause MAC/identity conflicts — only run one. Retire VMID ${ORIG_VMID} first." >&2
-    fi
-  fi
-fi
-
-# IP dedicada MT (Codex r4 #3, r5 #2, r6 #1): whenever this restore CREATES or
-# RE-CREATES an instance (no config for the target VMID: new-vm, relocate,
-# and in-place to the original VMID whose VM is gone), the VMID is RESERVED
-# (vmidReservations/<vmid>) in the same transaction that checks it against the
-# dedicated-IP ledger, with the same rule as egress_dedicated.vmids_held():
-#  - held by a retirement not yet acked by BOTH bases -> refused, always: a base
-#    may still map `10.64.<vmid> . tun-<node>` to an address being retired, and
-#    the restored VM would leave with it;
-#  - bound to an `assigned` slot -> refused unless the operator confirms it is
-#    the SAME instance (that slot's server doc, still with this proxmoxId)
-#    with ALLOW_SAME_INSTANCE_VMID=<vmid>;
-#  - reserved by another job -> refused;
-#  - cannot be read (no credentials, Firestore down, a slot without vmid that
-#    the preflight would block) -> refused unless the operator reserved it from
-#    the workstation (VMID_RESERVATION=<vmid>:<token>, egress_dedicated_admin.py
-#    reserve-vmid) or uses the emergency override ALLOW_UNCHECKED_VMID=<vmid>.
-# Restoring INTO an existing VM (in-place with its config, data-restore) does
-# not create an instance and is not checked.
-vmid_reservation() {
-  # $1 = reserve | verify | release, $2 = vmid, $3 = holder (reserve) or token,
-  # $4 = 1 to allow a VMID bound to an assigned slot (same instance), $5 = TTL s.
-  # reserve: ONE transaction reads the ledger and vmidReservations/<vmid> and
-  #   writes the reservation (functions/vmid_reservations.py, same rules).
-  #   exit 0 + token on stdout; 3 held by a retirement; 4 bound to an assigned
-  #   slot; 5 reserved by another holder; 2 cannot check (no credentials,
-  #   Firestore down, ledger unreadable).
-  # verify: 0 active reservation with that token, 6 not active / other token, 2 cannot check.
-  # release: 0 released (or nothing to release), 1 other token, 2 cannot check.
+# --- target guard ------------------------------------------------------------
+# servers doc check: exit 0 = exactly one doc for the VMID, the expected id,
+# alive, on this node; 7 = anything else (message on stderr); 2 = cannot check
+# (no credentials, Firestore down).
+server_doc_check() {
   python3 - "$@" <<'PY'
-import os, sys, uuid
-from datetime import datetime, timedelta, timezone
+import os, sys
 try:
     import firebase_admin
     from firebase_admin import credentials, firestore
-    action, vmid = sys.argv[1], int(sys.argv[2])
-    arg = sys.argv[3] if len(sys.argv) > 3 else ""
-    allow_bound = len(sys.argv) > 4 and sys.argv[4] == "1"
-    ttl = max(60, min(int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else 86400, 72 * 3600))
+    vmid, expected, node = int(sys.argv[1]), sys.argv[2], sys.argv[3]
     cred = os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")
     if not os.path.isfile(cred):
         print(f"no credentials at {cred}", file=sys.stderr)
@@ -525,80 +439,23 @@ try:
         firebase_admin.get_app()
     except ValueError:
         firebase_admin.initialize_app(credentials.Certificate(cred))
-    transactional = getattr(firestore, "transactional", None)
-    if transactional is None:
-        from google.cloud.firestore_v1 import transactional
     db = firestore.client()
-    now = datetime.now(timezone.utc)
-    ref = db.collection("vmidReservations").document(str(vmid))
-
-    def active(d):
-        exp = (d or {}).get("expiresAt")
-        if exp is None:
-            return True
-        if isinstance(exp, datetime) and exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
-        return not isinstance(exp, datetime) or exp > now
-
-    if action == "verify":
-        snap = ref.get()
-        d = (snap.to_dict() or {}) if snap.exists else None
-        sys.exit(0 if d is not None and active(d) and d.get("token") == arg else 6)
-
-    if action == "release":
-        @transactional
-        def rel(txn):
-            snap = ref.get(transaction=txn)
-            if not snap.exists:
-                return 0
-            if (snap.to_dict() or {}).get("token") != arg:
-                return 1
-            txn.delete(ref)
-            return 0
-        sys.exit(rel(db.transaction()))
-
-    @transactional
-    def body(txn):
-        snap = ref.get(transaction=txn)
-        cur = (snap.to_dict() or {}) if snap.exists else None
-        if cur is not None and active(cur) and cur.get("holder") != arg:
-            return 5, f"vmid {vmid} reserved by {cur.get('holder')!r} until {cur.get('expiresAt')}"
-        retiring, bound = set(), {}
-        for s in db.collection("egressDedicatedSlots").stream(transaction=txn):
-            d = s.to_dict() or {}
-            st = d.get("state")
-            rid, req = d.get("releaseId"), d.get("ackRequired")
-            acks = d.get("baseAck") if isinstance(d.get("baseAck"), dict) else {}
-            complete = (st == "releasing" and rid and isinstance(req, list) and req
-                        and all(isinstance(acks.get(k), dict) and acks[k].get("releaseId") == rid
-                                for k in req))
-            if st == "releasing" and complete:
-                continue
-            if st not in ("assigned", "releasing"):
-                return 2, f"slot {s.id}: unknown state {st!r}"
-            try:
-                v = int(d.get("vmid"))
-            except (TypeError, ValueError):
-                return 2, f"slot {s.id}: {st} without vmid (run the preflight)"
-            if st == "releasing":
-                retiring.add(v)
-            else:
-                bound[v] = f"slot {s.id}: servers/{d.get('serverId')} order {d.get('orderId')}"
-        if vmid in retiring:
-            return 3, f"vmid {vmid}: dedicated-IP retirement not acked by both bases"
-        if vmid in bound and not allow_bound:
-            return 4, bound[vmid]
-        renewed = cur is not None and active(cur) and cur.get("holder") == arg
-        token = cur["token"] if renewed and cur.get("token") else uuid.uuid4().hex
-        txn.set(ref, {"vmid": vmid, "holder": arg, "token": token, "note": "restore_vm_from_backup.sh",
-                      "nodeId": os.environ.get("RESERVATION_NODE") or None,
-                      "createdAt": cur.get("createdAt") if renewed else now,
-                      "expiresAt": now + timedelta(seconds=ttl), "renewedAt": now if renewed else None})
-        return 0, token
-
-    code, msg = body(db.transaction())
-    print(msg, file=sys.stdout if code == 0 else sys.stderr)
-    sys.exit(code)
+    seen = {}
+    for value in (vmid, str(vmid)):
+        for snap in db.collection("servers").where("proxmoxId", "==", value).stream():
+            seen[snap.id] = snap.to_dict() or {}
+    if list(seen) != [expected]:
+        print(f"servers docs with proxmoxId {vmid}: {sorted(seen) or 'none'} (expected only {expected})",
+              file=sys.stderr)
+        sys.exit(7)
+    d = seen[expected]
+    if d.get("deletionStatus"):
+        print(f"servers/{expected} has deletionStatus={d.get('deletionStatus')!r}", file=sys.stderr)
+        sys.exit(7)
+    if d.get("nodeId") != node:
+        print(f"servers/{expected} is on node {d.get('nodeId')!r}, not {node!r}", file=sys.stderr)
+        sys.exit(7)
+    sys.exit(0)
 except SystemExit:
     raise
 except Exception as e:  # noqa: BLE001
@@ -607,154 +464,133 @@ except Exception as e:  # noqa: BLE001
 PY
 }
 
-release_own_reservation() {
-  if vmid_reservation release "$TARGET_VMID" "$RESERVATION_TOKEN" >/dev/null 2>&1; then
-    echo "VMID ${TARGET_VMID}: reservation released (restore did not finish)." >&2
-  else
-    echo "WARNING: could not release the reservation of VMID ${TARGET_VMID}; from the workstation:" >&2
-    echo "  functions/venv/bin/python scripts/egress_dedicated_admin.py release-vmid ${TARGET_VMID} --token ${RESERVATION_TOKEN} --apply" >&2
-  fi
-}
+CONF_PATH=""
+CONF_SHA=""
 
-# VMID reservation (Codex r6 #1): the ledger check alone did not RESERVE the
-# number while the disks were being received, so the allocator could hand it
-# to a new VM meanwhile. Every restore that creates or re-creates an instance
-# now holds vmidReservations/<vmid> (written in the SAME transaction that reads
-# the ledger) from here until a servers doc registers the VMID or it expires
-# (24 h; VMID_RESERVATION_TTL_S); it is released if this run fails.
-# Nodes without Firestore credentials (Kademar) need the reservation made
-# beforehand from the workstation and passed as VMID_RESERVATION=<vmid>:<token>.
-if [[ "${#EXISTING_CONFS[@]}" -eq 0 && "$MODE" != "data-restore" ]]; then
-  RES_HOLDER="restore:${NODE}:${ARG_FOLDER##*/}"
-  if [[ -n "${VMID_RESERVATION:-}" ]]; then
-    [[ "$VMID_RESERVATION" =~ ^([0-9]+):([0-9a-f]{32})$ ]] \
-      || die "VMID_RESERVATION must be <vmid>:<token> as printed by egress_dedicated_admin.py reserve-vmid"
-    [[ "${BASH_REMATCH[1]}" == "$TARGET_VMID" ]] \
-      || die "VMID_RESERVATION is for VMID ${BASH_REMATCH[1]}, not ${TARGET_VMID}"
-    VERIFY_RC=0
-    vmid_reservation verify "$TARGET_VMID" "${BASH_REMATCH[2]}" || VERIFY_RC=$?
-    if [[ "$VERIFY_RC" -eq 6 ]]; then
-      die "VMID_RESERVATION for ${TARGET_VMID} is not active (expired, released or another token): reserve it again with egress_dedicated_admin.py reserve-vmid"
-    elif [[ "$VERIFY_RC" -ne 0 ]]; then
-      echo "NOTE: this node cannot read Firestore (e.g. Kademar): trusting VMID_RESERVATION," >&2
-      echo "      made with egress_dedicated_admin.py reserve-vmid (it checked the ledger)." >&2
-    fi
-    echo "VMID ${TARGET_VMID}: using the operator's reservation."
-  else
-    HELD_RC=0
-    ALLOW_BOUND=0
-    [[ "${ALLOW_SAME_INSTANCE_VMID:-}" == "$TARGET_VMID" ]] && ALLOW_BOUND=1
-    RES_OUT="$(RESERVATION_NODE="$NODE" vmid_reservation reserve "$TARGET_VMID" "$RES_HOLDER" "$ALLOW_BOUND" \
-               "${VMID_RESERVATION_TTL_S:-86400}")" || HELD_RC=$?
-    if [[ "$HELD_RC" -eq 0 ]]; then
-      RESERVATION_TOKEN="$RES_OUT"
-      echo "VMID ${TARGET_VMID} reserved for this restore (vmidReservations/${TARGET_VMID}, holder ${RES_HOLDER})."
-      if [[ "$ALLOW_BOUND" -eq 1 ]]; then
-        echo "WARNING: VMID ${TARGET_VMID} may be bound to a dedicated-IP slot; proceeding because" >&2
-        echo "         ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID} (operator: it is that slot's server)." >&2
-      fi
-    elif [[ "$HELD_RC" -eq 3 ]]; then
-      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is HELD by a dedicated-IP retirement not yet acked by both bases (egressDedicatedSlots). Choose another VMID (see: egress_dedicated_admin.py status)."
-    elif [[ "$HELD_RC" -eq 4 ]]; then
-      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is bound to a dedicated-IP slot (see above). Only if this restore re-creates THAT server's VM, re-run with ALLOW_SAME_INSTANCE_VMID=${TARGET_VMID}; otherwise choose another VMID."
-    elif [[ "$HELD_RC" -eq 5 ]]; then
-      die "Refusing ${MODE^^} restore: VMID ${TARGET_VMID} is RESERVED by another job (see above). Choose another VMID, or release it if that job is gone: egress_dedicated_admin.py release-vmid ${TARGET_VMID} --force --apply"
-    elif [[ "${ALLOW_UNCHECKED_VMID:-}" == "$TARGET_VMID" ]]; then
-      echo "WARNING: could NOT reserve VMID ${TARGET_VMID} nor check it against the dedicated-IP ledger;" >&2
-      echo "         proceeding WITHOUT a reservation because ALLOW_UNCHECKED_VMID=${TARGET_VMID}" >&2
-      echo "         (documented emergency override: the allocator may race this restore)." >&2
-    else
-      die "Could not reserve VMID ${TARGET_VMID} (no Firestore credentials on this node, e.g. Kademar, or Firestore down). From the workstation: functions/venv/bin/python scripts/egress_dedicated_admin.py reserve-vmid ${TARGET_VMID} --holder '${RES_HOLDER}' --node ${NODE} --apply ; then re-run with VMID_RESERVATION=${TARGET_VMID}:<token>. Emergency override WITHOUT reservation: ALLOW_UNCHECKED_VMID=${TARGET_VMID}"
-    fi
-  fi
-fi
-
-# Modes that overwrite an existing VM's zvols require it to be STOPPED.
-if [[ "$MODE" == "in-place" || "$MODE" == "data-restore" ]]; then
-  if command -v qm >/dev/null 2>&1; then
-    QM_STATUS="$(qm status "$TARGET_VMID" 2>/dev/null || true)"
-    if grep -qi 'status: running' <<<"$QM_STATUS"; then
-      die "VM ${TARGET_VMID} is RUNNING. Stop it first (qm stop ${TARGET_VMID}) — restore overwrites its disks."
-    fi
-  fi
-  if [[ -f "/run/qemu-server/${TARGET_VMID}.pid" ]]; then
-    die "VM ${TARGET_VMID} appears to be running (/run/qemu-server/${TARGET_VMID}.pid). Stop it first."
-  fi
-fi
-
-n="${#REMOTE_TOKENS[@]}"
-
-# Resolve the n local datasets that stream i (disk{i}.stream.zst) is received into.
-LOCAL_DATASETS=()
-if [[ "$MODE" == "data-restore" ]]; then
-  # Keep the target VM's config; only overwrite its disk DATA. Map streams to the
-  # target's *current* datasets by the same sorted-disk-key order the backup used,
-  # and require the disk-key layout to line up so each stream lands in its role.
-  mapfile -t LOCAL_KEYS < <(pve_sorted_disk_keys "$CONF_PATH")
-  mapfile -t LOCAL_TOKENS < <(pve_sorted_disk_tokens "$CONF_PATH")
-  mapfile -t BACKUP_KEYS < <(pve_sorted_disk_keys "$CONFIG_TMP")
-  if [[ "${#LOCAL_TOKENS[@]}" -ne "$n" ]]; then
-    die "data-restore: target VM ${TARGET_VMID} has ${#LOCAL_TOKENS[@]} disk(s) but backup has ${n}. Disk layout differs — refusing (use new-vm/relocate to restore as a separate VM)."
-  fi
-  for ((i = 0; i < n; i++)); do
-    if [[ "${LOCAL_KEYS[i]}" != "${BACKUP_KEYS[i]}" ]]; then
-      die "data-restore: disk-key mismatch at position ${i} (target '${LOCAL_KEYS[i]}' vs backup '${BACKUP_KEYS[i]}'). Layouts differ — refusing."
-    fi
-  done
-  ZFS_LIST="$(zfs list -H -o name 2>/dev/null || true)"
-  [[ -n "$ZFS_LIST" ]] || die "data-restore: 'zfs list' returned nothing"
-  for ((i = 0; i < n; i++)); do
-    ds="$(map_token_to_dataset "${LOCAL_TOKENS[i]}" "$ZFS_LIST")" \
-      || die "data-restore: cannot map disk '${LOCAL_KEYS[i]}' volume '${LOCAL_TOKENS[i]}' to a ZFS dataset"
-    LOCAL_DATASETS+=("$ds")
-  done
-else
-  for ((i = 0; i < n; i++)); do
-    LOCAL_DATASETS+=("${ZFS_PARENT}/vm-${TARGET_VMID}-disk-${i}")
-  done
-fi
-
-echo "Mode: ${MODE} | backup VMID=${ORIG_VMID} -> target VMID=${TARGET_VMID} | node=${TARGET_NODE} | ${n} disk stream(s)"
-case "$MODE" in
-  in-place)
-    echo "IN-PLACE restore will OVERWRITE ${ZFS_PARENT}/vm-${TARGET_VMID}-disk-0..$((n - 1)) and replace ${CONF_PATH}"
-    ;;
-  data-restore)
-    echo "DATA-RESTORE will OVERWRITE the disk DATA of VM ${TARGET_VMID} (keeping its config/MAC/UUIDs):"
-    for ((i = 0; i < n; i++)); do
-      echo "  ${BACKUP_KEYS[i]} <- backup disk${i}  ->  ${LOCAL_DATASETS[i]}"
-    done
-    echo "  (config ${CONF_PATH} is NOT modified; backup's firewall is ignored)"
-    ;;
-esac
-
-# Stream each disk: ssh storagebox "dd if=... bs=4M" | zstd -d --long=31 | zfs receive -F <local_ds>
-CREATES_INSTANCE=0
-[[ "${#EXISTING_CONFS[@]}" -eq 0 && "$MODE" != "data-restore" ]] && CREATES_INSTANCE=1
-
-# A restore that creates the instance never writes over a VM that appeared
-# meanwhile (reservation bypassed, or another job): its config would be there.
-assert_vmid_still_free() {
-  [[ "$CREATES_INSTANCE" -eq 1 ]] || return 0
-  local confs
+# Every check that binds this run to the instance the operator named. Runs
+# before the first change, before EVERY zfs receive / rename and before the
+# config is written. Never switches mode: anything unexpected aborts.
+assert_target() {
+  local where="$1" confs other rc=0
   shopt -s nullglob
-  confs=(/etc/pve/nodes/*/qemu-server/${TARGET_VMID}.conf)
+  confs=(/etc/pve/nodes/*/qemu-server/${VMID}.conf)
   shopt -u nullglob
-  [[ "${#confs[@]}" -eq 0 ]]     || die "VMID ${TARGET_VMID} now has a config (${confs[0]}): another job created it; refusing to touch its disks"
+  [[ -f "$CONF_PATH" ]] || die "[${where}] VM ${VMID} has no config on this node (${CONF_PATH}); refusing"
+  for other in "${confs[@]}"; do
+    [[ "$other" == "$CONF_PATH" ]] || die "[${where}] VMID ${VMID} also has a config on another node: ${other}"
+  done
+  local now_sha
+  now_sha="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"
+  if [[ -n "$CONF_SHA" && "$now_sha" != "$CONF_SHA" ]]; then
+    die "[${where}] config of VM ${VMID} changed (sha256 ${now_sha}, expected ${CONF_SHA}); refusing"
+  fi
+  if command -v qm >/dev/null 2>&1; then
+    grep -q '^status: stopped' <<<"$(qm status "$VMID" 2>/dev/null || true)" \
+      || die "[${where}] VM ${VMID} is not STOPPED (qm status). Stop it first; this writes its disks."
+  fi
+  [[ ! -e "/run/qemu-server/${VMID}.pid" ]] || die "[${where}] VM ${VMID} appears to be running (/run/qemu-server/${VMID}.pid)"
+  server_doc_check "$VMID" "$EXPECT_SERVER" "$NODE" || rc=$?
+  if [[ "$rc" -eq 7 ]]; then
+    die "[${where}] servers doc of VMID ${VMID} is not ${EXPECT_SERVER} (see above); refusing"
+  elif [[ "$rc" -ne 0 ]]; then
+    [[ "${TARGET_CHECKED:-}" == "${VMID}:${EXPECT_SERVER}" ]] \
+      || die "[${where}] cannot read Firestore from this node (Kademar?). Check servers from the workstation (runbook) and re-run with TARGET_CHECKED=${VMID}:${EXPECT_SERVER}"
+    echo "[${where}] NOTE: Firestore not readable here; servers doc checked by the operator (TARGET_CHECKED)." >&2
+  fi
 }
 
+# --- backup ------------------------------------------------------------------
+if [[ "$ARG_FOLDER" == /* ]]; then
+  REMOTE_BASE="${ARG_FOLDER%/}"
+else
+  REMOTE_BASE="${BACKUP_ROOT}/${ARG_FOLDER%/}"
+fi
+REMOTE_CONFIG="${REMOTE_BASE}/config.conf"
+
+NODE="$(resolve_pve_node_name "$ARG_NODE")"
+CONF_PATH="/etc/pve/nodes/${NODE}/qemu-server/${VMID}.conf"
+echo "Proxmox node: ${NODE} | target VM ${VMID} (${CONF_PATH}) | servers/${EXPECT_SERVER}"
+
+CONFIG_TMP="$(mktemp)"
+TOKENS_TMP=""
+trap 'rm -f "$CONFIG_TMP" "${TOKENS_TMP:-}"' EXIT
+
+# Checks BEFORE fetching anything: no valid target -> nothing happens.
+assert_target "start"
+CUR_SHA="$(sha256sum "$CONF_PATH" | cut -d' ' -f1)"
+if [[ "$DRY_RUN" -eq 0 && "$CUR_SHA" != "$EXPECT_SHA" ]]; then
+  die "config of VM ${VMID} is not the one you checked (sha256 ${CUR_SHA}, expected ${EXPECT_SHA}). Re-run --dry-run."
+fi
+CONF_SHA="$CUR_SHA"
+
+echo "Fetching backup config: ${REMOTE_CONFIG}"
+"${SSH_BASE[@]}" "cat '$REMOTE_CONFIG'" >"$CONFIG_TMP" \
+  || die "Failed to fetch backup config (is '${ARG_FOLDER}' a valid backup folder? try --list)"
+[[ -s "$CONFIG_TMP" ]] || die "Empty backup config: ${REMOTE_CONFIG}"
+
+mapfile -t BACKUP_TOKENS < <(pve_sorted_disk_tokens "$CONFIG_TMP")
+mapfile -t BACKUP_KEYS < <(pve_sorted_disk_keys "$CONFIG_TMP")
+n="${#BACKUP_TOKENS[@]}"
+[[ "$n" -gt 0 ]] || die "No disk tokens in backup config (scsi|virtio|sata|ide|efidisk0|tpmstate0)"
+
+REMOTE_LIST="$("${SSH_BASE[@]}" "ls -1 '${REMOTE_BASE}'/disk*.stream.zst 2>/dev/null" || true)"
+REMOTE_STREAM_COUNT="$(printf '%s\n' "$REMOTE_LIST" | grep -c '\.stream\.zst$' || true)"
+[[ "$REMOTE_STREAM_COUNT" =~ ^[0-9]+$ ]] || REMOTE_STREAM_COUNT=0
+[[ "$REMOTE_STREAM_COUNT" -eq "$n" ]] \
+  || die "Disk tokens in backup config (${n}) != stream files on storage (${REMOTE_STREAM_COUNT}). Backup incomplete or mismatched."
+
+ORIG_VMID="$(sed -nE 's/.*vm-([0-9]+)-disk-[0-9]+.*/\1/p' <<<"${BACKUP_TOKENS[0]}" | head -n1)"
+
+# --- mapping: backup disk key -> the target's dataset of the same key ---------
+mapfile -t TARGET_KEYS < <(pve_sorted_disk_keys "$CONF_PATH")
+mapfile -t TARGET_TOKENS < <(pve_sorted_disk_tokens "$CONF_PATH")
+[[ "${TARGET_KEYS[*]}" == "${BACKUP_KEYS[*]}" ]] \
+  || die "Disk keys differ: backup [${BACKUP_KEYS[*]}] vs VM ${VMID} [${TARGET_KEYS[*]}]. Refusing (see the runbook for partial restores)."
+ZFS_LIST="$(zfs list -H -o name 2>/dev/null || true)"
+[[ -n "$ZFS_LIST" ]] || die "'zfs list' returned nothing"
+LOCAL_DATASETS=()
+declare -A SEEN_DS=()
+for ((i = 0; i < n; i++)); do
+  ds="$(map_token_to_dataset "${TARGET_TOKENS[i]}" "$ZFS_LIST")" \
+    || die "cannot map ${TARGET_KEYS[i]} volume '${TARGET_TOKENS[i]}' of VM ${VMID} to a ZFS dataset"
+  [[ "${ds##*/}" =~ ^vm-${VMID}-disk-[0-9]+$ ]] \
+    || die "${TARGET_KEYS[i]} of VM ${VMID} is '${ds}', not one of its own datasets (vm-${VMID}-disk-N); refusing"
+  [[ -z "${SEEN_DS[$ds]:-}" ]] || die "two disk keys of VM ${VMID} point at ${ds}; refusing"
+  SEEN_DS[$ds]=1
+  if [[ -n "$KEEP_OLD" ]] && grep -qxF "${ds}-${KEEP_OLD}" <<<"$ZFS_LIST"; then
+    die "${ds}-${KEEP_OLD} already exists (--keep-old-disks): choose another suffix"
+  fi
+  LOCAL_DATASETS+=("$ds")
+done
+
+echo "Backup VM ${ORIG_VMID:-?} -> VM ${VMID} | ${n} disk(s) | config: ${CONFIG_MODE}${KEEP_OLD:+ | old disks kept as *-${KEEP_OLD}}"
+for ((i = 0; i < n; i++)); do
+  echo "  ${BACKUP_KEYS[i]}: backup disk${i} (${BACKUP_TOKENS[i]}) -> ${LOCAL_DATASETS[i]}"
+done
+echo "config sha256: ${CONF_SHA}"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "DRY RUN: nothing touched. To restore, re-run with: --expect-config-sha256 ${CONF_SHA}"
+  exit 0
+fi
+
+# --- disks -------------------------------------------------------------------
 for ((i = 0; i < n; i++)); do
   local_ds="${LOCAL_DATASETS[i]}"
   remote_file="${REMOTE_BASE}/disk${i}.stream.zst"
-  assert_vmid_still_free
+  assert_target "disk${i}"
   echo "[${i}/$((n - 1))] ${remote_file} -> ${local_ds}"
-
-  # Destroy snapshots on the target so zfs receive -F can replace the dataset.
-  while IFS= read -r snap; do
-    snap="${snap//[$'\r']}"
-    [[ -z "$snap" || "$snap" != *"@"* ]] && continue
-    zfs destroy "$snap" || true
-  done < <(zfs list -H -o name -t snapshot -S creation -r "$local_ds" 2>/dev/null || true)
+  if [[ -n "$KEEP_OLD" ]]; then
+    zfs rename "$local_ds" "${local_ds}-${KEEP_OLD}" || die "zfs rename ${local_ds} failed"
+    zfs set "neuravps:keep=restore_vm_from_backup ${ARG_FOLDER##*/} $(date -u +%FT%TZ)" "${local_ds}-${KEEP_OLD}" || true
+    echo "  previous disk kept as ${local_ds}-${KEEP_OLD}"
+  else
+    # Destroy snapshots on the target so zfs receive -F can replace the dataset.
+    while IFS= read -r snap; do
+      snap="${snap//[$'\r']}"
+      [[ -z "$snap" || "$snap" != *"@"* ]] && continue
+      zfs destroy "$snap" || true
+    done < <(zfs list -H -o name -t snapshot -S creation -r "$local_ds" 2>/dev/null || true)
+  fi
 
   "${SSH_BASE[@]}" "dd if='${remote_file}' bs=4M" \
     | zstd -d --long=31 \
@@ -773,49 +609,24 @@ for ((i = 0; i < n; i++)); do
   done < <(zfs list -H -o name -t snapshot -S creation -r "$local_ds" 2>/dev/null || true)
 done
 
-if [[ "$MODE" == "data-restore" ]]; then
-  echo "Disk data restored into VM ${TARGET_VMID}. Config left untouched: ${CONF_PATH}"
-  echo "NOTE: zvol sizes now match the backup (VMID ${ORIG_VMID}); the target's config"
-  echo "      disk 'size=' is only metadata. Resize later with 'qm disk resize' if needed."
-  echo "Restore finished (${MODE}). VMID=${TARGET_VMID}"
-  echo "VM left STOPPED. Start it when ready: qm start ${TARGET_VMID}"
-  exit 0
-fi
-
-# Rewrite + install VM config from the backup.
-TOKENS_TMP="$(mktemp)"
-printf '%s\n' "${REMOTE_TOKENS[@]}" >"$TOKENS_TMP"
-if ! rewrite_backup_vm_config "$CONFIG_TMP" "$TARGET_VMID" "$VM_NAME" "$TOKENS_TMP" "$REGEN_UUIDS"; then
-  die "rewrite_backup_vm_config (python3) failed — VM config not updated"
-fi
-rm -f "$TOKENS_TMP"
-TOKENS_TMP=""
-[[ -s "$CONFIG_TMP" ]] || die "Rewrite left empty config at $CONFIG_TMP"
-
-assert_vmid_still_free
-install_pve_cfg_file "$CONFIG_TMP" "$CONF_PATH" "$CREATES_INSTANCE"
-echo "Wrote VM config: ${CONF_PATH}"
-
-# Optional firewall (rewrite original VMID -> target VMID in the text).
-REMOTE_FW="${REMOTE_BASE}/firewall.fw"
-FW_TMP="$(mktemp)"
-if "${SSH_BASE[@]}" "cat '$REMOTE_FW'" >"$FW_TMP" 2>/dev/null && [[ -s "$FW_TMP" ]]; then
-  if [[ "$ORIG_VMID" != "$TARGET_VMID" ]]; then
-    # \b: a blind numeric replace mangles values that merely CONTAIN the vmid
-    # (vmid=100 turns "dport 3100" into "dport 3<target>") and IPv6 suffixes.
-    sed -i -E "s/\b${ORIG_VMID}\b/${TARGET_VMID}/g" "$FW_TMP"
-  fi
-  mkdir -p /etc/pve/firewall
-  install_pve_cfg_file "$FW_TMP" "/etc/pve/firewall/${TARGET_VMID}.fw"
-  echo "Wrote firewall: /etc/pve/firewall/${TARGET_VMID}.fw"
+if [[ "$CONFIG_MODE" == "keep" ]]; then
+  echo "Disk data restored into VM ${VMID}. Config left untouched: ${CONF_PATH}"
+  echo "NOTE: zvol sizes now match the backup; the config's disk 'size=' is only metadata."
+  echo "      Grow later with 'qm disk resize' if needed."
 else
-  echo "No firewall file (optional): ${REMOTE_FW}"
+  TOKENS_TMP="$(mktemp)"
+  for ((i = 0; i < n; i++)); do
+    printf '%s\t%s\n' "${BACKUP_TOKENS[i]}" "${LOCAL_DATASETS[i]##*/}" >>"$TOKENS_TMP"
+  done
+  TARGET_NAME="$(sed -nE 's/^name:[[:space:]]*//p' "$CONF_PATH" | head -n1)"
+  rewrite_backup_vm_config "$CONFIG_TMP" "$VMID" "$TARGET_NAME" "$TOKENS_TMP" 0 \
+    || die "rewrite_backup_vm_config (python3) failed — config NOT written (disks are restored)"
+  [[ -s "$CONFIG_TMP" ]] || die "Rewrite left an empty config — config NOT written (disks are restored)"
+  assert_target "config"
+  cp -p "$CONF_PATH" "/root/restore-${VMID}-$(date -u +%Y%m%dT%H%M%SZ).conf.before" || true
+  install_pve_cfg_file "$CONFIG_TMP" "$CONF_PATH"
+  echo "Wrote the backup's config into VM ${VMID} (identity and specs of the backup, name kept): ${CONF_PATH}"
 fi
 
-echo "Restore finished (${MODE}). VMID=${TARGET_VMID} config=${CONF_PATH}"
-echo "VM left STOPPED. Start it when ready: qm start ${TARGET_VMID}"
-if [[ -n "$RESERVATION_TOKEN" || -n "${VMID_RESERVATION:-}" ]]; then
-  echo "VMID ${TARGET_VMID} stays RESERVED until a servers doc registers it (then the 15-min sweep drops"
-  echo "the reservation) or it expires. If it will NOT be registered: egress_dedicated_admin.py"
-  echo "release-vmid ${TARGET_VMID} --token ${RESERVATION_TOKEN:-${VMID_RESERVATION#*:}} --apply"
-fi
+echo "Restore finished (into). VMID=${VMID} server=${EXPECT_SERVER} config=${CONFIG_MODE}"
+echo "VM left STOPPED. Start it when ready: qm start ${VMID}"

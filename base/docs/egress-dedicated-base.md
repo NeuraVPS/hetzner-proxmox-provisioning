@@ -147,19 +147,18 @@ Aquí solo va lo que toca a una base.
   con éxito y, p. ej., un cierre de RDP pedido por el cliente se daba por aplicado.
 - **Freno sin Firestore.** `EGRESS_DEDICATED_FORCE_OFF=1` en `/etc/default/base-nat` y luego
   `sync-base-nat.py sync egress`.
-- **Restauraciones a mano** (`scripts/restore_vm_from_backup.sh`): siempre que la
-  restauración CREE o RECREE una instancia (no hay config del VMID destino: `new-vm`,
-  `relocate` e `in-place` al VMID original con la VM desaparecida; Codex r4 #3 y r5 #2),
-  antes de recibir nada lee el ledger con `/etc/firebase-credentials.json` del nodo:
-  - vmid retenido por una retirada sin los dos acks → se niega siempre;
-  - vmid ligado a una ranura `assigned` → se niega salvo `ALLOW_SAME_INSTANCE_VMID=<vmid>`
-    (el operador confirma que recrea la VM de ESE servidor; el mensaje dice cuál);
-  - no puede leerlo (sin credenciales, Firestore caído, ranura sin vmid) → exige
-    `ALLOW_UNCHECKED_VMID=<vmid>` tras `egress_dedicated_admin.py vmid-check <vmid>`, que
-    solo dice «free» (código 0) si además el preflight no tiene problemas (si los tiene, 2:
-    «no se puede afirmar»).
-  Restaurar DENTRO de una VM existente (`in-place` con su config, `data-restore`) no crea
-  instancia y no se comprueba.
+- **Restauraciones a mano** (`scripts/restore_vm_from_backup.sh`, desde el 03/12, Codex r7):
+  el restaurador **nunca elige ni crea un VMID**, así que no puede chocar con el asignador ni
+  con el ledger. Solo escribe discos DENTRO de una VM que ya existe en ese nodo, parada, cuyo
+  doc de `servers` es exactamente el que se nombra:
+  `--into <vmid> --expect-server <serverId>`, primero con `--dry-run` y después con
+  `--expect-config-sha256 <sha>`.
+  - Antes de cada `zfs receive` y antes de escribir la config vuelve a comprobar el doc, la
+    config y que la VM está parada; si algo cambió, aborta.
+  - Una instancia nueva se crea antes por el alta normal (`create_vm`), que respeta
+    `vmids_held` dentro de su transacción.
+  - Procedimiento: `docs/PREREINSTALL_BACKUP_RESTORE_RUNBOOK.md` de NeuraVPS, «Restoring a
+    full backup». Tests: `tests/test_restore_into.py`.
 
 ## Coste de un sync (medido el 02/12, #14)
 
