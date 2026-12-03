@@ -369,11 +369,16 @@ script never chooses nor creates a VMID.
                         The old disks are ALWAYS kept (Codex r12): each one is renamed
                         aside and its stream goes into a NEW dataset (zfs receive
                         without -F, which never overwrites nor destroys anything).
-                        The dry run checks that every pool holds the restored disks in
-                        full (max(backup size=, volsize) + 3 % per disk); not enough ->
-                        refused with the numbers, no sha: free space or escalate. Nor
-                        may it leave the pool above 85 % (node_health's critical line:
-                        the node's other VMs share it).
+                        The dry run checks that every pool holds the disks still to write
+                        in full (per disk the largest of the backup's size=, the stream's
+                        size on the storage box and the replaced disk's volsize, + 3 %,
+                        rounded up); not enough -> refused with the numbers, no sha:
+                        free space or escalate. Nor may it leave the pool above 85 %
+                        (node_health's critical line: the node's other VMs share it).
+                        Checked again by --continue-locked. While a receive writes, a
+                        guard stops it if its pool passes 85 % (the estimate of a
+                        *_reinstall copy can be low: its stream is compressed and its
+                        config's size= is the new template's); the run stops locked.
   --node <name>         PVE node name (default: hostname -s / hostname).
 
 Without --disks the backup's disk keys must be EXACTLY the target's (e.g.
@@ -387,10 +392,11 @@ The restore NEVER destroys anything (no snapshot, no disk): a name does not
 prove who made it. Right after each receive the disk must carry exactly the
 snapshot the stream brings (@backup, or @prereinstall for *_reinstall copies);
 its guid is recorded in the state, and only then is the disk `verified`
-(received != verified). At the end the NOTE lists each received snapshot and
-each kept old disk WITH the guid this run recorded: remove one later ONLY if
-`zfs get -Hp -o value guid <name>` still prints exactly that guid; otherwise
-keep it. A verified disk whose snapshot guid changed later is UNSAFE. Any other snapshot (another name,
+(received != verified); a verified disk whose snapshot guid changed later is
+UNSAFE. At the end the NOTE lists what is left on the node (received snapshots,
+previous disks; names and sizes) and says that NOTHING is deleted without
+escalating: their cleanup is a separate operator task, with no recipe here (the
+producer itself rotates @backup). Any other snapshot (another name,
 one appearing mid-run, one on a disk whose receive was cut) stops the run with
 the VM locked: escalate.
 A target volume that any other guest config of the cluster references (every
@@ -421,7 +427,9 @@ A VM that is already locked is refused, except by --continue-locked.
 Interrupted runs: from the lock on, the run keeps its state in
 $RESTORE_STATE_DIR/<vmid>.state (default /var/lib/neuravps-restore): per disk
 pending / renamed (copy at <dataset>-<suffix>, dataset absent) / receiving /
-received / verified (with the received snapshot's guid and the old disk's), and the config phase (--config backup: pending / installing /
+received / verified, the journal phase (locking: written BEFORE `qm set --lock`,
+so there is never a lock without its journal / writing / done-awaiting-start),
+and the config phase (--config backup: pending / installing /
 installed, the previous config saved as <vmid>.conf.before). If it stops after
 writing a disk it prints that table and: (a) finish with --continue-locked,
 still locked (a cut after installing the config, e.g. a failed unlock, only
@@ -430,11 +438,17 @@ trusted); (b) ONLY if a FRESH full check (owner, plan, mapping, references,
 snapshots) passes when the run stops and the config phase has not started,
 the commands back to the old disks, RENAMES ONLY, nothing destroyed (zfs
 rename <dataset> <dataset>-restore-aborted-<suffix>; zfs rename
-<dataset>-<suffix> <dataset>; rm the state; qm unlock LAST). The parked
-*-restore-aborted-* datasets are cleaned up later, by guid (runbook D). A
+<dataset>-<suffix> <dataset>; qm unlock; rm the state LAST). The parked
+*-restore-aborted-* datasets stay (cleanup = a separate task, escalated). A
 dataset that exists at the name of a disk whose receive was cut is UNSAFE: the
 operator inspects it and renames it aside by hand. A dry run on a VM in that
 state prints the same diagnosis.
+A finished run leaves its journal as `done-awaiting-start` until the VM is
+started: `qm start <vmid> && rm -f <state>`. node_health reads the journals:
+one whose run lock is not held (the run died) is critical at once; a run still
+alive is critical after 24 h; a restored VM still stopped after 1 h is critical.
+A later restore of the same VM replaces a done-awaiting-start journal, and one
+of a run that died before taking the lock.
 
 Environment:
   STORAGE_BOX_HOST, STORAGE_BOX_USER, STORAGE_BOX_PORT
@@ -747,6 +761,7 @@ STATE_FILE=""
 CONF_BEFORE=""
 PLAN=""
 CONFIG_STATE="pending"  # --config backup: pending -> installing -> installed (journaled)
+PHASE=""                # journal phase (Codex r13): locking -> writing -> done-awaiting-start
 CONF0=""                # sha of the target's config (without our lock) the plan approved
 STREAM_SNAP=""          # the ONE snapshot the streams carry (producer's name), registered before each receive
 declare -a STATE=() OWN=() GUID=() OLDGUID=() UNTOUCHED_KEYS=() UNTOUCHED_DS=()
@@ -834,45 +849,83 @@ pve_size_bytes() {
   esac
 }
 
+ceil_div() { echo $(( ($1 + $2 - 1) / $2 )); }
+gib_of() {   # "<n> GiB" (rounded up) of a zfs property, "? GiB" if unreadable
+  local v
+  v="$(zfs get -Hp -o value "$2" "$1" 2>/dev/null)" || v=""
+  if [[ "$v" =~ ^[0-9]+$ ]]; then echo "$(ceil_div "$v" 1073741824) GiB"; else echo "? GiB"; fi
+}
+pool_pct() {   # used % of a pool, rounded UP; empty if unreadable
+  local psize palloc
+  read -r psize palloc < <(zpool list -Hp -o size,alloc "$1" 2>/dev/null) || true
+  [[ "${psize:-}" =~ ^[0-9]+$ && "${palloc:-}" =~ ^[0-9]+$ && "$psize" -gt 0 ]] || return 1
+  echo "$(ceil_div $(( palloc * 100 )) "$psize") ${psize} ${palloc}"
+}
+
 # The old disks are KEPT and the streams go into NEW datasets (Codex r12):
-# the pool must hold every restored disk in full. Upper bound per disk = the
-# larger of the backup's size= and the target zvol's volsize, plus 3 %. Not enough ->
-# refused with the numbers; the operator decides (free space, escalate).
+# the pool must hold every disk still to write in full. Estimate per disk =
+# the largest of the backup's size=, the stream's size on the storage box and
+# the volsize of the disk it replaces, plus 3 %, rounded UP (Codex r13). For a
+# *_reinstall copy the config's size= is the NEW template's and the stream is
+# compressed, so the estimate can be low: the receive guard below enforces the
+# same limit while writing. Checked in fresh runs AND in --continue-locked.
 POOL_MAX_PCT=85
 check_space() {
-  local i ds parent want vol bsz avail line pool psize palloc after
+  local i ds src parent want vol bsz ssz avail line pool pct psize palloc after
   declare -A need=()
   for ((i = 0; i < n; i++)); do
+    case "${STATE[i]}" in pending|renamed|receiving) ;; *) continue ;; esac
     ds="${LOCAL_DATASETS[i]}"
+    src="$ds"; [[ "${STATE[i]}" == "pending" ]] || src="${ds}-${KEEP_OLD}"
     parent="${ds%/*}"
     bsz="$(pve_size_bytes "$(sed -nE "s/^${BACKUP_KEYS[i]}:[[:space:]].*(:|,)size=([0-9]+[KMGT]?)(,.*)?\$/\\2/p" "$CONFIG_TMP" | head -n1)")"
-    vol="$(zfs get -Hp -o value volsize "$ds" 2>/dev/null)" || die "cannot read the volsize of ${ds}"
-    [[ "$vol" =~ ^[0-9]+$ ]] || die "bad volsize of ${ds}: ${vol}"
+    vol="$(zfs get -Hp -o value volsize "$src" 2>/dev/null)" || die "cannot read the volsize of ${src}"
+    [[ "$vol" =~ ^[0-9]+$ ]] || die "bad volsize of ${src}: ${vol}"
+    ssz="$("${SSH_BASE[@]}" "stat -c %s '${REMOTE_BASE}/disk${i}.stream.zst'" 2>/dev/null | tr -dc '0-9')" || ssz=""
+    [[ "$ssz" =~ ^[0-9]+$ ]] || die "cannot read the size of disk${i}.stream.zst on the storage box; refusing"
     want="$vol"
     [[ -z "$bsz" || "$bsz" -le "$want" ]] || want="$bsz"
+    [[ "$ssz" -le "$want" ]] || want="$ssz"
     # +3 % for zvol metadata on the new dataset
-    need[$parent]=$(( ${need[$parent]:-0} + want + want * 3 / 100 ))
+    need[$parent]=$(( ${need[$parent]:-0} + want + $(ceil_div $(( want * 3 )) 100) ))
   done
   for parent in "${!need[@]}"; do
     avail="$(zfs get -Hp -o value available "$parent" 2>/dev/null)" || die "cannot read the free space of ${parent}"
     [[ "$avail" =~ ^[0-9]+$ ]] || die "bad free space of ${parent}: ${avail}"
-    line="space on ${parent}: up to $((need[$parent] / 1073741824)) GiB needed (the restored disks in full; the old ones are kept), $((avail / 1073741824)) GiB available"
+    line="space on ${parent}: up to $(ceil_div "${need[$parent]}" 1073741824) GiB needed (the disks still to write, in full; the old ones are kept), $((avail / 1073741824)) GiB available"
     if [[ "$avail" -lt "${need[$parent]}" ]]; then
       die "NOT ENOUGH ${line}. Nothing was done. Free space on that pool or escalate; the restore never overwrites a disk in place."
     fi
     # the other guests of the node share the pool: never leave it above the
     # line node_health pages at (a full pool stalls every VM on the node)
     pool="${parent%%/*}"
-    read -r psize palloc < <(zpool list -Hp -o size,alloc "$pool" 2>/dev/null) || true
-    [[ "${psize:-}" =~ ^[0-9]+$ && "${palloc:-}" =~ ^[0-9]+$ && "$psize" -gt 0 ]] \
-      || die "cannot read the size of pool ${pool}; refusing"
-    after=$(( (palloc + need[$parent]) * 100 / psize ))
-    line+="; pool ${pool} $(( palloc * 100 / psize ))% -> up to ${after}% after"
+    read -r pct psize palloc < <(pool_pct "$pool") || true
+    [[ -n "${psize:-}" ]] || die "cannot read the size of pool ${pool}; refusing"
+    after="$(ceil_div $(( (palloc + need[$parent]) * 100 )) "$psize")"
+    line+="; pool ${pool} ${pct}% -> up to ${after}% after"
     if [[ "$after" -gt "$POOL_MAX_PCT" ]]; then
       die "NOT ENOUGH ${line} (limit ${POOL_MAX_PCT}%, node_health's critical line: the node's other VMs share that pool). Nothing was done. Free space on that pool or escalate."
     fi
     echo "  ${line}"
   done
+}
+
+# While a receive writes: if its pool passes POOL_MAX_PCT (the estimate was
+# low, or other guests grew), stop the receive. A killed receive leaves no
+# dataset; the disk stays `receiving` and --continue-locked re-checks space.
+guard_receive() {
+  local rpid="$1" pool="$2" pct rest
+  while kill -0 "$rpid" 2>/dev/null; do
+    read -r pct rest < <(pool_pct "$pool") || pct=""
+    if [[ -n "$pct" && "$pct" -gt "$POOL_MAX_PCT" ]]; then
+      kill -TERM "$rpid" 2>/dev/null || true
+      wait "$rpid" 2>/dev/null || true
+      GUARD_PCT="$pct"
+      return 3
+    fi
+    sleep "${RESTORE_POOL_POLL_S:-2}"
+  done
+  wait "$rpid"
 }
 
 # The primary disk key of a PVE config, as the reinstall producer picks it.
@@ -1044,7 +1097,7 @@ check_disks() {
         || unsafe "[${where}] ${ds}@${OWN[i]} is not the snapshot this run received (guid ${g:-none}, recorded ${GUID[i]:-none})"
     fi
   done
-  [[ -z "$bad" ]] || unsafe "[${where}] ZFS snapshots on the target disks:${bad}. This restore never destroys a snapshot: check them (zfs get guid,creation) and decide by hand."
+  [[ -z "$bad" ]] || unsafe "[${where}] ZFS snapshots on the target disks:${bad}. This restore never destroys a snapshot and gives no recipe for it: escalate (their cleanup is a separate operator task)."
   local -a pairs=()
   for ((i = 0; i < n; i++)); do pairs+=("${TARGET_VOLIDS_SEL[i]}"$'\t'"${LOCAL_DATASETS[i]}"); done
   foreign_refs "$VMID" "$CONF_PATH" /etc/pve/storage.cfg "${pairs[@]}" \
@@ -1097,8 +1150,8 @@ state_write() {
   local tmp="${STATE_FILE}.tmp.$$" i
   mkdir -p "$STATE_DIR" || die "cannot create ${STATE_DIR}"
   {
-    printf 'vmid\t%s\nserver\t%s\nfolder\t%s\nmode\t%s\nkeep\t%s\ndisks\t%s\nplan\t%s\nconf0\t%s\nconfig\t%s\nsnap\t%s\n' \
-      "$VMID" "$EXPECT_SERVER" "$ARG_FOLDER" "$CONFIG_MODE" "${KEEP_OLD:--}" "${DISKS_ARG:--}" "$PLAN" "$CONF0" "$CONFIG_STATE" "$STREAM_SNAP"
+    printf 'phase\t%s\nvmid\t%s\nserver\t%s\nfolder\t%s\nmode\t%s\nkeep\t%s\ndisks\t%s\nplan\t%s\nconf0\t%s\nconfig\t%s\nsnap\t%s\n' \
+      "$PHASE" "$VMID" "$EXPECT_SERVER" "$ARG_FOLDER" "$CONFIG_MODE" "${KEEP_OLD:--}" "${DISKS_ARG:--}" "$PLAN" "$CONF0" "$CONFIG_STATE" "$STREAM_SNAP"
     for ((i = 0; i < n; i++)); do
       printf 'disk\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "${BACKUP_KEYS[i]}" "${LOCAL_DATASETS[i]}" "${STATE[i]}" \
         "${OWN[i]:--}" "${GUID[i]:--}" "${OLDGUID[i]:--}"
@@ -1114,6 +1167,7 @@ state_load() {
   S_KEYS=() S_DSL=() STATE=() OWN=() GUID=() OLDGUID=()
   while IFS=$'\t' read -r tag a b c d e f g; do
     case "$tag" in
+      phase) PHASE="$a" ;;
       vmid) S_VMID="$a" ;; server) S_SERVER="$a" ;; folder) S_FOLDER="$a" ;;
       mode) S_MODE="$a" ;; keep) S_KEEP="$a" ;; disks) S_DISKS="$a" ;; plan) S_PLAN="$a" ;;
       conf0) CONF0="$a" ;; config) CONFIG_STATE="$a" ;; snap) S_SNAP="$a" ;;
@@ -1141,11 +1195,10 @@ state_table() {
 # The way back for an interrupted run, from its state (never a fixed pool).
 print_left_snaps() {
   [[ -n "${LEFT_SNAPS:-}" ]] || return 0
-  echo "NOTE: nothing was destroyed. Left in place, with the guid this run recorded:"
+  echo "NOTE: nothing was destroyed. Left on this node:"
   printf '%s' "$LEFT_SNAPS"
-  echo "      Once the VM works, remove each one by hand ONLY if \`zfs get -Hp -o value guid <name>\`"
-  echo "      prints exactly that guid (zfs destroy <name>, never -r). If it differs, KEEP it: it is"
-  echo "      not this restore's (another backup can reuse the name @backup)."
+  echo "      Do NOT delete any of them without escalating: their cleanup is a separate"
+  echo "      operator task (runbook), never part of this restore."
 }
 
 # Right after a receive (or when resuming a received disk): the disk must
@@ -1205,8 +1258,8 @@ print_recovery() {
   echo "  b) BACK to the disks it had before, renames only, nothing destroyed (in this order," >&2
   echo "     VM still locked; a rename that fails = stop and escalate):" >&2
   printf '%s' "$cmds" >&2
-  echo "       rm ${STATE_FILE}" >&2
-  echo "       qm unlock ${VMID}      # LAST, once the commands above succeeded" >&2
+  echo "       qm unlock ${VMID}      # once the commands above succeeded" >&2
+  echo "       rm ${STATE_FILE}       # LAST: never a lock without its journal" >&2
   echo "     The *-restore-aborted-${KEEP_OLD} datasets stay; clean them up later, by guid (runbook D)." >&2
 }
 
@@ -1247,9 +1300,12 @@ on_exit() {
       # r11): our lock value AND our state file with this run's plan
       lock_now="$(sed -n 's/^lock:[[:space:]]*//p' "$CONF_PATH" 2>/dev/null | head -n1 || true)"
       if [[ "$lock_now" == "$LOCK_VALUE" && -f "$STATE_FILE" ]] && grep -qxF "plan"$'\t'"${PLAN}" "$STATE_FILE"; then
-        rm -f "$STATE_FILE"
-        qm unlock "$VMID" >/dev/null 2>&1 && echo "Lock of VM ${VMID} released (nothing was written)." >&2 \
-          || echo "WARNING: could not unlock VM ${VMID}: run 'qm unlock ${VMID}'" >&2
+        if qm unlock "$VMID" >/dev/null 2>&1; then         # unlock first: never a lock without journal
+          rm -f "$STATE_FILE"
+          echo "Lock of VM ${VMID} released (nothing was written)." >&2
+        else
+          echo "WARNING: could not unlock VM ${VMID}: run 'qm unlock ${VMID}', THEN 'rm ${STATE_FILE}'" >&2
+        fi
       else
         echo "The lock of VM ${VMID} is not this run's any more (lock: ${lock_now:-none}): NOT touched." >&2
         echo "Do not unlock it: ESCALATE." >&2
@@ -1272,11 +1328,19 @@ trap 'exit 143' TERM HUP
 # An interrupted run of THIS script: our lock + our state file (section D).
 LOCK_NOW="$(sed -n 's/^lock:[[:space:]]*//p' "$CONF_PATH" 2>/dev/null | head -n1 || true)"
 if [[ -f "$STATE_FILE" ]]; then
-  [[ "$LOCK_NOW" == "$LOCK_VALUE" ]] \
-    || die "${STATE_FILE} exists but VM ${VMID} is not locked by a restore (lock: ${LOCK_NOW:-none}): stale state of an interrupted run. Check its disks (runbook D) and escalate."
-  state_load
-  INTERRUPTED=1
-elif [[ "$CONTINUE" -eq 1 ]]; then
+  PEEK_PHASE="$(sed -n 's/^phase\t//p' "$STATE_FILE" | head -n1)"
+  if [[ -z "$LOCK_NOW" && "$PEEK_PHASE" == "done-awaiting-start" ]]; then
+    echo "NOTE: ${STATE_FILE} is the journal of a FINISHED restore awaiting its first start; this run replaces it."
+  elif [[ -z "$LOCK_NOW" && "$PEEK_PHASE" == "locking" ]]; then
+    echo "NOTE: ${STATE_FILE} is from a run that died BEFORE locking the VM (nothing was written); this run replaces it."
+  else
+    [[ "$LOCK_NOW" == "$LOCK_VALUE" ]] \
+      || die "${STATE_FILE} exists but VM ${VMID} is not locked by a restore (lock: ${LOCK_NOW:-none}): stale state of an interrupted run. Check its disks (runbook D) and escalate."
+    state_load
+    INTERRUPTED=1
+  fi
+fi
+if [[ "$INTERRUPTED" -eq 0 && "$CONTINUE" -eq 1 ]]; then
   die "--continue-locked: no state of an interrupted restore of VM ${VMID} (${STATE_FILE})"
 fi
 
@@ -1385,6 +1449,7 @@ if [[ "$INTERRUPTED" -eq 1 ]]; then
       unsafe "${ds}: state ${STATE[i]} but its copy ${ds}-${KEEP_OLD} is gone; inspect by hand"
     fi
   done
+  check_space                     # Codex r13: the pool may have grown since the cut
 else
   CONF0="$(conf_id)"
   for ((i = 0; i < n; i++)); do
@@ -1465,11 +1530,20 @@ fi
 if [[ "$INTERRUPTED" -eq 1 ]]; then
   LOCK_TAKEN=1          # the interrupted run's lock: kept, never released in between
   DISKS_TOUCHED=1
+  [[ "$PHASE" == "done-awaiting-start" ]] || PHASE="writing"
 else
-  qm set "$VMID" --lock "$LOCK_VALUE" >/dev/null \
-    || die "could not lock VM ${VMID} (qm set --lock ${LOCK_VALUE}): another operation owns it?"
+  PHASE="locking"
+  state_write                  # BEFORE the lock (Codex r13): there is never a lock without its journal
+  if ! qm set "$VMID" --lock "$LOCK_VALUE" >/dev/null; then
+    if grep -qx "lock: ${LOCK_VALUE}" "$CONF_PATH" 2>/dev/null; then
+      die "qm set --lock failed but VM ${VMID} shows lock: ${LOCK_VALUE}: journal ${STATE_FILE} kept; do not unlock, escalate (runbook D)"
+    fi
+    rm -f "$STATE_FILE"
+    die "could not lock VM ${VMID} (qm set --lock ${LOCK_VALUE}): another operation owns it?"
+  fi
   LOCK_TAKEN=1
-  state_write                  # right after OUR lock: what proves it is ours (release before writing)
+  PHASE="writing"
+  state_write                  # our lock + this journal: what proves the lock is ours
   grep -qx "lock: ${LOCK_VALUE}" "$CONF_PATH" || die "VM ${VMID} lock not visible in ${CONF_PATH}"
   [[ "$(grep -vx "lock: ${LOCK_VALUE}" "$CONF_PATH" | sha256sum | cut -d' ' -f1)" == "$CONF_SHA" ]] \
     || die "config of VM ${VMID} changed while taking the lock; refusing"
@@ -1514,7 +1588,13 @@ for ((i = 0; i < n; i++)); do
 
   "${SSH_BASE[@]}" "dd if='${remote_file}' bs=4M" \
     | zstd -d --long=31 \
-    | zfs receive "$local_ds" || die "[disk${i}] receive into ${local_ds} failed"
+    | zfs receive "$local_ds" &
+  rc=0
+  guard_receive "$!" "${local_ds%%/*}" || rc=$?
+  if [[ "$rc" -eq 3 ]]; then
+    die "[disk${i}] receive into ${local_ds} STOPPED: pool ${local_ds%%/*} reached ${GUARD_PCT}% (limit ${POOL_MAX_PCT}%). Free space on it, then --continue-locked (it re-checks the space)."
+  fi
+  [[ "$rc" -eq 0 ]] || die "[disk${i}] receive into ${local_ds} failed"
 
   STATE[i]="received"
   state_write
@@ -1526,20 +1606,24 @@ done
 assert_target "verify"
 assert_plan "verify"
 
-# The snapshots the streams left are NOT destroyed (Codex r11: a name does
-# not prove who made it). Listed for the operator to remove by hand.
+# What the restore leaves on the node (Codex r13): names and sizes only. A
+# name does not prove who made a snapshot (the producer rotates @backup), so
+# nothing here comes with a deletion recipe.
 LEFT_SNAPS=""
 for ((i = 0; i < n; i++)); do
   ds="${LOCAL_DATASETS[i]}"
-  [[ -z "${OWN[i]}" ]] || LEFT_SNAPS+="    snapshot ${ds}@${OWN[i]}  guid ${GUID[i]}"$'\n'
-  [[ -z "${OLDGUID[i]}" ]] || LEFT_SNAPS+="    old disk ${ds}-${KEEP_OLD}  guid ${OLDGUID[i]}"$'\n'
+  [[ -z "${OWN[i]}" ]] || LEFT_SNAPS+="    snapshot ${ds}@${OWN[i]}  ($(gib_of "${ds}@${OWN[i]}" used) used)"$'\n'
+  if ds_exists "${ds}-${KEEP_OLD}" || [[ -n "${OLDGUID[i]}" ]]; then
+    LEFT_SNAPS+="    previous disk ${ds}-${KEEP_OLD}  ($(gib_of "${ds}-${KEEP_OLD}" volsize) volsize, $(gib_of "${ds}-${KEEP_OLD}" used) used)"$'\n'
+  fi
 done
 
 if [[ "$CONFIG_MODE" == "keep" ]]; then
   assert_target "config"
+  PHASE="done-awaiting-start"
+  state_write                    # kept until the VM is started (node_health: critical if stopped > 1 h)
   qm unlock "$VMID" || die "disks restored but 'qm unlock ${VMID}' failed: finish with --continue-locked"
   LOCK_TAKEN=0
-  rm -f "$STATE_FILE"
   echo "Disk data restored into VM ${VMID}. Config left untouched: ${CONF_PATH}"
   print_left_snaps
   echo "NOTE: zvol sizes now match the backup; the config's disk 'size=' is only metadata."
@@ -1560,6 +1644,8 @@ else
   else
     echo "Config already installed by the interrupted run: only the unlock is left."
   fi
+  PHASE="done-awaiting-start"
+  state_write                    # kept until the VM is started (node_health: critical if stopped > 1 h)
   qm unlock "$VMID" || die "config written but 'qm unlock ${VMID}' failed: finish with --continue-locked"
   LOCK_TAKEN=0
   kept="${RESTORE_KEEP_DIR:-/root}/restore-${VMID}-$(date -u +%Y%m%dT%H%M%SZ).conf.before"
@@ -1568,10 +1654,11 @@ else
   else
     echo "WARNING: could not move ${CONF_BEFORE} to ${kept}; it stays where it is" >&2
   fi
-  rm -f "$STATE_FILE"
   echo "Wrote the backup's config into VM ${VMID} (identity and specs of the backup, name kept): ${CONF_PATH}"
   print_left_snaps
 fi
 
 echo "Restore finished (into). VMID=${VMID} server=${EXPECT_SERVER} config=${CONFIG_MODE}"
-echo "VM left STOPPED. Start it when ready: qm start ${VMID}"
+echo "VM left STOPPED. Start it when ready, and only then remove the journal:"
+echo "  qm start ${VMID} && rm -f ${STATE_FILE}"
+echo "Until it runs, node_health reports VM ${VMID} as restored-but-stopped (critical after 1 h)."

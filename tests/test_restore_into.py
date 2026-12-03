@@ -148,9 +148,12 @@ case "$1" in
   get)   # -Hp -o value <props> <ds>: guid = inode, written = md5(mtime), volsize/used = size
     t="${@: -1}"; props="${@: -2:1}"
     if [[ "$props" == available ]]; then echo "${FAKE_AVAIL:-10995116277760}"; exit 0; fi
-    if [[ "$t" == *@* ]]; then                     # a snapshot: guid = inode of its file
+    if [[ "$t" == *@* ]]; then                     # a snapshot: guid = inode of its file, used = 0
       [[ -e "$(sn "$t")" ]] || { echo "dataset does not exist" >&2; exit 1; }
-      stat -c '%i' "$(sn "$t")"; exit 0
+      for prop in ${props//,/ }; do
+        case "$prop" in guid) stat -c '%i' "$(sn "$t")" ;; *) echo 0 ;; esac
+      done
+      exit 0
     fi
     p="$ZROOT/$t"; [[ -f "$p" ]] || { echo "dataset does not exist" >&2; exit 1; }
     [[ -z "${FAKE_ZFS_GET_FAIL:-}" ]] || { echo "zfs get failed" >&2; exit 1; }
@@ -171,11 +174,14 @@ esac
 FAKE_ZPOOL = r'''#!/usr/bin/env bash
 # zpool list -Hp -o size,alloc <pool>
 [[ "$1 $2 $3 $4" == "list -Hp -o size,alloc" ]] || { echo "fake zpool: $*" >&2; exit 2; }
-printf '%s\t%s\n' "${FAKE_POOL_SIZE:-10995116277760}" "${FAKE_POOL_ALLOC:-1099511627776}"
+alloc="${FAKE_POOL_ALLOC:-1099511627776}"
+[[ -z "${FAKE_POOL_ALLOC_FILE:-}" || ! -s "$FAKE_POOL_ALLOC_FILE" ]] || alloc="$(cat "$FAKE_POOL_ALLOC_FILE")"
+printf '%s\t%s\n' "${FAKE_POOL_SIZE:-10995116277760}" "$alloc"
 '''
 
 FAKE_QM = r'''#!/usr/bin/env bash
 echo "qm $*" >>"$ZLOG"
+export SCRIPT_PID=$PPID
 conf() { ls /etc/pve/nodes/*/qemu-server/"$1".conf 2>/dev/null | head -n1; }
 case "$1" in
   status) cat "$QMSTATUS" ;;
@@ -316,7 +322,7 @@ class Sandbox:
         e = dict(os.environ, PATH=f"{self.t}/bin:{os.environ['PATH']}", BOX=str(self.t / "box"),
                  ZROOT=str(self.t / "zroot"), ZSNAP=str(self.t / "zsnap"), ZLOG=str(self.t / "zfs.log"),
                  RESTORE_STATE_DIR=str(self.t / "state"), PERL5LIB=str(self.t / "perl"),
-                 RESTORE_LOCK_DIR=str(self.t / "lock"), RESTORE_KEEP_DIR=str(self.t / "keep"),
+                 RESTORE_LOCK_DIR=str(self.t / "lock"), RESTORE_KEEP_DIR=str(self.t / "keep"), RESTORE_POOL_POLL_S="0.05",
                  RESTORE_ZVOL_DEV_ROOT=str(self.t / "zroot"),
                  QMSTATUS=str(self.t / "qmstatus"), PYTHONPATH=str(self.t / "fakepy"),
                  FAKE_SERVERS=str(self.t / "servers.json"), FAKE_FS_LOG=str(self.t / "fs.log"),
@@ -753,13 +759,14 @@ class CodexR9(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(s.snaps(), [f"rpool/data/vm-777-disk-{i}@backup" for i in (0, 1, 2)])
         self.assertEqual([l for l in s.zlog() if l.startswith("zfs destroy")], [])
+        # Codex r13: the NOTE says what is left (names, sizes) and gives NO deletion recipe
+        note = r.stdout.split("NOTE: nothing was destroyed. Left on this node:")[1]
         for i in (0, 1, 2):
-            g = re.search(rf"snapshot rpool/data/vm-777-disk-{i}@backup  guid (\d+)", r.stdout).group(1)
-            self.assertEqual(g, str(s.snap(f"rpool/data/vm-777-disk-{i}@backup").stat().st_ino))   # the received one
-            g0 = re.search(rf"old disk rpool/data/vm-777-disk-{i}-pre-restore  guid (\d+)", r.stdout).group(1)
-            self.assertEqual(g0, str(s.ds(f"rpool/data/vm-777-disk-{i}-pre-restore").stat().st_ino))
-        self.assertIn("ONLY if", r.stdout)
-        self.assertIn("KEEP it", r.stdout)
+            self.assertIn(f"snapshot rpool/data/vm-777-disk-{i}@backup  (0 GiB used)", note)
+            self.assertRegex(note, rf"previous disk rpool/data/vm-777-disk-{i}-pre-restore  \(\d+ GiB volsize, \d+ GiB used\)")
+        self.assertIn("Do NOT delete any of them without escalating", note)
+        self.assertNotIn("destroy", note)
+        self.assertNotIn("guid", note)
         # a stream carrying another snapshot name: stops right after that receive,
         # destroys nothing, keeps the lock and prints no destructive recipe
         s = Sandbox(self)
@@ -844,7 +851,7 @@ class CodexR9(unittest.TestCase):
             self.assertEqual(s.ds(f"rpool/data/vm-777-disk-{i}").read_text(), want)
         self.assertEqual(s.ds("rpool/data/vm-777-disk-1-pre-r9").read_text(), "WIN-new")
         self.assertNotIn("lock:", s.conf())
-        self.assertFalse(s.state().exists())
+        self.assertTrue(s.state().read_text().startswith("phase\tdone-awaiting-start\n"))   # kept until the VM starts
         self.assertEqual(s.snaps(), [f"rpool/data/vm-777-disk-{i}@backup" for i in (0, 1, 2)])
 
     def test_cut_after_a_receive_without_copies_then_finish_locked(self):
@@ -873,7 +880,7 @@ class CodexR9(unittest.TestCase):
         conf = dict(l.split(": ", 1) for l in s.conf().splitlines())
         self.assertEqual(conf["cores"], "4")
         self.assertNotIn("lock", conf)
-        self.assertFalse(s.state().exists())
+        self.assertTrue(s.state().read_text().startswith("phase\tdone-awaiting-start\n"))   # kept until the VM starts
 
     def test_rollback_recipe_restores_the_previous_set_on_its_exact_pool(self):
         s = Sandbox(self)
@@ -895,7 +902,7 @@ class CodexR9(unittest.TestCase):
             "zfs rename rpool/data/vm-777-disk-0 rpool/data/vm-777-disk-0-restore-aborted-pre-r9",
             "zfs rename rpool/data/vm-777-disk-0-pre-r9 rpool/data/vm-777-disk-0",
             "zfs rename tank/vms/vm-777-disk-1-pre-r9 tank/vms/vm-777-disk-1",
-            f"rm {s.state()}", "qm unlock 777"])
+            "qm unlock 777", f"rm {s.state()}"])
         self.assertNotIn("destroy", r.stderr.replace("nothing destroyed", ""))
         # Codex r12: a support snapshot (@sup-*) made AFTER the diagnosis survives the recipe
         sup = s.snap("rpool/data/vm-777-disk-0@sup-20261203-1")
@@ -1018,9 +1025,10 @@ class CodexR10(unittest.TestCase):
                           and not l.startswith("zfs get")])
         self.assertEqual(s.conf(749), VM749_CONF)                           # config untouched, unlocked
         self.assertEqual(s.snaps(), ["rpool/data/vm-749-disk-0@prereinstall"])
-        self.assertRegex(r.stdout, r"snapshot rpool/data/vm-749-disk-0@prereinstall  guid \d+")
-        self.assertRegex(r.stdout, r"old disk rpool/data/vm-749-disk-0-pre-restore  guid \d+")
-        self.assertFalse(s.state(749).exists())
+        self.assertIn("snapshot rpool/data/vm-749-disk-0@prereinstall  (0 GiB used)", r.stdout)
+        self.assertIn("previous disk rpool/data/vm-749-disk-0-pre-restore  (1 GiB volsize", r.stdout)
+        self.assertNotIn("zfs destroy", r.stdout)
+        self.assertTrue(s.state(749).read_text().startswith("phase\tdone-awaiting-start\n"))
 
     def test_untouched_disk_changing_is_refused(self):
         # after the dry run: the approval no longer matches, nothing written
@@ -1061,7 +1069,7 @@ class CodexR10(unittest.TestCase):
         for i, want in enumerate(STREAMS):
             self.assertEqual(s.ds(f"rpool/data/vm-777-disk-{i}").read_text(), want)
         self.assertNotIn("lock:", s.conf())
-        self.assertFalse(s.state().exists())
+        self.assertTrue(s.state().read_text().startswith("phase\tdone-awaiting-start\n"))   # kept until the VM starts
 
     # -- B2: snapshots ------------------------------------------------------------
     def test_a_foreign_snapshot_mid_run_is_never_destroyed(self):
@@ -1131,7 +1139,7 @@ class CodexR10(unittest.TestCase):
         conf = dict(l.split(": ", 1) for l in s.conf().splitlines())
         self.assertEqual(conf["cores"], "4")
         self.assertNotIn("lock", conf)
-        self.assertFalse(s.state().exists())
+        self.assertTrue(s.state().read_text().startswith("phase\tdone-awaiting-start\n"))   # kept until the VM starts
         self.assertFalse((s.t / "state/777.conf.before").exists())
         kept = list((s.t / "keep").glob("restore-777-*.conf.before"))            # the VM's previous config
         self.assertEqual(len(kept), 1)
@@ -1246,15 +1254,15 @@ class CodexR11(unittest.TestCase):
         self.assertEqual(s.writes(), [])
         r = s.run(*into("--dry-run"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("space on rpool/data: up to 46 GiB needed", r.stdout)   # 45G+1M+4M, +3 %
-        self.assertIn("pool rpool 10% -> up to 10% after", r.stdout)
+        self.assertIn("space on rpool/data: up to 47 GiB needed", r.stdout)   # 45G+1M+4M, +3 %, rounded up
+        self.assertIn("pool rpool 10% -> up to 11% after", r.stdout)
 
     def test_a_restore_that_would_leave_the_pool_above_85_percent_is_refused(self):
         s = Sandbox(self)
         tib = 2 ** 40
         r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": str(tib), "FAKE_POOL_ALLOC": str(int(tib * 0.825))})
         self.assertEqual(r.returncode, 1)
-        self.assertIn("pool rpool 82% -> up to 87% after", r.stderr)
+        self.assertIn("pool rpool 83% -> up to 88% after", r.stderr)          # rounded UP
         self.assertIn("limit 85%", r.stderr)
         self.assertNotIn("approval sha256", r.stdout)
         self.assertEqual(s.writes(), [])
@@ -1343,6 +1351,145 @@ class CodexR11(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("released (nothing was written)", r.stderr)
         self.assertNotIn("lock:", s.conf())
+
+
+TIB = 2 ** 40
+
+
+def _need_777():
+    """The estimate the script makes for the 777 fixture: size= of each key, +3 % rounded up."""
+    total = 0
+    for w in (2 ** 20, 45 * 2 ** 30, 4 * 2 ** 20):
+        total += w + -(-w * 3 // 100)
+    return total
+
+
+class CodexR13(unittest.TestCase):
+    """Codex r13: journal before the lock, space rounded up / from the stream /
+    on resume, a guard while receiving, done-awaiting-start, no deletion recipe."""
+
+    def test_a_cut_right_after_qm_set_leaves_lock_and_journal_together(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        r = s.run(*into("--expect-sha256", sha), env={"FAKE_AFTER_LOCK": "kill -9 $SCRIPT_PID"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("lock: create", s.conf())
+        self.assertTrue(s.state().read_text().startswith("phase\tlocking\n"))   # never a lock without journal
+        self.assertFalse([w for w in s.writes() if w.startswith("zfs ") and not w.startswith("zfs set")])
+        # diagnosis: nothing written -> the way back is unlock, THEN the journal
+        r = s.run(*into("--dry-run"))
+        self.assertEqual(r.returncode, 1)
+        cmds = [l.strip().split("  #")[0].strip() for l in r.stderr.splitlines()
+                if l.strip().startswith(("zfs ", "rm ", "qm unlock"))]
+        self.assertEqual(cmds, ["qm unlock 777", f"rm {s.state()}"])
+        # or finish it, still locked
+        r = s.run(*into("--continue-locked", "--dry-run"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"approval sha256: {sha}", r.stdout)
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("lock:", s.conf())
+        for i, want in enumerate(STREAMS):
+            self.assertEqual(s.ds(f"rpool/data/vm-777-disk-{i}").read_text(), want)
+
+    def test_a_journal_of_a_run_that_died_before_locking_is_replaced(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        r = s.run(*into("--expect-sha256", sha), env={"FAKE_AFTER_LOCK": "kill -9 $SCRIPT_PID"})
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(s.sh("qm unlock 777").returncode, 0)     # as if the lock never landed
+        r = s.run(*into("--expect-sha256", sha))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("died BEFORE locking the VM (nothing was written); this run replaces it", r.stdout)
+
+    def test_a_finished_restore_keeps_its_journal_until_the_start(self):
+        s = Sandbox(self)
+        r = s.run(*into("--expect-sha256", s.sha()))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(s.state().read_text().startswith("phase\tdone-awaiting-start\n"))
+        self.assertIn(f"qm start 777 && rm -f {s.state()}", r.stdout)
+        self.assertNotIn("lock:", s.conf())
+        r = s.run(*into("--continue-locked", "--dry-run"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no state of an interrupted restore", r.stderr)
+        r = s.run(*into("--dry-run"))                             # a new restore, same suffix: refused
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("vm-777-disk-0-pre-restore already exists", r.stderr)
+        for x in (s.t / "zsnap").iterdir():                       # (cleanup by the operator, after escalating)
+            x.unlink()
+        r = s.run(*into("--keep-old-disks", "second", "--dry-run"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("FINISHED restore awaiting its first start; this run replaces it", r.stdout)
+
+    def test_85_73_percent_is_rounded_up_and_refused(self):
+        s = Sandbox(self)
+        alloc = int(TIB * 0.8573) - _need_777()
+        r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(alloc)})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("-> up to 86% after (limit 85%", r.stderr)
+        self.assertNotIn("approval sha256", r.stdout)
+        alloc = int(TIB * 0.8499) - _need_777()
+        r = s.run(*into("--dry-run"), env={"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(alloc)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-> up to 85% after", r.stdout)
+
+    def test_a_reinstall_copy_is_sized_by_its_stream_not_the_new_config(self):
+        s = CodexR10._vm749(self)
+        pool = {"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(int(TIB * 0.70))}
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"), env=pool)
+        self.assertEqual(r.returncode, 0, r.stderr)                 # size=90G: 70% -> 80%
+        stream = s.t / "box" / VM749_FOLDER / "disk0.stream.zst"
+        with open(stream, "r+b") as fh:                             # the old disk was bigger: 200 GiB stream
+            fh.truncate(200 * 2 ** 30)
+        r = s.run(*CodexR10._a749("--disks", "scsi0", "--dry-run"), env=pool)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("up to 206 GiB needed", r.stderr)
+        self.assertIn("pool rpool 70% -> up to 91% after (limit 85%", r.stderr)
+        self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(s.writes(), [])
+
+    def test_a_resume_rechecks_the_space(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        r = s.run(*into("--expect-sha256", sha), env={"FAKE_AFTER_RENAME_2": "kill -9 $SCRIPT_PID"})
+        self.assertNotEqual(r.returncode, 0)                        # disk0 verified, disk1 renamed
+        full = {"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(int(TIB * 0.91))}
+        for args in (into("--continue-locked", "--dry-run"), into("--continue-locked", "--expect-sha256", sha)):
+            r = s.run(*args, env=full)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("NOT ENOUGH space on rpool/data", r.stderr)
+            self.assertIn("pool rpool 91% ->", r.stderr)
+            self.assertNotIn("approval sha256", r.stdout)
+        self.assertEqual(len([l for l in s.zlog() if l.startswith("zfs receive")]), 1)
+        self.assertIn("lock: create", s.conf())
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha))   # space freed: it finishes
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_receive_guard_stops_a_receive_that_fills_the_pool(self):
+        s = Sandbox(self)
+        sha = s.sha()
+        f = s.t / "alloc"
+        env = {"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC": str(int(TIB * 0.50)), "FAKE_POOL_ALLOC_FILE": str(f),
+               "FAKE_BEFORE_RECEIVE_2": f"echo {int(TIB * 0.90)} > {f}; sleep 3"}
+        r = s.run(*into("--expect-sha256", sha), env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("receive into rpool/data/vm-777-disk-1 STOPPED: pool rpool reached 90% (limit 85%)", r.stderr)
+        self.assertIn("LEFT LOCKED", r.stderr)
+        self.assertIn("lock: create", s.conf())
+        self.assertIn("disk\t1\tscsi0\trpool/data/vm-777-disk-1\treceiving\t", s.state().read_text())
+        self.assertFalse(s.ds_full("rpool/data/vm-777-disk-1").exists())     # a stopped receive leaves nothing
+        self.assertEqual(s.ds("rpool/data/vm-777-disk-1-pre-restore").read_text(), "WIN-new")
+        f.write_text(str(int(TIB * 0.50)))
+        r = s.run(*into("--continue-locked", "--expect-sha256", sha), env={"FAKE_POOL_SIZE": str(TIB), "FAKE_POOL_ALLOC_FILE": str(f)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_releasing_before_writing_unlocks_first_and_keeps_the_journal_if_that_fails(self):
+        s = Sandbox(self)
+        r = s.run(*into("--expect-sha256", s.sha()), env={"FAKE_RUNNING_AFTER_LOCK": "1", "FAKE_UNLOCK_FAIL": "1"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"run 'qm unlock 777', THEN 'rm {s.state()}'", r.stderr)
+        self.assertIn("lock: create", s.conf())
+        self.assertTrue(s.state().exists())                         # lock and journal stay together
 
 
 class RemovedForms(unittest.TestCase):
