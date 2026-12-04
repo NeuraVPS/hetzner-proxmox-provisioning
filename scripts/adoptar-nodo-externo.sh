@@ -142,7 +142,8 @@ phase_check() {
   for f in /usr/local/sbin/neuravps-tunnels.sh /usr/local/sbin/neuravps-tunnel-select.sh \
            /usr/local/sbin/neuravps-tunnel-probe.sh /usr/local/sbin/nvx-mss.sh /usr/local/sbin/nvx-aisla.sh \
            /usr/local/sbin/nvx-aisla-l3.sh /usr/local/sbin/nvx-netguard.sh /etc/network/if-post-up.d/nvx-netguard \
-           /etc/systemd/system/neuravps-tunnels.service.d/nvx-netguard.conf; do
+           /etc/systemd/system/neuravps-tunnels.service.d/nvx-netguard.conf \
+           /usr/local/sbin/nvx-spoof4.py /etc/systemd/system/nvx-spoof4.service /etc/systemd/system/nvx-spoof4.timer; do
     heredoc "$INSTALL_SH" "$f" >/dev/null && echo "extraible: $f" || { echo "NO EXTRAIBLE: $f"; bad=1; }
   done
   [ -e /etc/network/interfaces.new ] && { echo "HAY /etc/network/interfaces.new pendiente: revisalo antes de net"; bad=1; }
@@ -395,6 +396,11 @@ phase_tunnels() {
   put_heredoc "$INSTALL_SH" /usr/local/sbin/nvx-netguard.sh 755
   put_heredoc "$INSTALL_SH" /etc/network/if-post-up.d/nvx-netguard 755
   put_heredoc "$INSTALL_SH" /etc/systemd/system/neuravps-tunnels.service.d/nvx-netguard.conf 644
+  # Guarda IPv4 anti-suplantacion 10.64 (bridge nvxspoof4), mismo juego que install.sh.
+  # Sin drop-in: MODE=drop por defecto (nodo sin VMs heredadas; ver base/docs/spoof4-guard.md).
+  put_heredoc "$INSTALL_SH" /usr/local/sbin/nvx-spoof4.py 755
+  put_heredoc "$INSTALL_SH" /etc/systemd/system/nvx-spoof4.service 644
+  put_heredoc "$INSTALL_SH" /etc/systemd/system/nvx-spoof4.timer 644
   grep -q 'TUN_MTU' /usr/local/sbin/neuravps-tunnels.sh || die "neuravps-tunnels.sh sin TUN_MTU: el repo copiado es anterior al cambio"
   # DEFAULT_V4_VIA_TUNNEL=0: el nodo conserva su IPv4 publica para su propio
   # trafico; solo los invitados (tablas 100/101) salen por el tunel.
@@ -418,15 +424,19 @@ EOF
   sysctl -q -p /etc/sysctl.d/zz-neuravps-rpfilter.conf
   systemctl daemon-reload
   systemctl enable neuravps-tunnels.service neuravps-tunnel-probe.timer nvx-mss.service nvx-aisla.service nvx-aisla-l3.service >/dev/null 2>&1
+  systemctl enable nvx-spoof4.service nvx-spoof4.timer >/dev/null 2>&1
   /usr/local/sbin/neuravps-tunnels.sh || log "AVISO: neuravps-tunnels.sh rc!=0 (normal si las bases aun no tienen el nodo en Firestore)"
   /usr/local/sbin/nvx-netguard.sh
   systemctl restart nvx-mss.service nvx-aisla.service nvx-aisla-l3.service
   systemctl start neuravps-tunnels.service neuravps-tunnel-probe.timer
+  systemctl start nvx-spoof4.timer nvx-spoof4.service || die "nvx-spoof4 no arranca"
   for f in tun-fsn tun-hel; do
     ip -6 tunnel show "$f" 2>/dev/null | grep -q "local ${NODE_V6} " || die "$f no tiene local $NODE_V6"
     [ "$(cat /sys/class/net/$f/mtu 2>/dev/null)" = "$TUN_MTU" ] || die "$f no tiene MTU $TUN_MTU"
   done
   for f in nvx-mss nvx-aisla nvx-aisla-l3; do systemctl is-active --quiet "$f" || die "$f no esta activo"; done
+  systemctl is-active --quiet nvx-spoof4.timer || die "nvx-spoof4.timer no esta activo"
+  nft list table bridge nvxspoof4 >/dev/null 2>&1 || die "falta la tabla bridge nvxspoof4"
   check_node_v4 || die "falta la direccion propia del nodo o su ruta por el tunel (tabla 102)"
   ip -br link show type ip6gre | grep tun-
   ip -6 rule; ip rule
