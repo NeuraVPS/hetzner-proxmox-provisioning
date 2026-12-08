@@ -173,7 +173,7 @@ por BASE; no promete una reconstrucción E2E por un único comando.
    El bootstrap aborta si falla su descarga o aplicación. A continuación, la
    estructura de la [IP dedicada MT](egress-dedicated-base.md):
    `python3 /usr/local/sbin/persist-egress-dedicated-nft.py --apply` (y
-   `EGRESS_DEDICATED_CIDRS` en `/etc/default/base-nat` si los /25 ya existen).
+   `EGRESS_DEDICATED_CIDRS` en `/etc/default/base-nat` con todos los bloques de `config/egressDedicated`; el 08/12/2026, `135.181.12.128/28 188.40.254.16/28`).
 8. Instalar sweepguard antes de añadir el filtro por destinos. Sobre las tablas
    `rdpguard` iniciales de la guía Jool, los helpers están en `base/sweepguard/`:
    `deploy_sweepguard.sh`, `deploy_portguard.sh`, `extend_smb_range.sh`,
