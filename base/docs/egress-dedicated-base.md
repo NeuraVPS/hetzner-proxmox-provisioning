@@ -1,6 +1,6 @@
 # IP dedicada MT en las bases
 
-La IP dedicada es una IPv4 de salida **exclusiva** por cliente MT: un /25 failover por base
+La IP dedicada es una IPv4 de salida **exclusiva** por cliente MT: un /28 failover por base desde el 08/12/2026
 (HEL en b1, FSN en b0), emparejados por índice.
 
 El diseño completo, la API, la operación y la marcha atrás están en el runbook de la aplicación:
@@ -212,7 +212,7 @@ nft -c -f /etc/nftables.conf
 bash /dev/stdin base < persist-audit.sh                 # o el auditor instalado
 ```
 
-Cuando lleguen los bloques: `EGRESS_DEDICATED_CIDRS="<HEL>/25 <FSN>/25"` en
+Cuando lleguen los bloques: `EGRESS_DEDICATED_CIDRS="135.181.12.128/28 188.40.254.16/28"` (todos los de `config/egressDedicated`) en
 `/etc/default/base-nat` de las dos bases. Para una base fría, ver también
 [bootstrap de bases y pools](egress-pools-base-bootstrap.md): el paso 7 se completa con
 `persist-egress-dedicated-nft.py --apply`.
