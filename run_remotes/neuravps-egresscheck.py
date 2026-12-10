@@ -58,11 +58,18 @@ LAS CUATRO DECISIONES QUE LO HACEN UTIL EN VEZ DE RUIDO
    Si falla media flota se presenta UN solo doc global en vez de 227.
 
 EL CONTROL, QUE ES LO QUE EVITA LA FALSA ALARMA
-El destino es de un tercero (speed.cloudflare.com/__down, que existe para que
-le midan y sirve un numero exacto de bytes por v4 y v6). Si Cloudflare se cae,
+El destino es de un tercero (ajax.googleapis.com, un fichero estatico del que se
+pide un `Range` de 32 KB o de 1 KB; existe por v4 y v6). Si el destino se cae,
 la flota entera "fallaria" a la vez. Por eso la BASE se descarga lo mismo antes
-de empezar: si la base tampoco puede, el destino esta caido y se aborta sin
-escribir nada. Sin ese control esto seria una maquina de falsas alarmas.
+de empezar, POR CADA PILA:
+  - si ninguna pila baja nada, el destino esta caido: se aborta sin escribir;
+  - si a la base le CONTESTAN otra cosa por una pila (4xx/5xx, cuerpo corto),
+    el destino nos esta rechazando por ahi: esa pila no se juzga en la pasada.
+Y lo mismo en cada invitado: una respuesta COMPLETA (curl rc 0) que no es la
+pedida es `destino` (bloqueado/no valido), nunca un fallo de salida. El
+10-12-2026 speed.cloudflare.com/__down (el destino anterior) devolvio 403 con
+~4,7 KB solo para 32 KB y solo por la IPv6 de Helsinki: 1 KB OK + "32 KB no" se
+leyo como `mtu` y salieron 36 correos de averias que no existian.
 
 COBERTURA
 Si el agente muere en muchas VMs, la sonda mediria cada vez menos y seguiria
@@ -180,9 +187,14 @@ CPU_INVITADO_SATURADO = 90
 # asi que hay sitio de sobra para subirlo; pero subirlo A OJO seria cambiar un
 # numero por otro sin evidencia. Por eso primero se GUARDA LA MEDIDA (ver
 # `analiza`) y se decide con ella.
-URL = f"https://speed.cloudflare.com/__down?bytes={BYTES}"
-URL_MIN = f"https://speed.cloudflare.com/__down?bytes={BYTES_MIN}"
-NOMBRE_DNS = "speed.cloudflare.com"
+# El MISMO fichero para los dos tamaños, pidiendo solo los primeros N bytes
+# (`curl -r`): version fijada, inmutable, servido por v4 y v6 y pensado para
+# millones de descargas, no un endpoint de test de velocidad con limite.
+NOMBRE_DNS = "ajax.googleapis.com"
+URL = f"https://{NOMBRE_DNS}/ajax/libs/jquery/3.7.1/jquery.min.js"
+RANGO = f"0-{BYTES - 1}"
+RANGO_MIN = f"0-{BYTES_MIN - 1}"
+PILAS = ("v4", "v6")
 
 VMS_POR_NODO = 2
 WORKERS = 24
@@ -263,10 +275,10 @@ BASES_IPV4 = {x.strip() for x in os.environ.get(
 REGION_POOL = {"helsinki": "hel", "falkenstein": "fsn"}
 _PS = (
     "$ErrorActionPreference='SilentlyContinue';"
-    "$ag=curl.exe -4 -s -o NUL --max-time 25 " + _W + " '" + URL + "';$rag=$LASTEXITCODE;"
-    "$ap=curl.exe -4 -s -o NUL --max-time 15 " + _W + " '" + URL_MIN + "';$rap=$LASTEXITCODE;"
-    "$bg=curl.exe -6 -s -o NUL --max-time 25 " + _W + " '" + URL + "';$rbg=$LASTEXITCODE;"
-    "$bp=curl.exe -6 -s -o NUL --max-time 15 " + _W + " '" + URL_MIN + "';$rbp=$LASTEXITCODE;"
+    "$ag=curl.exe -4 -s -o NUL --max-time 25 -r " + RANGO + " " + _W + " '" + URL + "';$rag=$LASTEXITCODE;"
+    "$ap=curl.exe -4 -s -o NUL --max-time 15 -r " + RANGO_MIN + " " + _W + " '" + URL + "';$rap=$LASTEXITCODE;"
+    "$bg=curl.exe -6 -s -o NUL --max-time 25 -r " + RANGO + " " + _W + " '" + URL + "';$rbg=$LASTEXITCODE;"
+    "$bp=curl.exe -6 -s -o NUL --max-time 15 -r " + RANGO_MIN + " " + _W + " '" + URL + "';$rbp=$LASTEXITCODE;"
     # Con que IPv4 llega el invitado a Internet (pools de salida por VM).
     "$tr=(curl.exe -4 -s --max-time 10 '" + URL_TRACE + "') -join ' ';"
     "$ip4=([regex]::Match([string]$tr,'(?:^|\\s)ip=([0-9.]+)')).Groups[1].Value;"
@@ -403,8 +415,13 @@ def _descarga(campo: str, esperados: int):
         http, bytes_, rc, t = int(http), int(bytes_), int(rc), float(t)
     except (ValueError, AttributeError):
         return False, "ilegible", 0.0
-    if http == 200 and bytes_ >= esperados:
+    if http in (200, 206) and bytes_ >= esperados and rc == 0:
         return True, "", t
+    # curl rc 0 = la respuesta llego ENTERA. Si no es la pedida (403, 429, 5xx,
+    # redireccion, cuerpo corto), el camino la ha entregado: quien falla es el
+    # destino. Un camino roto no acaba nunca en rc 0.
+    if rc == 0 and http > 0:
+        return False, "destino", t
     if rc == 28:
         return False, ("truncado" if bytes_ > 0 else "timeout"), t
     if rc == 7 or http == 0:
@@ -413,7 +430,7 @@ def _descarga(campo: str, esperados: int):
 
 
 def veredicto_pila(grande: str, pequeno: str):
-    """'ok' | 'mtu' | 'lento' | 'cortado' | 'raro'  para una pila (v4 o v6).
+    """'ok' | 'mtu' | 'lento' | 'cortado' | 'raro' | 'destino'  para una pila.
 
     Aqui vive todo el diagnostico, y son TRES firmas distintas de lo mismo:
 
@@ -423,12 +440,19 @@ def veredicto_pila(grande: str, pequeno: str):
              cuando el destino sabe sortearlo a base de retransmitir. Sin esta
              firma la sonda daba VERDE con el clamp quitado (medido).
       cortado  no pasa nada de nada. Ambiguo: puede ser el cliente.
+      destino  el destino contesto otra cosa (4xx/5xx, cuerpo corto): esta pila
+               no se ha podido medir. No es un fallo de salida.
 
     Las dos primeras señalan a nuestro lado sin ambiguedad y bastan por si
     solas para alertar, incluso en un nodo de una sola VM.
     """
-    og, _mg, tg = _descarga(grande, BYTES)
-    op, _mp, tp = _descarga(pequeno, BYTES_MIN)
+    og, mg, tg = _descarga(grande, BYTES)
+    op, mp, tp = _descarga(pequeno, BYTES_MIN)
+    if not og and "destino" in (mg, mp):
+        return "destino"
+    if og and mp == "destino":
+        # los 32 KB llegaron: el camino esta probado, solo cuenta su reloj
+        return "lento" if tg > UMBRAL_LENTO else "ok"
     if og and op:
         # Un 1 KB no tarda segundos por un camino sano: si ESE va lento suele
         # ser retransmision y no ancho de banda, y por eso cuenta.
@@ -456,17 +480,24 @@ def veredicto_pila(grande: str, pequeno: str):
     return "raro"          # el grande va y el pequeño no: ruido, no se alerta
 
 
-def analiza(salida: str):
-    """(ok, detalle). detalle['kind'] decide cuanta evidencia hace falta."""
+def analiza(salida: str, excluidas=()):
+    """(ok, detalle). detalle['kind'] decide cuanta evidencia hace falta.
+
+    `excluidas`: pilas ("v4"/"v6") por las que el destino rechaza a la propia
+    base en esta pasada; se marcan `destino` sin mirar la medida. kind
+    `destino` = nada falla pero alguna pila quedo sin medir: no se alerta y
+    tampoco sirve para dar por recuperado el nodo."""
     partes = dict(p.split("=", 1) for p in salida.split() if "=" in p)
-    v4 = veredicto_pila(partes.get("v4g", ""), partes.get("v4p", ""))
-    v6 = veredicto_pila(partes.get("v6g", ""), partes.get("v6p", ""))
+    v4, v6 = ("destino" if p in excluidas else
+              veredicto_pila(partes.get(p + "g", ""), partes.get(p + "p", ""))
+              for p in PILAS)
     dns = "ok" if partes.get("dns", "FALLO") != "FALLO" else "FALLO"
     try:
         cpu = int(partes.get("cpu", "-1"))
     except (TypeError, ValueError):
         cpu = -1
-    ok = (v4 == "ok" and v6 == "ok" and dns == "ok")
+    bien = ("ok", "destino")
+    ok = (v4 in bien and v6 in bien and dns == "ok")
     # ⚠️ LA MEDIDA VIAJA CON EL VEREDICTO. Sin esto el aviso dice "lento" y no
     # cuanto, que es justo el dato que lo justifica y el unico con el que se
     # puede calibrar el umbral. Paso el 2026-08-20 con la vm773: salto la
@@ -483,14 +514,16 @@ def analiza(salida: str):
         kind = "no_concluyente" if cpu >= CPU_INVITADO_SATURADO else "lento"
         if kind == "no_concluyente":
             ok = True
+    elif not ok:
+        kind = "cortado"
     else:
-        kind = "cortado" if not ok else "ok"
+        kind = "destino" if "destino" in (v4, v6) else "ok"
     return ok, {"v4": v4, "v6": v6, "dns": dns, "kind": kind,
                 "medida": salida, "cpuInvitado": cpu}
 
 
 def _confirma_lento(node_ip: str, vmid: int, primer_det: dict, *,
-                     probe_fn=por_agente, sleep_fn=time.sleep):
+                     probe_fn=por_agente, sleep_fn=time.sleep, excluidas=()):
     """(ok, detalle) tras exigir MAYORIA a un veredicto 'lento' de una sola
     medida (ver ANTI-RUIDO arriba). No sustituye la firma 'mtu': si aparece en
     cualquier reintento, gana al momento porque un cliente no puede fabricarla
@@ -501,7 +534,7 @@ def _confirma_lento(node_ip: str, vmid: int, primer_det: dict, *,
         ok_canal, salida = probe_fn(node_ip, vmid)
         if not ok_canal:
             continue  # esta vuelta no cuenta ni a favor ni en contra
-        _ok, det = analiza(salida)
+        _ok, det = analiza(salida, excluidas) if excluidas else analiza(salida)
         if det.get("kind") == "mtu":
             return False, det
         veredictos.append(det)
@@ -1049,23 +1082,44 @@ def veredicto_ip(vista, par: dict, region: str, pools: dict) -> str:
     return "ajena"
 
 
-def control_desde_la_base() -> bool:
-    """El destino es de un tercero. Si la base tampoco lo baja, el caido es el
-    destino y no nosotros — y sondear la flota solo produciria 227 mentiras."""
+def _descarga_base(pila: str, rango: str, esperados: int, run_fn=subprocess.run) -> str:
+    """"" (bien) o el motivo de `_descarga` para UNA descarga desde la base."""
+    try:
+        r = run_fn(
+            ["curl", "-" + pila[1], "-s", "-o", "/dev/null", "-r", rango,
+             "-w", "%{http_code}/%{size_download}/%{time_total}",
+             "--max-time", "20", URL],
+            capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return "timeout"
+    ok, motivo, _t = _descarga(f"{(r.stdout or '').strip()}/{r.returncode}", esperados)
+    return "" if ok else motivo
+
+
+def control_desde_la_base(run_fn=subprocess.run, sleep_fn=time.sleep):
+    """El destino es de un tercero, asi que la base lo prueba antes por cada
+    pila. Devuelve las pilas que NO hay que juzgar (el destino contesta otra
+    cosa a la base: nos rechaza por ahi), o None = abortar la pasada (ninguna
+    pila sirve para medir).
+
+    Una pila que a la base simplemente no le conecta NO se excluye si la otra
+    va: puede ser averia nuestra y los invitados deben poder enseñarla."""
+    malas = {}
     for intento in range(2):
-        try:
-            r = subprocess.run(
-                ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}/%{size_download}",
-                 "--max-time", "20", URL],
-                capture_output=True, text=True, timeout=30)
-            http, bytes_ = (r.stdout or "0/0").split("/")
-            if int(http) == 200 and int(bytes_) >= BYTES:
-                return True
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            pass
+        malas = {}
+        for pila in PILAS:
+            motivos = [_descarga_base(pila, RANGO, BYTES, run_fn),
+                       _descarga_base(pila, RANGO_MIN, BYTES_MIN, run_fn)]
+            if any(motivos):
+                malas[pila] = "destino" if "destino" in motivos else next(m for m in motivos if m)
+        if not malas:
+            return set()
         if intento == 0:
-            time.sleep(10)
-    return False
+            sleep_fn(10)
+    log(f"control desde la base: {malas}")
+    if len(malas) == len(PILAS):
+        return None
+    return {p for p, m in malas.items() if m == "destino"}
 
 
 def main() -> int:
@@ -1089,10 +1143,14 @@ def main() -> int:
     global UMBRAL_LENTO
     UMBRAL_LENTO = float(cfg.get("umbralLentoS") or UMBRAL_LENTO)
 
-    if not control_desde_la_base():
+    excluidas = control_desde_la_base()
+    if excluidas is None:
         log(f"ABORT: la propia base no baja {URL} — el destino esta caido, "
             "no la flota. Sin escrituras.")
         return 0
+    if excluidas:
+        log(f"el destino rechaza a la propia base por {sorted(excluidas)}: "
+            "esa pila NO se juzga en esta pasada")
 
     with open(NODES_FILE) as fh:
         ips_nodo = json.load(fh)
@@ -1232,6 +1290,7 @@ def main() -> int:
         f"VMs candidatas, {len(trabajos)} sondas (hasta {por_nodo}/nodo, giro h={hora})")
 
     ips_vistas = {}
+    sin_destino = {}   # vmid -> nodo: alguna pila quedo sin medir por el destino
 
     def sondear(job):
         nid, vmid = job
@@ -1239,11 +1298,13 @@ def main() -> int:
         if not ok_canal:
             return (nid, vmid, None, salida)      # no medible
         ips_vistas[vmid] = ip_vista(salida)
-        ok, det = analiza(salida)
+        ok, det = analiza(salida, excluidas)
+        if "destino" in (det.get("v4"), det.get("v6")):
+            sin_destino[vmid] = nid
         if det.get("kind") == "lento":
             # No se acepta un 'lento' a la primera medida (ver ANTI-RUIDO):
             # se remide la MISMA VM un par de veces mas, unos segundos aparte.
-            ok, det = _confirma_lento(nodos[nid], vmid, det)
+            ok, det = _confirma_lento(nodos[nid], vmid, det, excluidas=excluidas)
         return (nid, vmid, ok, det if not ok else salida)
 
     t0 = time.time()
@@ -1275,6 +1336,10 @@ def main() -> int:
     cobertura = 100.0 * len(medidas) / max(len(trabajos), 1)
     log(f"cobertura: {cobertura:.0f}% ({len(medidas)}/{len(trabajos)} sondas "
         f"contestaron por el agente)")
+
+    if sin_destino:
+        log(f"destino bloqueado/no valido en {len(sin_destino)} VM(s) (no cuenta como "
+            f"fallo ni como recuperacion): {sorted(sin_destino)[:10]}")
 
     # --- agregacion POR NODO ------------------------------------------------
     medidas_por_nodo = {}
@@ -1467,6 +1532,9 @@ def main() -> int:
             # Solo cierro lo que ACABO de medir. Un nodo que no se muestreo
             # esta pasada no es un nodo recuperado, y cerrarlo seria mentir.
             if d.get("kind") != "egress_region" and nid not in medidas_por_nodo:
+                continue
+            # Una pila sin medir (destino) tampoco demuestra que haya vuelto.
+            if sin_destino and (d.get("kind") == "egress_region" or nid in sin_destino.values()):
                 continue
             snap.reference.update({
                 "resolvedAt": firestore.SERVER_TIMESTAMP,

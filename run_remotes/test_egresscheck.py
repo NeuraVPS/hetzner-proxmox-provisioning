@@ -248,9 +248,14 @@ class ParametrosQueNoDebenBajar(unittest.TestCase):
         # `mtu` desaparecería sin que fallara ningún test.
         self.assertLessEqual(eg.BYTES_MIN, 1400)
 
-    def test_ambas_urls_piden_bytes_explicitos(self):
-        self.assertIn(f"bytes={eg.BYTES}", eg.URL)
-        self.assertIn(f"bytes={eg.BYTES_MIN}", eg.URL_MIN)
+    def test_ambos_tamanos_piden_bytes_explicitos(self):
+        self.assertEqual(f"0-{eg.BYTES - 1}", eg.RANGO)
+        self.assertEqual(f"0-{eg.BYTES_MIN - 1}", eg.RANGO_MIN)
+        for rango in (eg.RANGO, eg.RANGO_MIN):
+            self.assertEqual(2, eg._PS.count(f"-r {rango} "), "v4 y v6")
+
+    def test_el_destino_no_es_el_speedtest_que_limita(self):
+        self.assertNotIn("__down", eg._PS)
 
     def test_el_umbral_de_lentitud_separa_bien_los_dos_mundos(self):
         # Sano medido: 0,02–0,10 s. Roto medido: 6,45–6,55 s. El umbral tiene
@@ -434,6 +439,80 @@ class LentoConfirmadoEntrePasadas(unittest.TestCase):
         # Cada base pasa una vez por hora: el TTL tiene que ser mayor que
         # una pasada, para no perder la confirmacion si una se retrasa.
         self.assertGreater(eg.LENTO_WATCH_TTL_H, 1.0)
+
+# La medida real del 10-12-2026: 32 KB por IPv6 desde Helsinki -> 403 y la
+# pagina de bloqueo de Cloudflare, con el 1 KB de la misma pila bien.
+BLOQUEO_403 = "403/4737/0.044430/0"
+
+
+class ElDestinoQueRechazaNoEsSalidaRota(unittest.TestCase):
+    def _sal(self, v4g=G_OK, v4p=P_OK, v6g=G_OK, v6p=P_OK, dns="1.2.3.4"):
+        return f"v4g={v4g} v4p={v4p} v6g={v6g} v6p={v6p} dns={dns} cpu=5"
+
+    def test_el_caso_REAL_del_403(self):
+        ok, det = eg.analiza(self._sal(v6g=BLOQUEO_403))
+        self.assertTrue(ok)
+        self.assertEqual(("destino", "ok", "destino"), (det["kind"], det["v4"], det["v6"]))
+        culpables, pendiente = eg.clasifica_culpables({}, {"n1": [ok]})
+        self.assertEqual(({}, {}), (culpables, pendiente))
+
+    def test_cualquier_respuesta_completa_que_no_sea_la_pedida(self):
+        for campo in ("403/4750/0.04/0", "429/0/0.04/0", "503/120/0.04/0",
+                      "301/0/0.04/0", "200/4737/0.04/0"):
+            self.assertEqual("destino", eg._descarga(campo, eg.BYTES)[1], campo)
+            self.assertEqual("destino", eg.veredicto_pila(campo, P_OK), campo)
+            self.assertEqual("destino", eg.veredicto_pila(campo, campo), campo)
+
+    def test_206_del_rango_es_ok(self):
+        self.assertEqual("ok", eg.veredicto_pila(f"206/{eg.BYTES}/0.05/0",
+                                                 f"206/{eg.BYTES_MIN}/0.05/0"))
+
+    def test_pequeno_rechazado_con_grande_entregado(self):
+        self.assertEqual("ok", eg.veredicto_pila(G_OK, BLOQUEO_403))
+        self.assertEqual("lento", eg.veredicto_pila(G_LENTO, BLOQUEO_403))
+
+    def test_MTU_REAL_se_sigue_detectando(self):
+        # pequeños OK, grandes cortados: 0 bytes o a medias, rc 28 o 56.
+        for campo in ("000/0/25.0/28", "206/0/25.0/28", "206/1448/25.0/28",
+                      "206/0/12.0/56", "200/4096/12.0/56", "403/1448/25.0/28"):
+            self.assertEqual("mtu", eg.veredicto_pila(campo, f"206/{eg.BYTES_MIN}/0.02/0"), campo)
+            ok, det = eg.analiza(self._sal(v6g=campo))
+            self.assertEqual((False, "mtu"), (ok, det["kind"]), campo)
+
+    def test_un_fallo_real_en_la_otra_pila_no_lo_tapa_el_403(self):
+        ok, det = eg.analiza(self._sal(v4g=TRUNCADO, v6g=BLOQUEO_403))
+        self.assertEqual((False, "mtu"), (ok, det["kind"]))
+        ok, det = eg.analiza(self._sal(v4g=BLOQUEADO, v4p=BLOQUEADO, v6g=BLOQUEO_403))
+        self.assertEqual((False, "cortado"), (ok, det["kind"]))
+
+    def test_pila_excluida_por_la_base_no_se_juzga(self):
+        ok, det = eg.analiza(self._sal(v6g=TIMEOUT), excluidas={"v6"})
+        self.assertEqual((True, "destino"), (ok, det["kind"]))
+
+
+class ControlDesdeLaBase(unittest.TestCase):
+    def _run(self, tabla):
+        """tabla[(pila, esperados)] -> (stdout de curl, rc); por defecto, bien."""
+        def run(cmd, **_kw):
+            pila = "v" + cmd[1][1]
+            n = int(cmd[cmd.index("-r") + 1].split("-")[1]) + 1
+            out, rc = tabla.get((pila, n), (f"206/{n}/0.05", 0))
+            return mock.Mock(stdout=out, returncode=rc)
+        return eg.control_desde_la_base(run_fn=run, sleep_fn=lambda *_: None)
+
+    def test_todo_bien(self):
+        self.assertEqual(set(), self._run({}))
+
+    def test_403_por_v6_excluye_solo_v6(self):
+        self.assertEqual({"v6"}, self._run({("v6", eg.BYTES): ("403/4750/0.04", 0)}))
+
+    def test_v6_de_la_base_sin_conexion_no_se_silencia(self):
+        self.assertEqual(set(), self._run({("v6", eg.BYTES): ("000/0/20.0", 28),
+                                           ("v6", eg.BYTES_MIN): ("000/0/20.0", 28)}))
+
+    def test_ninguna_pila_sirve_aborta(self):
+        self.assertIsNone(self._run({("v4", eg.BYTES): ("403/4750/0.04", 0),
+                                     ("v6", eg.BYTES): ("000/0/20.0", 28)}))
 
 
 if __name__ == "__main__":
