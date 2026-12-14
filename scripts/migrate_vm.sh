@@ -1885,6 +1885,16 @@ _cutover_settle() {
   fi
 }
 
+# Mata un trabajo en segundo plano CON sus hijos. Matar solo el subshell deja
+# vivo lo que estuviera ejecutando, con el descriptor del cerrojo heredado: tras
+# una migración fallida, el escritor de Firestore lo retenía 4 h y cualquier
+# reintento moría con «Another migration is already running» (14/12/2026).
+_kill_job() {
+  # shellcheck disable=SC2046  # varios PID, o ninguno
+  kill "$1" $(pgrep -P "$1" 2>/dev/null || true) 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+
 # Espera al escritor de Firestore ya soltado (o lo mata si nunca se soltó).
 _cutover_fs_reap() {
   [[ -n "$_CUT_FS_PID" ]] || return 0
@@ -1892,7 +1902,7 @@ _cutover_fs_reap() {
   if [[ -e "$CUT_DIR/fs.go" ]]; then
     for ((i=0; i<300; i++)); do kill -0 "$_CUT_FS_PID" 2>/dev/null || break; sleep 0.1; done
   fi
-  kill "$_CUT_FS_PID" 2>/dev/null || true; wait "$_CUT_FS_PID" 2>/dev/null || true
+  _kill_job "$_CUT_FS_PID"
   _CUT_FS_PID=""
   if grep -q '^FS_WRITTEN' "$CUT_DIR/fs.out" 2>/dev/null; then
     _ok "Firestore (corte temprano): nodeId=${DST_NODE} escrito a las $(awk '/^FS_WRITTEN/{print $2}' "$CUT_DIR/fs.out")."
@@ -1905,7 +1915,7 @@ _cutover_fs_reap() {
 _cutover_cleanup() {
   set +e
   [[ -n "$_CUT_LOOP_PID" ]] && { kill "$_CUT_LOOP_PID" 2>/dev/null; wait "$_CUT_LOOP_PID" 2>/dev/null; }
-  [[ -n "$_CUT_FS_PID" && ! -e "${CUT_DIR}/fs.go" ]] && { kill "$_CUT_FS_PID" 2>/dev/null; wait "$_CUT_FS_PID" 2>/dev/null; }
+  [[ -n "$_CUT_FS_PID" && ! -e "${CUT_DIR}/fs.go" ]] && _kill_job "$_CUT_FS_PID"
   if [[ -n "$_CUT_WATCH_PID" ]]; then
     dst_ssh "pkill -f 'nvx-resume-watc[h] ${VMID} '" >/dev/null 2>&1
     kill "$_CUT_WATCH_PID" 2>/dev/null; wait "$_CUT_WATCH_PID" 2>/dev/null
@@ -2419,8 +2429,7 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     || _migrate_rc=$?
   _dt_result=""
   if [[ -n "$_DT_PID" ]]; then
-    kill "$_DT_PID" 2>/dev/null || true
-    wait "$_DT_PID" 2>/dev/null || true
+    _kill_job "$_DT_PID"
     _dt_result=$(cat "$_DT_STATE" 2>/dev/null || true)
     rm -f "$_DT_STATE"
     [[ -n "$_dt_result" || "$_migrate_rc" -ne 0 ]] \

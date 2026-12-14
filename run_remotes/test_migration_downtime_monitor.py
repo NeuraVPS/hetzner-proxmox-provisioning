@@ -9,8 +9,13 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/migrate_vm.sh'
 TEXT = SCRIPT.read_text()
-HELPER = '\n'.join(re.search(r'(?ms)^  %s\(\) \{[^\n]*\n.*?^  \}' % name, TEXT).group()
-                   for name in ('_hmp', '_migrate_status', '_downtime_guard'))
+
+
+def func(name):
+    return re.search(r'(?ms)^( *)%s\(\) \{[^\n]*\n.*?^\1\}' % name, TEXT).group()
+
+
+HELPER = '\n'.join(map(func, ('_hmp', '_migrate_status', '_downtime_guard')))
 
 
 def old(status):
@@ -152,11 +157,32 @@ _downtime_guard
             with self.subTest(state=state, rc=rc), tempfile.TemporaryDirectory() as temp:
                 f = Path(temp) / 's'
                 f.write_text(state)
-                r = subprocess.run(['bash', '-c', f'set -euo pipefail\n_warn() {{ echo "$*"; }}\nsleep 60 & _DT_PID=$!\n'
+                r = subprocess.run(['bash', '-c', f'set -euo pipefail\n{func("_kill_job")}\n_warn() {{ echo "$*"; }}\nsleep 60 & _DT_PID=$!\n'
                                     f'_DT_STATE={f}\n_migrate_rc={rc}\n{block}'], capture_output=True, text=True, timeout=10)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual('no llegó a ver la fase de RAM' in r.stdout, warns)
                 self.assertFalse(f.exists())
+
+    def test_failed_migration_leaves_nobody_holding_the_vm_lock(self):
+        # The Firestore writer waits up to 4 h for a cutover that never came.
+        with tempfile.TemporaryDirectory() as temp:
+            lock = shlex.quote(temp + '/lock')
+            r = subprocess.run(['bash', '-c', f'''set -euo pipefail
+{func("_kill_job")}
+{func("_cutover_cleanup")}
+exec 9>{lock}; flock -n 9
+writer() {{ python3 - <<'PY'
+import time
+time.sleep(30)
+PY
+}}
+CUT_DIR={shlex.quote(temp)} _CUT_LOOP_PID="" _CUT_WATCH_PID=""
+writer >/dev/null 2>&1 & _CUT_FS_PID=$!
+sleep 0.5
+_cutover_cleanup
+'''], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(subprocess.run(['flock', '-n', temp + '/lock', 'true']).returncode, 0)
 
 
 if __name__ == '__main__':
