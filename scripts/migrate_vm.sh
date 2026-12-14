@@ -20,13 +20,14 @@
 #
 # For ONLINE migrations the cutover-downtime budget is STAGED (2026-07-31):
 # start at MIGRATE_DOWNTIME_INITIAL (default 1 s since 2026-10-01; it was 15 s,
-# which froze every converging VM ~15 s), and a background escalator
-# raises it toward the MIGRATE_DOWNTIME ceiling (default 90 s) only while QEMU's
-# "dirty sync count" shows pre-copy failing to converge. QEMU cuts over as soon
-# as remaining/bandwidth fits the budget, so the old flat 90 didn't just allow
+# which froze every converging VM ~15 s). QEMU cuts over as soon as
+# remaining/bandwidth fits the budget, so the old flat 90 didn't just allow
 # long freezes — it caused them (25/25 defrag cutovers froze 12-90 s, median
-# ~38 s). Staged, a converging guest freezes seconds; only genuine churners earn
-# the old budget. The ceiling semantics are unchanged, squeezed between TWO
+# ~38 s). When pre-copy does not converge, PROXMOX itself doubles the limit
+# (1, 2, 4 … 128 s, about every 30 s) without looking at any ceiling of ours, so
+# a background guard (_downtime_guard) enforces MIGRATE_DOWNTIME by CANCELLING
+# the RAM phase before the doubling that would exceed it: the VM stays running
+# on source and the migration fails cleanly. The ceiling is squeezed between TWO
 # independent failure modes proven empirically over this ~180 MiB/s
 # cross-DC WAN:
 #   (a) TOO LOW → RAM never converges → many pre-copy rounds → the tiny efidisk0
@@ -46,9 +47,9 @@
 # it is purely blackout duration vs. that dest-exit threshold. 90 keeps the
 # worst-case blackout safely under the threshold while still forcing real
 # pre-copy. It is a one-time HOT freeze at switchover, never a reboot/offline.
-# Very large / fast-dirtying guests that can't converge under 90 s of budget
-# will fail (a) — but the verification gate (step 6) makes that a SAFE rollback,
-# not a corrupted/half-migrated VM. MIGRATE_DOWNTIME=0 leaves the VM default.
+# Very large / fast-dirtying guests that can't converge under the ceiling are
+# cancelled by the guard (or fail (a)); either way the VM is kept on source.
+# MIGRATE_DOWNTIME=0 leaves the VM default and disables the guard.
 #
 # Before the migration phase, BOTH source and dest are `apt dist-upgrade`d (in
 # that order) so dest pve-qemu-kvm is >= source's — live migration is only
@@ -183,10 +184,11 @@ SYNC_BASE_NAT="${SYNC_BASE_NAT:-/usr/local/sbin/sync-base-nat.py}"
 # script performs as its final step.
 TARGET_STORAGE="${TARGET_STORAGE:-local-zfs}"
 RDP_BASE_PORT="${RDP_BASE_PORT:-20000}"
-MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-90}"  # CEILING cutover freeze (s) for ONLINE migrations. Empirically derived: a ~108s blackout survived (19GiB-state VM) but a ~175s one killed the dest QEMU on resume (31GiB-state VM) — there is a hard dest-exit/tunnel-timeout threshold in (108,175]. 90 keeps the worst-case blackout safely under it AND forces real pre-copy so large VMs don't go straight to one giant blackout. Too-high (e.g. 300) makes Proxmox skip pre-copy → multi-min blackout → dest dies; too-low → never converges → efidisk0 reap (now a SAFE rollback via the verification gate). 0 = leave VM default AND disable the staged escalation below.
-MIGRATE_DOWNTIME_INITIAL="${MIGRATE_DOWNTIME_INITIAL:-1}"  # STARTING cutover budget (s). 15 → 1 on 2026-10-01: measured on a lab VM, the guest froze 14.9 / 11.6 / 13.2 s with 15 and 0.73 s with 1 — QEMU does not freeze "the minimum", it cuts over as soon as what is left fits the budget, so 15 s × ~110 MiB/s froze any VM with ≥1.6 GB of RAM ~15 s, enough to kill MetaTrader's broker sessions (memory/neuravps-migracion-corta-sesiones-2026-10-01.md). Original rationale, still valid: QEMU cuts over as soon as remaining_dirty/bandwidth <= budget, so a 90s budget doesn't just ALLOW a 90s freeze — it CAUSES one: QEMU stops the guest with up to 90s of data still to copy instead of pre-copying it hot. Measured on 25 defrag migrations 2026-07-31: every single cutover froze the guest 12-90s (median ~38s) under the flat 90. Starting at 15s makes a converging guest freeze <=15s (typically 2-5s: it pre-copies until ~15s of data remain); guests whose dirty rate outruns the link are caught by the escalator below, which walks the budget back up to MIGRATE_DOWNTIME — so the worst case equals the old behaviour instead of failure mode (a). 0 = no staging (set the ceiling up front, old behaviour).
-DOWNTIME_ESCALATE_POLL_S="${DOWNTIME_ESCALATE_POLL_S:-10}"  # escalator cadence (s); was 20 — with a 1 s start the ladder has more, smaller steps.
-DOWNTIME_ESCALATE_HARD_S="${DOWNTIME_ESCALATE_HARD_S:-600}"  # RAM-phase seconds after which the escalator jumps straight to the MIGRATE_DOWNTIME ceiling — bounds the RAM pre-copy time (the efidisk0-reap window, failure mode (a)) to roughly what the flat 90s produced. Counted from the first poll that shows RAM stats, NOT from launch: the preceding disk mirror legitimately runs 10-25+ min and must not burn this budget.
+MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-90}"  # CEILING cutover freeze (s) for ONLINE migrations. Empirically derived: a ~108s blackout survived (19GiB-state VM) but a ~175s one killed the dest QEMU on resume (31GiB-state VM) — there is a hard dest-exit/tunnel-timeout threshold in (108,175]. 90 keeps the worst-case blackout safely under it AND forces real pre-copy so large VMs don't go straight to one giant blackout. Too-high (e.g. 300) makes Proxmox skip pre-copy → multi-min blackout → dest dies; too-low → never converges → efidisk0 reap (now a SAFE rollback via the verification gate). Enforced by _downtime_guard: since Proxmox only ever DOUBLES the limit, the longest one really granted is the last 1·2ⁿ ≤ ceiling (90 → 64 s, 30 → 16 s). 0 = leave VM default AND disable the guard.
+MIGRATE_DOWNTIME_INITIAL="${MIGRATE_DOWNTIME_INITIAL:-1}"  # STARTING cutover budget (s). 15 → 1 on 2026-10-01: measured on a lab VM, the guest froze 14.9 / 11.6 / 13.2 s with 15 and 0.73 s with 1 — QEMU does not freeze "the minimum", it cuts over as soon as what is left fits the budget, so 15 s × ~110 MiB/s froze any VM with ≥1.6 GB of RAM ~15 s, enough to kill MetaTrader's broker sessions (memory/neuravps-migracion-corta-sesiones-2026-10-01.md). Original rationale, still valid: QEMU cuts over as soon as remaining_dirty/bandwidth <= budget, so a 90s budget doesn't just ALLOW a 90s freeze — it CAUSES one: QEMU stops the guest with up to 90s of data still to copy instead of pre-copying it hot. Measured on 25 defrag migrations 2026-07-31: every single cutover froze the guest 12-90s (median ~38s) under the flat 90. Starting at 15s makes a converging guest freeze <=15s (typically 2-5s: it pre-copies until ~15s of data remain); guests whose dirty rate outruns the link get a bigger budget from Proxmox's own doubling, bounded by _downtime_guard. 0 = no staging and no guard (set the ceiling up front, old behaviour).
+DOWNTIME_GUARD_POLL_S="${DOWNTIME_GUARD_POLL_S:-10}"  # guard cadence (s) while the disks are still mirroring.
+DOWNTIME_GUARD_RAM_POLL_S="${DOWNTIME_GUARD_RAM_POLL_S:-2}"  # guard cadence (s) once the RAM phase is running.
+DOWNTIME_GUARD_HOLD_S="${DOWNTIME_GUARD_HOLD_S:-15}"  # seconds the last allowed limit is given to cut over before cancelling. Proxmox takes ~30 s between doublings at that height (28-30 s minimum over ~90 logged jobs), so it must stay clearly below that, poll and round trip included.
 TOKEN_NAME_PREFIX="${TOKEN_NAME_PREFIX:-migrate-full}"
 HOOKSCRIPT="${HOOKSCRIPT:-shared:snippets/sync-dnat.py}"
 RDP_GUEST_PORT="${RDP_GUEST_PORT:-3389}"
@@ -2176,9 +2178,9 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
   # 0c) Set the cutover downtime budget — see the header for the full
   # failure-mode box (too low → efidisk0 reap; too high → giant blackout →
   # dest QEMU exit). STAGED since 2026-07-31: start at MIGRATE_DOWNTIME_INITIAL
-  # (guest freezes seconds, not tens of seconds) and let the escalator walk it
-  # up toward the MIGRATE_DOWNTIME ceiling only when the guest's dirty rate
-  # keeps pre-copy from converging — the flat 90 s didn't just allow long
+  # (guest freezes seconds, not tens of seconds); Proxmox doubles it when
+  # pre-copy does not converge and _downtime_guard keeps that under the
+  # MIGRATE_DOWNTIME ceiling — the flat 90 s didn't just allow long
   # freezes, it CAUSED them (QEMU stops the guest as soon as remaining/bw fits
   # the budget: 25/25 defrag cutovers froze 12-90 s). Travels with the VM
   # config to dest. Irrelevant for offline migrations. Non-fatal;
@@ -2277,105 +2279,91 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     *)        _warn "Could not strip 'snaptime' on source (result=${strip_out:-empty}); remote_migrate may fail with 'only root can set snaptime'." ;;
   esac
 
-  # Downtime escalator (2026-07-31): runs BESIDE the migration and walks the
-  # cutover budget up from MIGRATE_DOWNTIME_INITIAL toward the MIGRATE_DOWNTIME
-  # ceiling only when the guest's dirty rate keeps pre-copy from converging.
-  # Convergence signal = QEMU's "dirty sync count" (memory iterations): a calm
-  # guest cuts over during rounds 1-2 and never meets the escalator; a churner
-  # accumulates rounds and earns a bigger budget stepwise (see _downtime_ladder:
-  # 3→2s … 12→ceiling). DOWNTIME_ESCALATE_HARD_S bounds total pre-copy time — the
-  # efidisk0-reap window (failure mode (a)) — by jumping to the ceiling
-  # outright, so the worst case degrades to exactly the old flat-90 behaviour.
-  # HMP `migrate_set_parameter downtime-limit` takes MILLISECONDS and applies
-  # to the RUNNING migration (validated on PVE 9.2.5). Self-terminates when
-  # the migration leaves the active states or the source VM disappears
-  # (remote_migrate --delete); the parent also reaps it after pvesh returns.
-  # Escalones (01/10/2026, con la pausa inicial bajada de 15 s a 1 s): en vez de
-  # saltar de golpe a 30 s en la tercera ronda, se sube por pasos pequeños, para
-  # que una VM que solo necesita un par de rondas más se congele 2-8 s y no 30.
-  # Las que de verdad no convergen llegan igual al techo: por rondas (12) o por
-  # el reloj duro.
-  _downtime_ladder() {   # <dirty_sync_count> → presupuesto (s) que le toca
-    local d="${1:-0}"
-    if   (( d >= 12 )); then echo "$MIGRATE_DOWNTIME"
-    elif (( d >= 10 )); then echo 60
-    elif (( d >= 8 ));  then echo 30
-    elif (( d >= 6 ));  then echo 15
-    elif (( d >= 5 ));  then echo 8
-    elif (( d >= 4 ));  then echo 4
-    elif (( d >= 3 ));  then echo 2
-    else echo "$MIGRATE_DOWNTIME_INITIAL"
-    fi
+  # Vigilante del techo de corte (14/12/2026; sustituye al «downtime-escalator»).
+  # Corre AL LADO de la migración. Quien sube el límite es Proxmox: el bucle de
+  # fase 2 de QemuMigrate.pm lleva SU copia, la DUPLICA cuando lo pendiente
+  # crece más de cinco veces (~30 s) y la escribe en QEMU sin mirar ningún techo
+  # nuestro (1→2→…→128 s). Volver a bajar el límite después no sirve: QEMU corta
+  # en cuanto lo pendiente cabe en el límite recién escrito. Lo único que
+  # garantiza el techo es CANCELAR antes del doblaje que lo pasaría; la VM sigue
+  # encendida en el origen y Proxmox da la migración por fallida.
+  #
+  # El escalador anterior solo entendía «Migration status: active»; QEMU 11
+  # escribe «Status: <tab> active», así que no actuó en ninguna migración de las
+  # que hay registro, y nadie lo vio. De ahí $_DT_STATE: si termina la migración
+  # y el vigilante no llegó a ver la fase de RAM, se avisa. Su escalera por
+  # rondas y su salto al techo a los 600 s no se conservan: quien ha subido el
+  # límite en todas esas migraciones es Proxmox, y sumar otra subida (QEMU 11
+  # deja «dirty_syncs» en 2 durante minutos) solo alargaría cortes.
+  #
+  # $_DT_STATE: vacío = no vio la RAM; «ram» = la vio; «cancel …» = canceló.
+  _hmp() {   # <orden HMP> → texto; vacío si falla
+    # pvesh y no `qm monitor`: este añade un saludo aunque QEMU no responda nada.
+    src_ssh "timeout 10 pvesh create '/nodes/${SRC_NODE}/qemu/${VMID}/monitor' --command '$1' --output-format json" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin))' 2>/dev/null
   }
-  _downtime_escalator() {
+  _migrate_status() {   # stdin: `info migrate` → active|completed|…; vacío si no hay
+    # QEMU ≤10: «Migration status: active»; QEMU 11: «Status: \t\tactive».
+    sed -nE 's/^[[:space:]]*(Migration status|Status):[[:space:]]*([a-z-]+).*$/\2/p' | head -n1
+  }
+  _downtime_guard() {
     set +e   # parent runs -euo pipefail; in here a failed poll must never kill the loop
-    local ram_ts cur target dirty status out elapsed live_ms want_ms
-    ram_ts=""   # set when the RAM phase is first observed — the hard timer
-                # counts from THERE, not from launch: the disk mirror that
-                # precedes it ran 10-25 min on today's defrag jobs, and
-                # counting it would jump every big VM straight to the ceiling
-                # before a single RAM round had run.
-    cur="$MIGRATE_DOWNTIME_INITIAL"
-    for _ in $(seq 1 $(( 10800 / DOWNTIME_ESCALATE_POLL_S ))); do   # ~3 h
-      # self-cap (covers the disk phase of a full zvol; must outlive it to see
-      # the RAM rounds)
-      sleep "$DOWNTIME_ESCALATE_POLL_S"
-      # qm monitor adds a greeting even when QEMU returns an empty result
-      # during block mirroring. Use the monitor API's JSON string to keep
-      # that empty result distinct from an actual migration status.
-      out=$(src_ssh "timeout 10 pvesh create '/nodes/${SRC_NODE}/qemu/${VMID}/monitor' --command 'info migrate' --output-format json" 2>/dev/null \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin))' 2>/dev/null)
-      if [[ -z "$out" ]]; then
-        continue   # SSH hiccup or source VM already deleted; parent reaps us
-      fi
-      status=$(grep -oE 'Migration status: [a-z-]+' <<<"$out" | awk '{print $3}')
+    local out status live last="" since=0 now start poll why warned=0 st
+    local ceil_ms=$(( MIGRATE_DOWNTIME * 1000 )) init_ms=$(( MIGRATE_DOWNTIME_INITIAL * 1000 )) ram=0
+    poll="$DOWNTIME_GUARD_POLL_S"
+    start=$(date +%s)
+    # Tope propio de 12 h por si muere el padre, que es quien lo para.
+    while now=$(date +%s); (( now - start < 43200 )); do
+      sleep "$poll"
+      out=$(_hmp 'info migrate')
+      # Vacío: copia de discos, tropiezo de SSH o la VM ya no está en el origen.
+      [[ -z "${out//[[:space:]]/}" ]] && continue
+      status=$(_migrate_status <<<"$out")
       case "$status" in
-        active|postcopy-active|device|setup|cancelling) ;;
-        *)
-          # Block mirroring precedes RAM migration. An empty/none status
-          # (or the previous migration's terminal status) is normal then.
-          [[ -z "$ram_ts" ]] && continue
-          return 0 ;;   # RAM phase already observed: it is now terminal.
-      esac
-      grep -q 'transferred ram:' <<<"$out" && [[ -z "$ram_ts" ]] && ram_ts=$(date +%s)
-      [[ -z "$ram_ts" ]] && continue   # still in the disk phase: nothing to escalate
-      dirty=$(grep -oE 'dirty sync count: [0-9]+' <<<"$out" | grep -oE '[0-9]+$')
-      elapsed=$(( $(date +%s) - ram_ts ))
-      target=$(_downtime_ladder "${dirty:-0}")
-      if [[ "$elapsed" -ge "$DOWNTIME_ESCALATE_HARD_S" ]]; then
-        target="$MIGRATE_DOWNTIME"
-      fi
-      [[ "$target" -lt "$cur" ]] && target="$cur"
-      [[ "$target" -gt "$MIGRATE_DOWNTIME" ]] && target="$MIGRATE_DOWNTIME"
-      # El bucle de fase 2 de Proxmox (QemuMigrate.pm) lleva SU propia copia del
-      # límite, que arranca en el migrate_downtime de la VM y DUPLICA cuando lo
-      # pendiente crece seis veces — y la escribe en QEMU sin mirar la nuestra.
-      # Puede BAJAR un presupuesto que subimos (con 1 s de partida: 1→2→4 por
-      # debajo de nuestros 15) o pasarse del techo (1→…→128 s, y un apagón de
-      # ~175 s mató el QEMU destino). Así que en cada vuelta se lee el valor VIVO
-      # y se encaja en [nuestro escalón, techo]: si Proxmox lo subió sin pasarse,
-      # se respeta.
-      live_ms=$(src_ssh "timeout 10 pvesh create '/nodes/${SRC_NODE}/qemu/${VMID}/monitor' --command 'info migrate_parameters' --output-format json" 2>/dev/null \
-        | python3 -c 'import json,re,sys; m=re.search(r"downtime-limit: ([0-9]+)", json.load(sys.stdin)); print(m.group(1) if m else "")' 2>/dev/null)
-      want_ms=$(( target * 1000 ))
-      if [[ -n "$live_ms" ]] && (( live_ms > want_ms )); then
-        want_ms="$live_ms"
-        (( want_ms > MIGRATE_DOWNTIME * 1000 )) && want_ms=$(( MIGRATE_DOWNTIME * 1000 ))
-        target=$(( want_ms / 1000 ))
-      fi
-      if [[ "$target" -gt "$cur" ]] || [[ -n "$live_ms" && "$live_ms" != "$want_ms" ]]; then
-        if src_ssh "timeout 10 pvesh create '/nodes/${SRC_NODE}/qemu/${VMID}/monitor' --command 'migrate_set_parameter downtime-limit ${want_ms}' --output-format json" 2>/dev/null \
-          | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin) == "" else 1)' >/dev/null 2>&1; then
-          if [[ "$target" -gt "$cur" ]]; then
-            _info "downtime-escalator: budget ${cur}s → ${target}s (dirty rounds=${dirty:-?}, elapsed=${elapsed}s — guest dirties memory faster than the link drains it)."
-          else
-            _info "downtime-escalator: Proxmox había dejado el límite en ${live_ms} ms; reafirmado a ${want_ms} ms."
+        active|postcopy-active|device|setup|cancelling|pre-switchover) ;;
+        "")
+          if (( warned == 0 )); then
+            warned=1
+            _warn "downtime-guard: no entiendo la salida de «info migrate» ($(head -n1 <<<"$out" | cut -c1-80)); el techo de ${MIGRATE_DOWNTIME}s NO está garantizado."
           fi
-          cur="$target"
-        fi
+          continue ;;
+        *)
+          # Antes de la RAM es el estado final de una migración ANTERIOR.
+          (( ram == 0 )) && continue
+          return 0 ;;
+      esac
+      if (( ram == 0 )); then
+        ram=1; poll="$DOWNTIME_GUARD_RAM_POLL_S"; echo ram > "$_DT_STATE"
       fi
-      # Ya no se sale al llegar al techo: hay que seguir vigilando que Proxmox
-      # no lo rebase hasta que la migración termine.
+      [[ "$status" == active ]] || continue
+      live=$(_hmp 'info migrate_parameters' | sed -nE 's/^[[:space:]]*downtime-limit: ([0-9]+).*$/\1/p' | head -n1)
+      if [[ -z "$live" ]]; then
+        if (( warned == 0 )); then
+          warned=1; _warn "downtime-guard: no pude leer downtime-limit; reintento en cada vuelta."
+        fi
+        continue
+      fi
+      now=$(date +%s)
+      if [[ "$live" != "$last" ]]; then
+        [[ -n "$last" ]] && _info "downtime-guard: Proxmox subió el límite de corte de ${last} a ${live} ms."
+        last="$live"; since="$now"
+      fi
+      why=""
+      if (( live > ceil_ms )); then
+        why="límite ${live} ms por encima del techo de ${ceil_ms} ms"
+      elif (( live > init_ms && live * 2 > ceil_ms && now - since >= DOWNTIME_GUARD_HOLD_S )); then
+        why="no converge con ${live} ms y el siguiente doblaje pasaría del techo de ${ceil_ms} ms"
+      fi
+      [[ -z "$why" ]] && continue
+      # Con el invitado ya parado el corte está en curso: cancelar ahora lo alarga.
+      st=$(_hmp 'info status')
+      if ! grep -q 'VM status: running' <<<"$st"; then
+        _info "downtime-guard: ${why}, pero el corte ya está en curso; no cancelo."
+        continue
+      fi
+      _warn "downtime-guard: cancelo la migración de la VM ${VMID}: ${why}. La VM sigue en ${SRC_NODE}."
+      echo "cancel ${why}" > "$_DT_STATE"
+      _hmp 'migrate_cancel' >/dev/null
     done
   }
 
@@ -2407,11 +2395,12 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
   fi
   TARGET_HOST="[${DST_IPV6}]"
   _info "Starting pvesh remote_migrate (${SRC_NODE} → ${DST_NODE}, mode=${ONLINE_FLAG:-offline})…"
-  _ESC_PID=""
+  _DT_PID=""; _DT_STATE=""
   if [[ -n "$ONLINE_FLAG" && "${_DT_STAGED:-0}" == "1" ]]; then
-    _downtime_escalator &
-    _ESC_PID=$!
-    _info "downtime-escalator armed (pid ${_ESC_PID}): start ${MIGRATE_DOWNTIME_INITIAL}s, ceiling ${MIGRATE_DOWNTIME}s, hard-escalate at ${DOWNTIME_ESCALATE_HARD_S}s."
+    _DT_STATE=$(mktemp /tmp/migrate-downtime.XXXXXX)
+    _downtime_guard &
+    _DT_PID=$!
+    _info "downtime-guard armed (pid ${_DT_PID}): start ${MIGRATE_DOWNTIME_INITIAL}s, ceiling ${MIGRATE_DOWNTIME}s (cancels before exceeding it)."
   fi
   case "$MIGRATE_BBR" in
     1) _bbr_route_arm ;;
@@ -2427,12 +2416,20 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
             ${ONLINE_FLAG} \
             --delete" \
     || _migrate_rc=$?
-  if [[ -n "$_ESC_PID" ]]; then
-    kill "$_ESC_PID" 2>/dev/null || true
-    wait "$_ESC_PID" 2>/dev/null || true
+  _dt_result=""
+  if [[ -n "$_DT_PID" ]]; then
+    kill "$_DT_PID" 2>/dev/null || true
+    wait "$_DT_PID" 2>/dev/null || true
+    _dt_result=$(cat "$_DT_STATE" 2>/dev/null || true)
+    rm -f "$_DT_STATE"
+    [[ -n "$_dt_result" || "$_migrate_rc" -ne 0 ]] \
+      || _warn "downtime-guard: no llegó a ver la fase de RAM; el techo de corte no se ha vigilado en esta migración."
   fi
   _cutover_settle
   _bbr_route_disarm
+  if [[ "$_dt_result" == cancel* ]]; then
+    _warn "Migración cancelada por el techo de corte (${_dt_result#cancel }). Si Proxmox no pudo limpiar el destino, en ${DST_NODE} puede quedar una copia PARADA de la VM ${VMID}: comprobarlo antes de reintentar."
+  fi
   [[ "$_migrate_rc" -eq 0 ]] || _die "pvesh remote_migrate failed."
   _ok "remote_migrate command returned."
 
