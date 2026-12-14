@@ -1431,15 +1431,16 @@ _migration_verdict() {
 }
 # ¿Había empezado ya el corte temprano (ruta de esta base + Firestore → destino)?
 _cut_started() {
-  [[ -n "${CUT_DIR:-}" && ( -e "$CUT_DIR/fs.go" || -e "$CUT_DIR/commit.done" ) ]] && echo si || echo no
+  [[ "${ROUTES_TOUCHED:-0}" == 1 ]] || [[ -n "${CUT_DIR:-}" && ( -e "$CUT_DIR/fs.go" || -e "$CUT_DIR/commit.done" ) ]] && echo si || echo no
 }
 _uncertain() {
   local cut
+  DST_NODE="${DST_NODE:-nodo ${NEW_NODE_NUM:-?}}"; SRC_NODE="${SRC_NODE:-(origen desconocido)}"
   MIGRATION_UNCERTAIN=1
   cut="corte_iniciado=$(_cut_started)"
   _log_to_file ERROR "MIGRATION_UNCERTAIN vm=${VMID} ${cut}: $*; exit ${EXIT_UNCERTAIN}"
   if [[ "$cut" == *=si ]]; then
-    cut+=" (OJO: antes de esto la VM se anunció en ${DST_NODE}; la ruta de esta base y Firestore YA apuntan, o están a punto, a ${DST_NODE}: $(cat "$CUT_DIR/commit.done" 2>/dev/null || echo 'sin terminar'))"
+    cut+=" (OJO: la ruta de esta base y Firestore YA apuntan, o están a punto, a ${DST_NODE}: $(cat "${CUT_DIR:-/nada}/commit.done" 2>/dev/null || echo 'sin registro del corte temprano'))"
   else
     cut+=" (rutas y Firestore, como estaban antes de empezar)"
   fi
@@ -1506,14 +1507,14 @@ PY
     _rc_fs_args=(--vmid "$VMID" --node-id "$RC_DST_NODE")
     _info "Se reconcilia nodeId pero NO ipv6: la dirección no depende del nodo."
     if ! _eqdst_prove "$RC_DST_NODE"; then
-      _warn "No se pudo leer en Firestore en qué nodo está la VM ${VMID}: no escribo nada; check /etc/firebase-credentials.json."
+      _uncertain "no se pudo leer en Firestore en qué nodo está (o no hay un único servidor con ese número), así que no se sabe qué otro nodo comprobar. Mirar /etc/firebase-credentials.json"
     elif _firestore_update_servers "${_rc_fs_args[@]}" 2>/dev/null; then
       _ok "Firestore reconciled (or was already up-to-date)."
     else
-      _warn "Firestore reconcile failed; check /etc/firebase-credentials.json."
+      _uncertain "la VM está comprobada en ${RC_DST_NODE}, pero Firestore no se ha podido escribir (Firestore reconcile failed; mirar /etc/firebase-credentials.json)"
     fi
   else
-    _ok "Source equals destination — nothing to do."
+    _uncertain "el estado de esta base la da ya en el destino, pero no se sabe qué nodo es el ${NEW_NODE_NUM} (${PVE_NODES_FILE})"
   fi
   # Globo de VPS E pendiente de una ejecución anterior cortada tras mover rutas/Firestore.
   if [[ -f "$BALLOON_PENDING_DIR/${VMID}" ]]; then
@@ -2468,6 +2469,12 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     # QEMU ≤10: «Migration status: active»; QEMU 11: «Status: \t\tactive».
     sed -nE 's/^[[:space:]]*(Migration status|Status):[[:space:]]*([a-z-]+).*$/\2/p' | head -n1
   }
+  # Arranque de un proceso (campo 22 de /proc/PID/stat): PID + arranque no se repite.
+  _proc_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+  _migrate_total() {   # stdin: `info migrate` → ms que lleva la migración; vacío si no los dice
+    # QEMU ≤10: «total time: 1000 ms»; QEMU 11: «Time (ms): \t\ttotal=170607, …».
+    sed -nE 's/^[[:space:]]*(total time: |Time \(ms\):[[:space:]]*total=)([0-9]+).*$/\2/p' | head -n1
+  }
   _downtime_guard() {
     set +e   # parent runs -euo pipefail; in here a failed poll must never kill the loop
     local out status live last="" since=0 now start poll why warned=0 st
@@ -2475,9 +2482,13 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     init_ms=$(LC_ALL=C awk -v s="$MIGRATE_DOWNTIME_INITIAL" 'BEGIN{printf "%d", s*1000}')   # admite decimales (0.1)
     poll="$DOWNTIME_GUARD_POLL_S"
     start=$(date +%s)
-    # Tope propio de 12 h por si muere el padre, que es quien lo para.
+    # Vive lo que viva su migrate_vm.sh ($$): huérfano, cancelaría la migración
+    # SIGUIENTE de la misma VM. Y `total` (ms que lleva la migración) no puede
+    # bajar: si baja, QEMU ya está en otra, y esa no es nuestra.
+    local dad total=0 t2; dad=$(_proc_start $$)
     while now=$(date +%s); (( now - start < 43200 )); do
       sleep "$poll"
+      [[ -n "$dad" && "$(_proc_start $$)" == "$dad" ]] || return 0
       out=$(_hmp 'info migrate')
       # Vacío: copia de discos, tropiezo de SSH o la VM ya no está en el origen.
       [[ -z "${out//[[:space:]]/}" ]] && continue
@@ -2498,6 +2509,8 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
       if (( ram == 0 )); then
         ram=1; poll="$DOWNTIME_GUARD_RAM_POLL_S"; echo ram > "$_DT_STATE"
       fi
+      t2=$(_migrate_total <<<"$out")
+      if [[ -n "$t2" ]]; then (( t2 >= total )) || return 0; total="$t2"; fi
       [[ "$status" == active ]] || continue
       live=$(_hmp 'info migrate_parameters' | sed -nE 's/^[[:space:]]*downtime-limit: ([0-9]+).*$/\1/p' | head -n1)
       if [[ -z "$live" ]]; then
@@ -2522,6 +2535,11 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
       st=$(_hmp 'info status')
       if ! grep -q 'VM status: running' <<<"$st"; then
         _info "downtime-guard: ${why}, pero el corte ya está en curso; no cancelo."
+        continue
+      fi
+      out=$(_hmp 'info migrate'); t2=$(_migrate_total <<<"$out")
+      if [[ "$(_migrate_status <<<"$out")" != active || -z "$t2" ]] || (( t2 < total )) || [[ "$(_proc_start $$)" != "$dad" ]]; then
+        _warn "downtime-guard: ${why}, pero no puedo confirmar que sea la misma migración; no cancelo."
         continue
       fi
       _warn "downtime-guard: cancelo la migración de la VM ${VMID}: ${why}. La VM sigue en ${SRC_NODE}."
@@ -2785,6 +2803,7 @@ if [[ "$_vm_name" == E-* ]]; then _balloon_mark; fi
 
 NAT_OK=0
 FS_OK=0
+ROUTES_TOUCHED=1
 if [[ -x "$SYNC_BASE_NAT" ]]; then
   _info "Reconciling local NAT via $SYNC_BASE_NAT sync ${VMID} ${EXPECTED_VM_IPV6} node=${DST_NODE}…"
   _nat_rc=0
@@ -2992,9 +3011,11 @@ if (( GUEST_REBOOTED == 1 )); then
 fi
 
 if [[ -n "$CUT_PROBLEM" ]]; then
-  # 87 afirma que todo lo demás quedó bien: solo si se ha comprobado.
-  if (( NAT_OK == 0 || FS_OK == 0 )) || [[ "$DST_STATUS" != running ]]; then
-    _uncertain "${CUT_PROBLEM}, y además la conciliación NO está confirmada: la VM está en ${DST_NODE} (${DST_STATUS:-estado desconocido}), rutas de esta base al día: $( ((NAT_OK)) && echo sí || echo NO), Firestore al día: $( ((FS_OK)) && echo sí || echo NO)"
+  # 87 afirma que todo lo demás quedó bien: solo si se ha comprobado, y la VM se
+  # mira OTRA VEZ aquí (la lectura de arriba es de antes de NAT y Firestore).
+  _last=$(_vm_probe_sure dst_ssh)
+  if (( NAT_OK == 0 || FS_OK == 0 )) || [[ "$_last" != "PRESENT running "* ]]; then
+    _uncertain "${CUT_PROBLEM}, y además la conciliación NO está confirmada: la VM llegó a ${DST_NODE} y ahora está «${_last}», rutas de esta base al día: $( ((NAT_OK)) && echo sí || echo NO), Firestore al día: $( ((FS_OK)) && echo sí || echo NO)"
   fi
   # Como el 86: el traslado está HECHO y no se reintenta, pero no es un éxito limpio.
   _log_to_file ERROR "CUT_OVER_CEILING vm=${VMID} ${SRC_NODE} → ${DST_NODE}: ${CUT_PROBLEM}; exit ${EXIT_CUT_OVER}"

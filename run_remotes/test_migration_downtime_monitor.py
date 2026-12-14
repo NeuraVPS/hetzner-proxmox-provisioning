@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/migrate_vm.sh'
@@ -16,7 +17,7 @@ def func(name):
 
 
 KILL = func('_descendants') + '\n' + func('_kill_job')
-HELPER = '\n'.join(map(func, ('_hmp', '_migrate_status', '_downtime_guard')))
+HELPER = '\n'.join(map(func, ('_hmp', '_migrate_status', '_proc_start', '_migrate_total', '_downtime_guard')))
 
 
 def old(status):
@@ -150,6 +151,32 @@ _downtime_guard
     def test_failed_cancel_is_retried(self):
         _, cancels, _, _ = self.run_guard([[0, new('active')], [215, new('completed')]], DOUBLING, cancel_works=False)
         self.assertGreater(len(cancels), 1)
+
+    def test_another_migration_of_the_same_vm_is_not_cancelled(self):
+        # `total` goes back: what QEMU is running now is not the migration this guard was started for.
+        for name, (a, b) in {'qemu10': (old('active').replace('1000 ms', '90000 ms'), old('active')),
+                             'qemu11': (new('active'), new('active').replace('total=170607', 'total=5000'))}.items():
+            with self.subTest(fmt=name):
+                _, cancels, result, _ = self.run_guard([[0, a], [100, b]], DOUBLING)
+                self.assertEqual((cancels, result), ([], 'ram'))
+
+    def test_orphan_guard_dies_with_its_parent(self):
+        # Codex, 2026-12-14: kill -9 to migrate_vm.sh before the guard saw RAM → it cancelled the NEXT migration.
+        with tempfile.TemporaryDirectory() as temp:
+            t = shlex.quote(temp)
+            p = subprocess.Popen(['bash', '-c', f'''{HELPER}
+VMID=1 SRC_NODE=s MIGRATE_DOWNTIME_INITIAL=1 MIGRATE_DOWNTIME=30 DOWNTIME_GUARD_POLL_S=0.2 DOWNTIME_GUARD_RAM_POLL_S=0.1 DOWNTIME_GUARD_HOLD_S=0 _DT_STATE={t}/result
+src_ssh() {{ echo "$1" >> {t}/calls; [ -e {t}/ram ] || {{ echo '""'; return; }}
+  case "$1" in *parameters*) echo '"downtime-limit: 64000 ms"';; *"info status"*) echo '"VM status: running"';; *) echo '"Status: active\\r\\nTime (ms): total=5, setup=1"';; esac; }}
+_info() {{ :; }}; _warn() {{ :; }}
+_downtime_guard & echo $! > {t}/pid; sleep 60'''], stderr=subprocess.DEVNULL)
+            time.sleep(1)
+            guard = int((Path(temp) / 'pid').read_text())
+            p.kill(); p.wait()
+            (Path(temp) / 'ram').touch()                 # the next migration reaches RAM
+            time.sleep(1.5)
+            self.assertNotIn('migrate_cancel', (Path(temp) / 'calls').read_text())
+            self.assertFalse(Path(f'/proc/{guard}').exists())
 
     def test_unknown_format_warns_once_and_leaves_no_trace_of_ram(self):
         out, cancels, result, _ = self.run_guard([[0, 'Estado de migración = activo\n'], [300, new('active')],

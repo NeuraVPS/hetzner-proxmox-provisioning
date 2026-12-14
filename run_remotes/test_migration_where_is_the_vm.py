@@ -205,8 +205,11 @@ class CutTests(Shell):
             self.assertIn(want, r.stdout) if want else self.assertEqual(r.stdout, '')
 
     def test_87_needs_a_confirmed_reconciliation(self):
-        for broken in ('NAT_OK=0', 'FS_OK=0', 'DST_STATUS=stopped', 'DST_STATUS='):
-            r = self.sh(f'CUT_PROBLEM="el corte duró 64000 ms"; {broken}\n{END}')
+        run = '_vm_probe() { echo "PRESENT running -"; }; '
+        self.assertEqual(self.sh(f'CUT_PROBLEM=x; {run}\n{END}').returncode, 87)
+        # Codex, 2026-12-14: QEMU died after the Firestore write; the earlier reading still said «running»
+        for broken in (run + 'NAT_OK=0', run + 'FS_OK=0', '_vm_probe() { echo "PRESENT stopped -"; }', '_vm_probe() { echo UNREADABLE; }'):
+            r = self.sh(f'CUT_PROBLEM="el corte duró 64000 ms"; DST_STATUS=running; {broken}\n{END}')
             self.assertEqual(r.returncode, 88, broken)
             self.assertIn('64000 ms', r.stderr)
             self.assertIn('NO está confirmada', r.stderr)
@@ -221,8 +224,12 @@ class CutTests(Shell):
             self.assertIn(f'MIGRATION_UNCERTAIN vm=857 corte_iniciado={want}', r.stderr)
             self.assertEqual('YA apuntan' in r.stderr, want == 'si')
 
+    def test_88_after_the_final_nat_says_started_without_early_cutover(self):
+        r = self.sh('CUT_DIR=""; ROUTES_TOUCHED=1; _uncertain x')
+        self.assertIn('corte_iniciado=si', r.stderr)
+        self.assertLess(TEXT.index('\nROUTES_TOUCHED=1\n'), TEXT.index('"$SYNC_BASE_NAT" sync "$VMID" "$EXPECTED_VM_IPV6" "node=${DST_NODE}" >/dev/null 2>&1 || _nat_rc'))
+
     def test_exit_code_and_position(self):
-        self.assertEqual(self.sh(f'CUT_PROBLEM="x"\n{END}').returncode, 87)
         self.assertEqual(self.sh(f'{END}\necho ok').stdout, 'ok\n')
         # after Firestore, NAT and the reboot check; before the clean-success line
         self.assertLess(TEXT.index('exit "$EXIT_GUEST_REBOOTED"'), TEXT.index('exit "$EXIT_CUT_OVER"'))
@@ -251,7 +258,7 @@ def client(): return _Q()
 def FieldFilter(*a): return a
 '''
 
-    def branch(self, dst, src='ABSENT', fs='0000001-A', fsfail=False):
+    def branch(self, dst, src='ABSENT', fs='0000001-A', fsfail=False, node=2, write=':'):
         block = between('if (( SRC_EQ_DST == 1 )); then', '\n# Corte medido por Proxmox')
         return self.sh(f'''mkdir -p $T/py/firebase_admin; export PYTHONPATH=$T/py FSNODE="{fs}"
 cat > $T/py/firebase_admin/__init__.py <<'P'
@@ -261,10 +268,10 @@ echo 'def Certificate(*a): pass' > $T/py/firebase_admin/credentials.py
 cat > $T/py/firebase_admin/firestore.py <<'P'
 {self.FAKE}P
 echo '{{"0000001-A":"2a01:4f9:1:1::2","0000002-B":"2a01:4f9:2:2::2"}}' > $T/nodes.json
-SRC_EQ_DST=1 NEW_NODE_NUM=2 PVE_NODES_FILE=$T/nodes.json BALLOON_PENDING_DIR=$T/bp
+SRC_EQ_DST=1 NEW_NODE_NUM={node} PVE_NODES_FILE=$T/nodes.json BALLOON_PENDING_DIR=$T/bp
 unset SRC_IPV6 DST_IPV6 CUT_DIR SRC_NODE DST_NODE
 _vm_probe() {{ if [[ $1 == src_ssh ]]; then echo "PROBE $SRC_IPV6" >> $T/did; echo "{src}"; else echo "PROBE $DST_IPV6" >> $T/did; echo "{dst}"; fi; }}
-_firestore_update_servers() {{ echo "FS $*" >> $T/did; }}
+_firestore_update_servers() {{ echo "FS $*" >> $T/did; {write}; }}
 {block}''')
 
     def test_writes_node_only_with_live_proof(self):
@@ -286,12 +293,18 @@ _firestore_update_servers() {{ echo "FS $*" >> $T/did; }}
                 self.assertEqual('FS --vmid 857 --node-id 0000002-B' in self.did, writes)
                 self.assertEqual('2a01:4f9:2:2::2' in self.did, True)
 
-    def test_unreadable_firestore_writes_nothing(self):
+    def test_never_0_without_knowing_which_node_to_check(self):
         for kw in ({'fsfail': True}, {'fs': ''}, {'fs': '0000001-A 0000002-B'}):
             r = self.branch('PRESENT running -', **kw)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertNotIn('FS', self.did)
-            self.assertIn('no escribo nada', r.stdout)
+            self.assertEqual(r.returncode, 88, r.stderr)
+            self.assertEqual(self.did, '')
+            self.assertIn('no se sabe qué otro nodo comprobar', r.stderr)
+        r = self.branch('PRESENT running -', node=7)
+        self.assertEqual((r.returncode, self.did), (88, ''), r.stderr)
+        r = self.branch('PRESENT running -', write='return 1')
+        self.assertEqual(r.returncode, 88)
+        self.assertIn('no se ha podido escribir', r.stderr)
+
 
 
 class BatchTests(unittest.TestCase):
