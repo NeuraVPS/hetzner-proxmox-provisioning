@@ -1,121 +1,234 @@
-"""Drive the real shell escalator through disk, RAM and terminal phases."""
+"""Drive the real shell downtime guard through disk, RAM and terminal phases."""
 import json
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/migrate_vm.sh'
-HELPER = '\n'.join(re.search(r'(?ms)^  %s\(\) \{[^\n]*\n.*?^  \}' % name, SCRIPT.read_text()).group()
-                   for name in ('_downtime_ladder', '_downtime_escalator'))
+TEXT = SCRIPT.read_text()
 
 
-def active(dirty):
-    return f'Migration status: active\ntransferred ram: 100 kbytes\ndirty sync count: {dirty}\n'
+def func(name):
+    return re.search(r'(?ms)^( *)%s\(\) \{[^\n]*\n.*?^\1\}' % name, TEXT).group()
 
 
-class DowntimeMonitorTests(unittest.TestCase):
-    def run_monitor(self, samples, *, clock_step=1, write_reply='', live=None):
-        """`live`: {poll index: ms} — what Proxmox's own loop left in QEMU
-        before that poll (it writes its own copy of the limit)."""
+KILL = func('_descendants') + '\n' + func('_kill_job')
+HELPER = '\n'.join(map(func, ('_hmp', '_migrate_status', '_proc_start', '_migrate_total', '_downtime_guard')))
+
+
+def old(status):
+    """QEMU <= 10."""
+    return f'Migration status: {status}\ntotal time: 1000 ms\ntransferred ram: 100 kbytes\ndirty sync count: 3\n'
+
+
+def new(status):
+    """QEMU 11, copied from a real node (11.1.3, 2026-12-14)."""
+    return (f'Status: \t\t{status}\r\nTime (ms): \t\ttotal=170607, setup=9, exp_down=75836\r\n'
+            'Remaining: \t\t4.93 GiB\r\nRAM info:\r\n  Throughput (Mbps): \t932.81\r\n'
+            '  Transfers: \t\ttransferred=18.4 GiB, remain=4.93 GiB\r\n  Others: \t\tdirty_syncs=2\r\n')
+
+
+FORMATS = {'qemu10': old, 'qemu11': new}
+
+MOCK = r'''#!/usr/bin/env python3
+import json,os,pathlib,re,sys
+p=pathlib.Path(os.environ['STATE']); s=json.loads((p/'plan').read_text())
+c=sys.argv[1]
+assert 'pvesh create' in c and '--output-format json' in c and '/nodes/source/qemu/123/monitor' in c
+hmp=re.search(r"--command '([^']*)'",c)[1]
+now=int((p/'clock').read_text())
+with (p/'calls').open('a') as f: f.write(f'{now} {hmp}\n')
+def at(serie):
+ v=None
+ for t,x in serie:
+  if now>=t: v=x
+ return v
+if hmp=='info migrate':
+ print(json.dumps(s['cancelled'] if (p/'cancelled').exists() else at(s['migrate'])))
+elif hmp=='info migrate_parameters':
+ ms=at(s['limit']); print(json.dumps('announce-initial: 50 ms\r\n'+('' if ms is None else f'downtime-limit: {ms} ms\r\n')))
+elif hmp=='info status': print(json.dumps(f"VM status: {s['vm']}\r\n"))
+elif hmp=='migrate_cancel':
+ if s['cancel_works']: (p/'cancelled').touch()
+ print(json.dumps(''))
+else: sys.exit('unexpected '+hmp)
+'''
+
+# What Proxmox really wrote for a VM that never converged (VM log, 2026-12-14).
+DOUBLING = [[0, 1000], [100, 2000], [130, 4000], [160, 8000], [190, 16000], [220, 32000], [250, 64000], [280, 128000]]
+
+
+class DowntimeGuardTests(unittest.TestCase):
+    def run_guard(self, migrate, limit=((0, 1000),), *, ceiling=30, initial=1, vm='running',
+                  cancelled=None, cancel_works=True):
+        """Time-driven: `migrate` and `limit` are [second, value] steps; sleep moves the clock."""
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)
-            (path / 'samples').write_text(json.dumps(samples))
-            (path / 'live_over').write_text(json.dumps({str(k): v for k, v in (live or {}).items()}))
-            (path / 'live').write_text('1000')
+            (path / 'plan').write_text(json.dumps({
+                'migrate': migrate, 'limit': list(limit), 'vm': vm,
+                'cancelled': cancelled or new('cancelled'), 'cancel_works': cancel_works}))
+            (path / 'clock').write_text('0')
             mock = path / 'ssh'
-            mock.write_text('''#!/usr/bin/env python3
-import os,json,pathlib,sys
-p=pathlib.Path(os.environ['STATE'])
-command=sys.argv[1]
-assert 'pvesh create' in command and '--output-format json' in command
-assert '/nodes/source/qemu/123/monitor' in command
-if "--command 'info migrate'" in command:
- n=int((p/'calls').read_text()) if (p/'calls').exists() else 0
- (p/'calls').write_text(str(n+1))
- over=json.loads((p/'live_over').read_text())
- if str(n) in over: (p/'live').write_text(str(over[str(n)]))
- samples=json.loads((p/'samples').read_text())
- print(json.dumps(samples[n] if n<len(samples) else 'Migration status: completed'))
-elif "--command 'info migrate_parameters'" in command:
- print(json.dumps('announce-initial: 50 ms\\ndowntime-limit: %s ms\\n' % (p/'live').read_text()))
-else:
- assert "--command 'migrate_set_parameter downtime-limit " in command
- with (p/'writes').open('a') as f:f.write(command+'\\n')
- if os.environ['WRITE_REPLY'] == '':
-  (p/'live').write_text(command.split('downtime-limit ')[1].split("'")[0])
- print(json.dumps(os.environ['WRITE_REPLY']))
-''')
+            mock.write_text(MOCK)
             mock.chmod(0o700)
             body = f'''set -euo pipefail
 {HELPER}
-export STATE={shlex.quote(temp)} WRITE_REPLY={shlex.quote(write_reply)}
-VMID=123 SRC_NODE=source MIGRATE_DOWNTIME_INITIAL=1 MIGRATE_DOWNTIME=90 DOWNTIME_ESCALATE_HARD_S=600 DOWNTIME_ESCALATE_POLL_S=10
+export STATE={shlex.quote(temp)}
+VMID=123 SRC_NODE=source MIGRATE_DOWNTIME_INITIAL={initial} MIGRATE_DOWNTIME={ceiling}
+DOWNTIME_GUARD_POLL_S=10 DOWNTIME_GUARD_RAM_POLL_S=2 DOWNTIME_GUARD_HOLD_S=15 _DT_STATE="$STATE/result"
+: > "$_DT_STATE"
 src_ssh() {{ {shlex.quote(str(mock))} "$@"; }}
-sleep() {{ :; }}
-_info() {{ echo "$*"; }}
-date() {{
- local n=0
- [[ ! -f "$STATE/clock" ]] || n=$(cat "$STATE/clock")
- n=$(( n+{clock_step} )); echo "$n" > "$STATE/clock"; echo "$n"
-}}
-_downtime_escalator
+sleep() {{ echo $(( $(cat "$STATE/clock") + $1 )) > "$STATE/clock"; }}
+date() {{ cat "$STATE/clock"; }}
+_info() {{ echo "info $*"; }}
+_warn() {{ echo "warn $*"; }}
+_downtime_guard
 '''
-            result = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=10)
-            writes = (path/'writes').read_text().splitlines() if (path/'writes').exists() else []
-            return result, int((path/'calls').read_text()), writes
+            r = subprocess.run(['bash', '-c', body], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            calls = [(int(a), b) for a, b in (x.split(' ', 1) for x in (path / 'calls').read_text().splitlines())]
+            self.assertFalse([c for _, c in calls if 'set_parameter' in c])
+            return r.stdout, [t for t, c in calls if c == 'migrate_cancel'], (path / 'result').read_text().strip(), calls
 
-    def test_disk_empty_and_stale_status_do_not_disarm_before_ram(self):
-        result, calls, writes = self.run_monitor(['', 'Migration status: completed', '', active(1), active(3), 'Migration status: completed'])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, 6)
-        self.assertEqual(len(writes), 1)
-        self.assertIn('downtime-limit 2000', writes[0])
+    def test_both_formats_cancel_before_the_doubling_that_breaks_the_ceiling(self):
+        for name, fmt in FORMATS.items():
+            for ceiling, seen, broken in ((30, 190, 220), (90, 250, 280)):
+                with self.subTest(fmt=name, ceiling=ceiling):
+                    out, cancels, result, _ = self.run_guard([[0, fmt('active')]], DOUBLING, ceiling=ceiling,
+                                                             cancelled=fmt('cancelled'))
+                    self.assertEqual(len(cancels), 1)
+                    self.assertGreaterEqual(cancels[0], seen + 15)
+                    self.assertLess(cancels[0], broken - 5)
+                    self.assertTrue(result.startswith('cancel no converge'), result)
+                    self.assertIn('cancelo la migración de la VM 123', out)
 
-    def test_converging_guest_never_escalates(self):
-        result, calls, writes = self.run_monitor(['', active(1), 'Migration status: completed'])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, 3)
-        self.assertEqual(writes, [])
+    def test_status_is_read_in_both_formats(self):
+        for name, fmt in FORMATS.items():
+            for status in ('active', 'completed', 'cancelled', 'failed', 'pre-switchover'):
+                with self.subTest(fmt=name, status=status):
+                    r = subprocess.run(['bash', '-c', HELPER + '\n_migrate_status'], input=fmt(status),
+                                       capture_output=True, text=True)
+                    self.assertEqual(r.stdout.strip(), status)
 
-    def test_dirty_rounds_raise_budget_in_stages(self):
-        result, _, writes = self.run_monitor([active(3), active(4), active(5), active(6),
-                                              active(8), active(10), active(12), active(14)])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(writes), 7)
-        for command, ms in zip(writes, [2000, 4000, 8000, 15000, 30000, 60000, 90000]):
-            self.assertIn(f'downtime-limit {ms}', command)
+    def test_converging_guest_is_left_alone(self):
+        for name, fmt in FORMATS.items():
+            with self.subTest(fmt=name):
+                _, cancels, result, _ = self.run_guard([[0, ''], [60, fmt('active')], [175, fmt('completed')]], DOUBLING)
+                self.assertEqual((cancels, result), ([], 'ram'))
 
-    def test_budget_lowered_by_proxmox_is_reasserted(self):
-        # Proxmox doubles ITS copy (1 s → 2 s) and writes it over our 8 s.
-        result, _, writes = self.run_monitor([active(5), active(5), active(5)], live={1: 2000})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([w.split('downtime-limit ')[1].split("'")[0] for w in writes], ['8000', '8000'])
-        self.assertIn('reafirmado a 8000 ms', result.stdout)
+    def test_last_allowed_limit_gets_its_time_to_cut_over(self):
+        _, cancels, result, _ = self.run_guard([[0, new('active')], [202, new('completed')]], DOUBLING)
+        self.assertEqual((cancels, result), ([], 'ram'))
 
-    def test_proxmox_raise_is_kept_but_capped_at_ceiling(self):
-        # 16 s from Proxmox (above our 2 s step) is respected; 128 s is cut to 90.
-        result, _, writes = self.run_monitor([active(3), active(3), active(3)],
-                                             live={1: 16000, 2: 128000})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([w.split('downtime-limit ')[1].split("'")[0] for w in writes], ['2000', '16000', '90000'])
+    def test_disk_phase_and_previous_terminal_status_do_not_disarm(self):
+        _, cancels, _, _ = self.run_guard([[0, new('cancelled')], [40, ''], [80, new('active')]], DOUBLING)
+        self.assertEqual(len(cancels), 1)
 
-    def test_hard_timer_starts_with_ram_not_disk(self):
-        result, calls, writes = self.run_monitor(['', '', active(1), active(1)], clock_step=300)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        # At the ceiling it keeps polling until the migration ends (Proxmox may
-        # still try to raise the limit past it), so one more poll than before.
-        self.assertEqual(calls, 5)
-        self.assertEqual(len(writes), 1)
-        self.assertIn('downtime-limit 90000', writes[0])
+    def test_limit_already_over_the_ceiling_cancels_at_once(self):
+        _, cancels, result, _ = self.run_guard([[0, new('active')]], [[0, 1000], [50, 64000]])
+        self.assertLessEqual(cancels[0], 54)
+        self.assertIn('por encima del techo', result)
 
-    def test_monitor_error_is_not_reported_as_changed_budget(self):
-        result, _, writes = self.run_monitor([active(3), 'Migration status: completed'], write_reply='invalid parameter')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(writes), 1)
-        self.assertNotIn('budget 1s', result.stdout)
+    def test_initial_limit_near_the_ceiling_is_not_a_doubling(self):
+        _, cancels, _, _ = self.run_guard([[0, new('active')], [200, new('completed')]], [[0, 20000]], initial=20)
+        self.assertEqual(cancels, [])
+
+    def test_initial_limit_below_one_second_keeps_the_guard_alive(self):
+        _, cancels, result, _ = self.run_guard([[0, new('active')]], [[0, 100], [30, 8000]], initial=0.1, ceiling=10)
+        self.assertEqual(len(cancels), 1)
+        self.assertIn('no converge con 8000 ms', result)
+
+    def test_never_cancels_once_the_guest_is_stopped_for_the_cutover(self):
+        out, cancels, result, _ = self.run_guard([[0, new('active')], [215, new('completed')]], DOUBLING,
+                                                 vm='paused (finish-migrate)')
+        self.assertEqual((cancels, result), ([], 'ram'))
+        self.assertIn('el corte ya está en curso', out)
+
+    def test_failed_cancel_is_retried(self):
+        _, cancels, _, _ = self.run_guard([[0, new('active')], [215, new('completed')]], DOUBLING, cancel_works=False)
+        self.assertGreater(len(cancels), 1)
+
+    def test_another_migration_of_the_same_vm_is_not_cancelled(self):
+        # `total` goes back: what QEMU is running now is not the migration this guard was started for.
+        for name, (a, b) in {'qemu10': (old('active').replace('1000 ms', '90000 ms'), old('active')),
+                             'qemu11': (new('active'), new('active').replace('total=170607', 'total=5000'))}.items():
+            with self.subTest(fmt=name):
+                _, cancels, result, _ = self.run_guard([[0, a], [100, b]], DOUBLING)
+                self.assertEqual((cancels, result), ([], 'ram'))
+
+    def test_orphan_guard_dies_with_its_parent(self):
+        # Codex, 2026-12-14: kill -9 to migrate_vm.sh before the guard saw RAM → it cancelled the NEXT migration.
+        self._orphan(reap=True)
+
+    def test_orphan_guard_dies_even_if_its_parent_stays_a_zombie(self):
+        # nvx-aliviar waits on the pipes the guard holds open, so the dead script is never reaped: same PID, same start.
+        self._orphan(reap=False)
+
+    def _orphan(self, reap):
+        with tempfile.TemporaryDirectory() as temp:
+            t = shlex.quote(temp)
+            p = subprocess.Popen(['bash', '-c', f'''{HELPER}
+VMID=1 SRC_NODE=s MIGRATE_DOWNTIME_INITIAL=1 MIGRATE_DOWNTIME=30 DOWNTIME_GUARD_POLL_S=0.2 DOWNTIME_GUARD_RAM_POLL_S=0.1 DOWNTIME_GUARD_HOLD_S=0 _DT_STATE={t}/result
+src_ssh() {{ echo "$1" >> {t}/calls; [ -e {t}/ram ] || {{ echo '""'; return; }}
+  case "$1" in *parameters*) echo '"downtime-limit: 64000 ms"';; *"info status"*) echo '"VM status: running"';; *) echo '"Status: active\\r\\nTime (ms): total=5, setup=1"';; esac; }}
+_info() {{ :; }}; _warn() {{ :; }}
+_downtime_guard & echo $! > {t}/pid; sleep 60'''], stderr=subprocess.DEVNULL)
+            time.sleep(1)
+            guard = int((Path(temp) / 'pid').read_text())
+            p.kill()
+            if reap:
+                p.wait()
+            else:
+                self.addCleanup(p.wait)
+                time.sleep(.1)
+                self.assertIn(') Z ', Path(f'/proc/{p.pid}/stat').read_text())
+            (Path(temp) / 'ram').touch()                 # the next migration reaches RAM
+            time.sleep(1.5)
+            self.assertNotIn('migrate_cancel', (Path(temp) / 'calls').read_text())
+            self.assertFalse(Path(f'/proc/{guard}').exists())
+
+    def test_unknown_format_warns_once_and_leaves_no_trace_of_ram(self):
+        out, cancels, result, _ = self.run_guard([[0, 'Estado de migración = activo\n'], [300, new('active')],
+                                                  [320, new('completed')]])
+        self.assertEqual(out.count('no entiendo la salida'), 1)
+        self.assertEqual((cancels, result), ([], 'ram'))
+
+    def test_parent_warns_when_the_guard_never_saw_ram(self):
+        block = TEXT[TEXT.index('  _dt_result=""\n'):TEXT.index('  _cutover_settle\n')]
+        for state, rc, warns in (('', 0, True), ('ram', 0, False), ('', 1, False)):
+            with self.subTest(state=state, rc=rc), tempfile.TemporaryDirectory() as temp:
+                f = Path(temp) / 's'
+                f.write_text(state)
+                r = subprocess.run(['bash', '-c', f'set -euo pipefail\n{KILL}\n_warn() {{ echo "$*"; }}\nsleep 60 & _DT_PID=$!\n'
+                                    f'_DT_STATE={f}\n_migrate_rc={rc}\n{block}'], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual('no llegó a ver la fase de RAM' in r.stdout, warns)
+                self.assertFalse(f.exists())
+
+    def test_failed_migration_leaves_nobody_holding_the_vm_lock(self):
+        # The Firestore writer waits up to 4 h for a cutover that never came.
+        with tempfile.TemporaryDirectory() as temp:
+            lock = shlex.quote(temp + '/lock')
+            r = subprocess.run(['bash', '-c', f'''set -euo pipefail
+{KILL}
+{func("_cutover_cleanup")}
+exec 9>{lock}; flock -n 9
+writer() {{ python3 - <<'PY'
+import time
+time.sleep(30)
+PY
+}}
+CUT_DIR={shlex.quote(temp)} _CUT_LOOP_PID="" _CUT_WATCH_PID=""
+writer >/dev/null 2>&1 & _CUT_FS_PID=$!
+sleep 0.5
+_cutover_cleanup
+'''], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(subprocess.run(['flock', '-n', temp + '/lock', 'true']).returncode, 0)
 
 
 if __name__ == '__main__':

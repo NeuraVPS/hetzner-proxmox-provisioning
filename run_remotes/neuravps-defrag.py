@@ -1711,7 +1711,8 @@ def main():
     # the old single-timestamp check could never name.
     proc = subprocess.Popen(
         ["bash", BATCH, "-f", pairs, "-c", "1", "-m", "2", "-l", LOG_DIR],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        env={**os.environ, "EXCLUDE_FILE": SKIP_FILE})   # rc 87/88: excluidas en cuanto acaban
 
     stop_beat = threading.Event()
 
@@ -1816,7 +1817,7 @@ def main():
     record_recent_moves([v for v, *_ in verified])
 
     failed_vmids = []
-    rebooted = []
+    rebooted, long_cut, uncertain, cut_started = [], [], [], []
     if fail:
         import glob
         el = sorted(glob.glob(f"{LOG_DIR}/errors-*.log"))
@@ -1830,17 +1831,25 @@ def main():
         # (GUEST_REBOOTED, Windows rebooted after the live move) are COMMITTED
         # on dest with Firestore already pointing there. Either way: skip-list,
         # no retry.
-        rebooted = sorted({int(m) for m in re.findall(
-            r"FAIL\s+vmid=(\d+)\s.*note=guest-rebooted", open(el[-1]).read())}) if el else []
+        rebooted, long_cut, uncertain, cut_started = (
+            sorted({int(m) for m in re.findall(
+                r"FAIL\s+vmid=(\d+)\s.*note=" + note, open(el[-1]).read())}) if el else []
+            for note in ("guest-rebooted", "cut-over-ceiling", "uncertain",
+                         "uncertain-do-not-touch-cut-started"))
         log(f"ESCALACIÓN: {fail} migración(es) FAILED (vmids {failed_vmids}) — "
             f"añadidas a skip-list; la cadena CONTINÚA con el resto (operador "
             f"2026-07-13). Casi siempre siguen en origen (rollback); las "
-            f"MIGRATION_DEGRADED y las rc=86 ya están en destino"
-            + (f" — Windows se REINICIÓ tras migrar en: {rebooted}" if rebooted else ""))
+            f"MIGRATION_DEGRADED y las rc=86/87 ya están en destino"
+            + (f" — Windows se REINICIÓ tras migrar en: {rebooted}" if rebooted else "")
+            + (f" — corte por encima del techo o sin medir en: {long_cut}" if long_cut else "")
+            + (f" — NO SE SABE dónde corren, no tocar: {uncertain}" if uncertain else "")
+            + (f"; de ellas, con el corte de ruta/Firestore ya empezado: {cut_started}" if cut_started else ""))
     db.collection("defrag_runs").document(run_id).update(
         {"executed": len(verified), "ok": ok, "fail": fail,
          "failedVmids": failed_vmids,
          "guestRebootedVmids": rebooted,
+         "longCutVmids": long_cut, "uncertainVmids": uncertain,
+         "uncertainCutStartedVmids": cut_started,
          "status": "done-with-failures" if fail else "done"})
     return 0
 
