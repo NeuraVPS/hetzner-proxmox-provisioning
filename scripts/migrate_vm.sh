@@ -1463,8 +1463,9 @@ n = [(d.to_dict() or {}).get("nodeId") or "-" for d in db.collection("servers").
 print(n[0] if len(n) == 1 else f"?{len(n)}")
 PY
 ) || return 1
-  [[ -n "$other" && "$other" != \?* ]] || return 1
-  [[ "$other" == "$DST_NODE" || "$other" == - ]] && other=""
+  # Sin nodeId («-») tampoco se sabe qué otro nodo habría que mirar.
+  [[ -n "$other" && "$other" != \?* && "$other" != - ]] || return 1
+  [[ "$other" == "$DST_NODE" ]] && other=""
   ips=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],"-"), d.get(sys.argv[3],"-"))' "$PVE_NODES_FILE" "$DST_NODE" "$other" 2>/dev/null) || ips="- -"
   read -r DST_IPV6 SRC_IPV6 <<<"$ips"; [[ -n "$other" ]] && SRC_NODE="$other"
   SSH_CTL_DIR=$(mktemp -d -t mvm.XXXXXX)
@@ -2470,7 +2471,8 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     sed -nE 's/^[[:space:]]*(Migration status|Status):[[:space:]]*([a-z-]+).*$/\2/p' | head -n1
   }
   # Arranque de un proceso (campo 22 de /proc/PID/stat): PID + arranque no se repite.
-  _proc_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+  # Vacío si ya murió, aunque siga de zombi (Z/X): conserva PID y arranque hasta que lo recojan.
+  _proc_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 !~ /[ZXx]/ {print $20}'; }
   _migrate_total() {   # stdin: `info migrate` → ms que lleva la migración; vacío si no los dice
     # QEMU ≤10: «total time: 1000 ms»; QEMU 11: «Time (ms): \t\ttotal=170607, …».
     sed -nE 's/^[[:space:]]*(total time: |Time \(ms\):[[:space:]]*total=)([0-9]+).*$/\2/p' | head -n1

@@ -162,6 +162,13 @@ _downtime_guard
 
     def test_orphan_guard_dies_with_its_parent(self):
         # Codex, 2026-12-14: kill -9 to migrate_vm.sh before the guard saw RAM → it cancelled the NEXT migration.
+        self._orphan(reap=True)
+
+    def test_orphan_guard_dies_even_if_its_parent_stays_a_zombie(self):
+        # nvx-aliviar waits on the pipes the guard holds open, so the dead script is never reaped: same PID, same start.
+        self._orphan(reap=False)
+
+    def _orphan(self, reap):
         with tempfile.TemporaryDirectory() as temp:
             t = shlex.quote(temp)
             p = subprocess.Popen(['bash', '-c', f'''{HELPER}
@@ -172,7 +179,13 @@ _info() {{ :; }}; _warn() {{ :; }}
 _downtime_guard & echo $! > {t}/pid; sleep 60'''], stderr=subprocess.DEVNULL)
             time.sleep(1)
             guard = int((Path(temp) / 'pid').read_text())
-            p.kill(); p.wait()
+            p.kill()
+            if reap:
+                p.wait()
+            else:
+                self.addCleanup(p.wait)
+                time.sleep(.1)
+                self.assertIn(') Z ', Path(f'/proc/{p.pid}/stat').read_text())
             (Path(temp) / 'ram').touch()                 # the next migration reaches RAM
             time.sleep(1.5)
             self.assertNotIn('migrate_cancel', (Path(temp) / 'calls').read_text())

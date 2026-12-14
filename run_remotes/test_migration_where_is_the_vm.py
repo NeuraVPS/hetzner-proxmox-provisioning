@@ -294,7 +294,7 @@ _firestore_update_servers() {{ echo "FS $*" >> $T/did; {write}; }}
                 self.assertEqual('2a01:4f9:2:2::2' in self.did, True)
 
     def test_never_0_without_knowing_which_node_to_check(self):
-        for kw in ({'fsfail': True}, {'fs': ''}, {'fs': '0000001-A 0000002-B'}):
+        for kw in ({'fsfail': True}, {'fs': ''}, {'fs': '0000001-A 0000002-B'}, {'fs': '-'}):        # '-' = document without nodeId
             r = self.branch('PRESENT running -', **kw)
             self.assertEqual(r.returncode, 88, r.stderr)
             self.assertEqual(self.did, '')
