@@ -1369,6 +1369,111 @@ sys.exit(0)
 PY
 }
 
+# ----- ¿Dónde está la VM? ------------------------------------------------------
+# `qm config` falla igual si la VM no existe que si el nodo no contesta, y tomar
+# lo segundo por lo primero manda las rutas y Firestore a una copia residual con
+# el original vivo. Aquí «no está» solo se dice con prueba: el nodo contesta,
+# /etc/pve está montado, no hay config y no hay ningún QEMU con ese número.
+# → «PRESENT <qmpstatus> <lock|->» | «ABSENT» | «ORPHAN» (QEMU sin config) | «UNREADABLE»
+_vm_probe() {   # <src_ssh|dst_ssh>
+  local out
+  out=$("$1" "V='${VMID}'"'
+    c=/etc/pve/qemu-server/$V.conf
+    [ -r /etc/pve/.version ] && [ -d /etc/pve/qemu-server/ ] && command -v pgrep >/dev/null || exit 3
+    if [ -e "$c" ]; then
+      s=$(qm status "$V" --verbose) || exit 4
+      q=$(printf "%s\n" "$s" | sed -n "s/^qmpstatus: //p"); [ -n "$q" ] || q=$(printf "%s\n" "$s" | sed -n "s/^status: //p")
+      l=$(sed -n "/^\[/q; s/^lock: //p" "$c") || exit 5
+      [ -n "$q" ] && echo "NVX PRESENT $q ${l:--}"
+    else
+      pgrep -f "^[^ ]*kvm -id $V " >/dev/null; r=$?    # solo el 1 prueba que no hay ninguno; 2 y 3 son errores de pgrep
+      [ "$r" = 0 ] && echo "NVX ORPHAN"; [ "$r" = 1 ] && echo "NVX ABSENT"
+    fi' 2>/dev/null | tr -d '\r' | sed -n 's/^NVX //p' | head -n1) || true
+  printf '%s\n' "${out:-UNREADABLE}"
+}
+_vm_probe_sure() {   # <src_ssh|dst_ssh>: insiste antes de rendirse
+  local i r=UNREADABLE
+  for ((i=0; i<VM_PROBE_TRIES; i++)); do
+    (( i > 0 )) && sleep "$VM_PROBE_WAIT_S"
+    r=$(_vm_probe "$1"); [[ "$r" != UNREADABLE ]] && break
+  done
+  printf '%s\n' "$r"
+}
+# Tras remote_migrate. $1 = 1 si la cancelamos nosotros: entonces no basta con
+# que haya una config, la VM tiene que verse EN MARCHA en el nodo que se elija.
+# → «moved …» (solo está en el destino) | «kept …» (sigue en el origen) | «uncertain …»
+_migration_verdict() {
+  local cancelled="$1" s d i v=""
+  for ((i=0; i<12; i++)); do
+    s=$(_vm_probe_sure src_ssh); d=$(_vm_probe_sure dst_ssh)
+    case "$s|$d" in
+      "ABSENT|PRESENT "*)
+        if [[ "$d" == "PRESENT stopped migrate" ]]; then v=uncertain
+        elif [[ "$cancelled" == 1 && "$d" != "PRESENT running "* ]]; then v=uncertain
+        else v=moved; fi ;;
+      "PRESENT "*)
+        # Lock puesto = la tarea puede seguir viva. Y el destino tiene que cuadrar: sin
+        # nada, o con una copia parada. Ilegible, con un QEMU suelto o con la VM en otro
+        # estado, el origen ya no es prueba de nada. Tras un traslado en caliente, una
+        # VM parada en los dos lados tampoco dice cuál es la buena.
+        v=uncertain
+        if [[ "$s" != *" migrate" && ( "$d" == ABSENT || "$d" == "PRESENT stopped "* ) ]]; then
+          if [[ "$s" == "PRESENT running "* ]]; then v=kept
+          elif [[ "$cancelled" != 1 && ( -z "${ONLINE_FLAG:-}" || "$d" == ABSENT ) ]]; then v=kept; fi
+        fi ;;
+      *) v=uncertain ;;
+    esac
+    # Lo ilegible ya se ha reintentado; lo demás puede ser un paso intermedio.
+    [[ "$v" != uncertain || "$s$d" == *UNREADABLE* ]] && break
+    sleep 5
+  done
+  printf '%s origen %s: %s; destino %s: %s\n' "$v" "$SRC_NODE" "$s" "$DST_NODE" "$d"
+}
+# ¿Había empezado ya el corte temprano (ruta de esta base + Firestore → destino)?
+_cut_started() {
+  [[ -n "${CUT_DIR:-}" && ( -e "$CUT_DIR/fs.go" || -e "$CUT_DIR/commit.done" ) ]] && echo si || echo no
+}
+_uncertain() {
+  local cut
+  MIGRATION_UNCERTAIN=1
+  cut="corte_iniciado=$(_cut_started)"
+  _log_to_file ERROR "MIGRATION_UNCERTAIN vm=${VMID} ${cut}: $*; exit ${EXIT_UNCERTAIN}"
+  if [[ "$cut" == *=si ]]; then
+    cut+=" (OJO: antes de esto la VM se anunció en ${DST_NODE}; la ruta de esta base y Firestore YA apuntan, o están a punto, a ${DST_NODE}: $(cat "$CUT_DIR/commit.done" 2>/dev/null || echo 'sin terminar'))"
+  else
+    cut+=" (rutas y Firestore, como estaban antes de empezar)"
+  fi
+  printf '❌ %s\n' "MIGRATION_UNCERTAIN vm=${VMID} ${cut}: $*. A partir de aquí NO se toca nada: ni rutas, ni nodeId, ni 'qm start', ni se ha borrado ninguna copia. NO reintentar ni arrancar nada. Mirar 'qm status ${VMID} --verbose' y 'qm config ${VMID}' en ${SRC_NODE} y en ${DST_NODE}, y qué nodeId dice Firestore. Si la VM sigue en el origen puede haberse quedado sin hookscript: qm set ${VMID} --hookscript ${HOOKSCRIPT}." >&2
+  exit "$EXIT_UNCERTAIN"
+}
+
+# state.json dice que la VM ya está en el destino, y state.json puede ir por
+# detrás. Antes de escribir nodeId hace falta verla allí AHORA y, si Firestore la
+# tiene en otro nodo, ver que en ese ya no está. rc 1 = no se sabe qué dice Firestore.
+_eqdst_prove() {   # <nodo destino>
+  local other d s ips
+  DST_NODE="$1"; SRC_NODE="(desconocido)"
+  other=$(python3 - "$VMID" <<'PY' 2>/dev/null
+import os, sys, firebase_admin
+from firebase_admin import credentials, firestore
+firebase_admin.initialize_app(credentials.Certificate(os.environ.get("FIREBASE_CREDENTIALS_FILE", "/etc/firebase-credentials.json")))
+db = firestore.client()
+n = [(d.to_dict() or {}).get("nodeId") or "-" for d in db.collection("servers").where(filter=firestore.FieldFilter("proxmoxId", "==", int(sys.argv[1]))).stream()]
+print(n[0] if len(n) == 1 else f"?{len(n)}")
+PY
+) || return 1
+  [[ -n "$other" && "$other" != \?* ]] || return 1
+  [[ "$other" == "$DST_NODE" || "$other" == - ]] && other=""
+  ips=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2],"-"), d.get(sys.argv[3],"-"))' "$PVE_NODES_FILE" "$DST_NODE" "$other" 2>/dev/null) || ips="- -"
+  read -r DST_IPV6 SRC_IPV6 <<<"$ips"; [[ -n "$other" ]] && SRC_NODE="$other"
+  SSH_CTL_DIR=$(mktemp -d -t mvm.XXXXXX)
+  d=$(_vm_probe_sure dst_ssh); s=ABSENT
+  [[ -n "$other" ]] && s=$(_vm_probe_sure src_ssh)
+  _ssh_close
+  [[ "$d" == "PRESENT "* && "$d" != "PRESENT stopped migrate" && "$s" == ABSENT ]] \
+    || _uncertain "el estado de esta base la da ya en ${DST_NODE}, pero en vivo no se confirma. Destino ${DST_NODE}: ${d}; Firestore dice ${SRC_NODE}: ${s}"
+}
+
 # Deferred from the resolver: state.json says VM is already in dest's /64,
 # but Firestore may still be stale (e.g. previous run was interrupted between
 # NAT sync and the Firestore update). Reconcile the doc and exit before any
@@ -1400,7 +1505,9 @@ PY
     # sí cambian; la dirección no cambia nunca al migrar.
     _rc_fs_args=(--vmid "$VMID" --node-id "$RC_DST_NODE")
     _info "Se reconcilia nodeId pero NO ipv6: la dirección no depende del nodo."
-    if _firestore_update_servers "${_rc_fs_args[@]}" 2>/dev/null; then
+    if ! _eqdst_prove "$RC_DST_NODE"; then
+      _warn "No se pudo leer en Firestore en qué nodo está la VM ${VMID}: no escribo nada; check /etc/firebase-credentials.json."
+    elif _firestore_update_servers "${_rc_fs_args[@]}" 2>/dev/null; then
       _ok "Firestore reconciled (or was already up-to-date)."
     else
       _warn "Firestore reconcile failed; check /etc/firebase-credentials.json."
@@ -1430,70 +1537,6 @@ PY
 fi
 
 
-
-# ----- ¿Dónde está la VM? ------------------------------------------------------
-# `qm config` falla igual si la VM no existe que si el nodo no contesta, y tomar
-# lo segundo por lo primero manda las rutas y Firestore a una copia residual con
-# el original vivo. Aquí «no está» solo se dice con prueba: el nodo contesta,
-# /etc/pve está montado, no hay config y no hay ningún QEMU con ese número.
-# → «PRESENT <qmpstatus> <lock|->» | «ABSENT» | «ORPHAN» (QEMU sin config) | «UNREADABLE»
-_vm_probe() {   # <src_ssh|dst_ssh>
-  local out
-  out=$("$1" "V='${VMID}'"'
-    c=/etc/pve/qemu-server/$V.conf
-    [ -r /etc/pve/.version ] && [ -d /etc/pve/qemu-server/ ] && command -v pgrep >/dev/null || exit 3
-    if [ -e "$c" ]; then
-      s=$(qm status "$V" --verbose) || exit 4
-      q=$(printf "%s\n" "$s" | sed -n "s/^qmpstatus: //p"); [ -n "$q" ] || q=$(printf "%s\n" "$s" | sed -n "s/^status: //p")
-      l=$(sed -n "/^\[/q; s/^lock: //p" "$c") || exit 5
-      [ -n "$q" ] && echo "NVX PRESENT $q ${l:--}"
-    elif pgrep -f "^[^ ]*kvm -id $V " >/dev/null; then echo "NVX ORPHAN"
-    else echo "NVX ABSENT"; fi' 2>/dev/null | tr -d '\r' | sed -n 's/^NVX //p' | head -n1) || true
-  printf '%s\n' "${out:-UNREADABLE}"
-}
-_vm_probe_sure() {   # <src_ssh|dst_ssh>: insiste antes de rendirse
-  local i r=UNREADABLE
-  for ((i=0; i<VM_PROBE_TRIES; i++)); do
-    (( i > 0 )) && sleep "$VM_PROBE_WAIT_S"
-    r=$(_vm_probe "$1"); [[ "$r" != UNREADABLE ]] && break
-  done
-  printf '%s\n' "$r"
-}
-# Tras remote_migrate. $1 = 1 si la cancelamos nosotros: entonces no basta con
-# que haya una config, la VM tiene que verse EN MARCHA en el nodo que se elija.
-# → «moved …» (solo está en el destino) | «kept …» (sigue en el origen) | «uncertain …»
-_migration_verdict() {
-  local cancelled="$1" s d i v=""
-  for ((i=0; i<12; i++)); do
-    s=$(_vm_probe_sure src_ssh); d=$(_vm_probe_sure dst_ssh)
-    case "$s|$d" in
-      "ABSENT|PRESENT "*)
-        if [[ "$d" == "PRESENT stopped migrate" ]]; then v=uncertain
-        elif [[ "$cancelled" == 1 && "$d" != "PRESENT running "* ]]; then v=uncertain
-        else v=moved; fi ;;
-      "PRESENT "*)
-        # Lock puesto = la tarea puede seguir viva. Y si en el destino hay algo que
-        # no esté parado, el origen ya no es prueba de nada.
-        if [[ "$s" == *" migrate" || ( "$d" == "PRESENT "* && "$d" != "PRESENT stopped "* ) ]]; then v=uncertain
-        elif [[ "$cancelled" == 1 && "$s" != "PRESENT running "* ]]; then v=uncertain
-        else v=kept; fi ;;
-      *) v=uncertain ;;
-    esac
-    # Lo ilegible ya se ha reintentado; lo demás puede ser un paso intermedio.
-    [[ "$v" != uncertain || "$s$d" == *UNREADABLE* ]] && break
-    sleep 5
-  done
-  printf '%s origen %s: %s; destino %s: %s\n' "$v" "$SRC_NODE" "$s" "$DST_NODE" "$d"
-}
-_uncertain() {
-  local cut=""
-  MIGRATION_UNCERTAIN=1
-  [[ -n "$CUT_DIR" && -e "$CUT_DIR/commit.done" ]] \
-    && cut=" OJO: antes de esto la VM se anunció en ${DST_NODE}, y las rutas y Firestore YA apuntan allí ($(cat "$CUT_DIR/commit.done"))."
-  _log_to_file ERROR "MIGRATION_UNCERTAIN vm=${VMID}: $*"
-  printf '❌ %s\n' "MIGRATION_UNCERTAIN vm=${VMID}: $*. No se sabe con certeza dónde corre la VM, así que a partir de aquí NO se toca nada: ni rutas, ni nodeId, ni 'qm start', ni se ha borrado ninguna copia. NO reintentar ni arrancar nada. Mirar 'qm status ${VMID} --verbose' y 'qm config ${VMID}' en ${SRC_NODE} y en ${DST_NODE}, y qué nodeId dice Firestore. Si la VM sigue en el origen puede haberse quedado sin hookscript: qm set ${VMID} --hookscript ${HOOKSCRIPT}.${cut}" >&2
-  exit "$EXIT_UNCERTAIN"
-}
 
 # Corte medido por Proxmox, contra el techo. Vacío = bien; si no, qué pasa.
 _cut_problem() {   # <registro de remote_migrate>
@@ -2741,6 +2784,7 @@ _vm_name=$(dst_ssh "qm config '${VMID}'" 2>/dev/null | sed -n 's/^name:[[:space:
 if [[ "$_vm_name" == E-* ]]; then _balloon_mark; fi
 
 NAT_OK=0
+FS_OK=0
 if [[ -x "$SYNC_BASE_NAT" ]]; then
   _info "Reconciling local NAT via $SYNC_BASE_NAT sync ${VMID} ${EXPECTED_VM_IPV6} node=${DST_NODE}…"
   _nat_rc=0
@@ -2774,6 +2818,7 @@ if (( NAT_OK == 1 )); then
   fs_args=(--vmid "$VMID" --node-id "$DST_NODE" --ipv6 "$EXPECTED_VM_IPV6")
   if _firestore_update_servers "${fs_args[@]}"; then
     _ok "Firestore updated."
+    FS_OK=1
   else
     _warn "Firestore update failed. Re-run migrate_vm.sh ${VMID} ${NEW_NODE_NUM} to retry."
   fi
@@ -2947,6 +2992,10 @@ if (( GUEST_REBOOTED == 1 )); then
 fi
 
 if [[ -n "$CUT_PROBLEM" ]]; then
+  # 87 afirma que todo lo demás quedó bien: solo si se ha comprobado.
+  if (( NAT_OK == 0 || FS_OK == 0 )) || [[ "$DST_STATUS" != running ]]; then
+    _uncertain "${CUT_PROBLEM}, y además la conciliación NO está confirmada: la VM está en ${DST_NODE} (${DST_STATUS:-estado desconocido}), rutas de esta base al día: $( ((NAT_OK)) && echo sí || echo NO), Firestore al día: $( ((FS_OK)) && echo sí || echo NO)"
+  fi
   # Como el 86: el traslado está HECHO y no se reintenta, pero no es un éxito limpio.
   _log_to_file ERROR "CUT_OVER_CEILING vm=${VMID} ${SRC_NODE} → ${DST_NODE}: ${CUT_PROBLEM}; exit ${EXIT_CUT_OVER}"
   printf '❌ %s\n' "CUT_OVER_CEILING vm=${VMID}: ${CUT_PROBLEM}. La VM ya está en el destino ${DST_NODE}, en marcha, con rutas y Firestore al día. NO reintentar ni devolverla. Comprobar si al cliente se le cortó algo (RDP, bróker)." >&2

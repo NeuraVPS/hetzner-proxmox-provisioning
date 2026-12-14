@@ -428,7 +428,9 @@ def main():
             log("vm%d -> %s : FALLO rc=%d" % (vmid, dest[0], r.returncode))
             log("  ultimas lineas: %s" %
                 " | ".join((r.stdout + r.stderr).strip().split("\n")[-3:])[:300])
-            return 1
+            # 87 = ya está en el destino, con un corte largo o sin medir; 88 = no se
+            # sabe dónde corre: no tocar. El código sale tal cual para no perderlo.
+            return r.returncode if r.returncode in (87, 88) else 1
         log("vm%d -> %s : OK" % (vmid, dest[0]))
         if dest[2]:
             reservado[dest[0]] = reservado.get(dest[0], 0.0) + 100.0 * g / dest[2]

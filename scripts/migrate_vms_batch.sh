@@ -78,6 +78,9 @@ declare -a NODE_MIGRATIONS=()  # accumulated "SRC:DST" specs from -n
 PER_NODE=1
 MAX_TOTAL=8
 LOG_DIR="${LOG_DIR:-/var/log/migrate_vm}"
+# VMs que el defrag no vuelve a elegir (SKIP_FILE de neuravps-defrag.py): aquí se
+# apuntan las que acaban con rc 87 u 88.
+EXCLUDE_FILE="${EXCLUDE_FILE:-/var/lib/neuravps-defrag-skip.txt}"
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 MIGRATE_SCRIPT="${MIGRATE_SCRIPT:-$SCRIPT_DIR/migrate_vm.sh}"
 # Online-migration cutover downtime (s) handed to every child migrate_vm.sh.
@@ -636,6 +639,14 @@ if (( ${#JOBS[@]} == 0 )); then
   exit 0
 fi
 
+# Una VM repetida se volvería a lanzar al acabar la primera vez, aunque hubiera
+# acabado en «no tocar» (88) o ya movida (86/87). No hay orden buena: no se empieza.
+dup=$(printf '%s\n' "${JOBS[@]}" | cut -d'|' -f1 | sort -n | uniq -d | tr '\n' ' ')
+if [[ -n "$dup" ]]; then
+  log "REJECTED: vmid repetido en la entrada: ${dup}— no se ha lanzado ningún traslado"
+  exit 2
+fi
+
 TOTAL_JOBS=${#JOBS[@]}
 log "Parsed ${#JOBS[@]} job(s), skipped=$skipped, per_node=$PER_NODE max_total=$MAX_TOTAL"
 log "Master log:  $MASTER_LOG"
@@ -841,7 +852,19 @@ while (( ${#pending[@]} > 0 || ${#pid_meta[@]} > 0 )); do
       # 87 = the cutover was longer than the ceiling (or unmeasured): VM on dest,
       # fine. 88 = nobody knows where the VM runs: nothing touched, look by hand.
       (( jrc == 87 )) && jnote=" note=cut-over-ceiling-vm-on-dest"
-      (( jrc == 88 )) && jnote=" note=uncertain-do-not-touch"
+      if (( jrc == 88 )); then
+        jnote=" note=uncertain-do-not-touch"
+        grep -q "MIGRATION_UNCERTAIN vm=${jvmid} corte_iniciado=si" "$jlog" 2>/dev/null && jnote+="-cut-started"
+      fi
+      # Ya, y no al final: si el lote muere antes de acabar, el siguiente defrag no
+      # debe volver a elegir una VM de la que no se sabe dónde está.
+      if (( jrc == 87 || jrc == 88 )); then
+        if { echo "$jvmid" >> "$EXCLUDE_FILE" && sync "$EXCLUDE_FILE"; } 2>/dev/null; then
+          log "EXCLUDED vmid=$jvmid rc=$jrc en $EXCLUDE_FILE"
+        else
+          log "ALERTA: no se pudo apuntar vmid=$jvmid rc=$jrc en $EXCLUDE_FILE: el defrag podría volver a elegirla"
+        fi
+      fi
       log "FAIL     vmid=$jvmid src=$jsrc dst=$jdst rc=$jrc log=$jlog$jnote"
       {
         echo

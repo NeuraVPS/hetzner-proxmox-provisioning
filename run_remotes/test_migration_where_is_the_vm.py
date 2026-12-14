@@ -21,7 +21,7 @@ def between(a, b, text=TEXT):
 
 
 CONSTS = '\n'.join(re.findall(r'^EXIT_\w+=\d+', TEXT, re.M))
-FUNCS = '\n'.join(map(func, ('_vm_probe', '_vm_probe_sure', '_migration_verdict', '_uncertain', '_cut_problem',
+FUNCS = '\n'.join(map(func, ('_vm_probe', '_vm_probe_sure', '_migration_verdict', '_cut_started', '_uncertain', '_eqdst_prove', '_cut_problem',
                              '_descendants', '_kill_job', '_rollback')))
 AFTER = between('  _migrate_log="$SSH_CTL_DIR', '  # Corte temprano de respaldo')
 BEFORE = between('_pre_src=$(_vm_probe_sure src_ssh)', '# ----- Migration phase')
@@ -36,7 +36,7 @@ class Shell(unittest.TestCase):
             r = subprocess.run(['bash', '-c', f'''set -euo pipefail
 T={shlex.quote(t)}; SSH_CTL_DIR=$T; CUT_DIR=$T; VMID=857 SRC_NODE=ORIGEN DST_NODE=DESTINO HOOKSCRIPT=h
 {CONSTS}
-VM_PROBE_TRIES=2 VM_PROBE_WAIT_S=0 MIGRATE_DOWNTIME=30 MIGRATE_DOWNTIME_INITIAL=1 ONLINE_FLAG=--online
+VM_PROBE_TRIES=2 VM_PROBE_WAIT_S=0 MIGRATE_DOWNTIME=30 MIGRATE_DOWNTIME_INITIAL=1 ONLINE_FLAG=--online NAT_OK=1 FS_OK=1 DST_STATUS=running
 MIGRATION_DONE=0 MIGRATION_UNCERTAIN=0 CUT_PROBLEM="" HOOKSCRIPT_DETACHED=1 TOKEN_CREATED=1 SYNC_BASE_NAT=$T/nat
 printf '#!/bin/sh\\necho NAT "$@" >> %s/did\\n' "$T" > $T/nat; chmod +x $T/nat; : > $T/did
 _log_to_file() {{ :; }}; _die() {{ echo "DIE $*"; exit 1; }}; _warn() {{ echo "WARN $*"; }}; _info() {{ :; }}; _ok() {{ echo "OK $*"; }}
@@ -67,6 +67,8 @@ _vm_probe src_ssh''').stdout.strip()
                 ('printf "lock: migrate\\nname: x\\n[snap]\\nlock: otro\\n" > $T/pve/qemu-server/857.conf', 'PRESENT running migrate'),
                 ('printf "name: x\\n[snap]\\nlock: otro\\n" > $T/pve/qemu-server/857.conf', 'PRESENT running -'),
                 ("printf '#!/bin/sh\\nexit 0\\n' > $T/bin/pgrep", 'ORPHAN'),
+                ("printf '#!/bin/sh\\nexit 3\\n' > $T/bin/pgrep", 'UNREADABLE'),                   # pgrep itself failed: proves nothing
+                ("printf '#!/bin/sh\\nexit 2\\n' > $T/bin/pgrep", 'UNREADABLE'),
                 ('rm $T/pve/.version', 'UNREADABLE'),                                       # pmxcfs down: no config is not «absent»
                 (conf + "; printf '#!/bin/sh\\nexit 255\\n' > $T/bin/qm", 'UNREADABLE'),
                 ('src_ssh() { return 255; }', 'UNREADABLE'),
@@ -76,8 +78,8 @@ _vm_probe src_ssh''').stdout.strip()
 
 
 class VerdictTests(Shell):
-    def verdict(self, src, dst, cancelled):
-        return self.sh(f'''_vm_probe() {{ if [[ $1 == src_ssh ]]; then echo "{src}"; else echo "{dst}"; fi; }}
+    def verdict(self, src, dst, cancelled, online='--online'):
+        return self.sh(f'''ONLINE_FLAG={online}; _vm_probe() {{ if [[ $1 == src_ssh ]]; then echo "{src}"; else echo "{dst}"; fi; }}
 _migration_verdict {cancelled}''').stdout.split()[0]
 
     def test_table(self):
@@ -94,13 +96,21 @@ _migration_verdict {cancelled}''').stdout.split()[0]
                 ('ABSENT', 'ABSENT', 'uncertain', 'uncertain'),
                 (run, 'ABSENT', 'kept', 'kept'),
                 (run, lock, 'kept', 'kept'),
-                (run, 'UNREADABLE', 'kept', 'kept'),
+                (run, 'UNREADABLE', 'uncertain', 'uncertain'),          # both nodes have to agree
+                (run, 'ORPHAN', 'uncertain', 'uncertain'),
+                (run, stop, 'kept', 'kept'),
+                (stop, 'UNREADABLE', 'uncertain', 'uncertain'),
+                (stop, stop, 'uncertain', 'uncertain'),
                 (run, run, 'uncertain', 'uncertain'),
                 (stop, run, 'uncertain', 'uncertain'),
                 (stop, 'ABSENT', 'kept', 'uncertain'),
                 ('PRESENT running migrate', lock, 'uncertain', 'uncertain')):
             with self.subTest(src=src, dst=dst):
                 self.assertEqual((self.verdict(src, dst, 0), self.verdict(src, dst, 1)), (plain, cancelled))
+
+    def test_offline_move_that_failed_stays_on_source(self):
+        self.assertEqual(self.verdict('PRESENT stopped -', 'PRESENT stopped migrate', 0, '""'), 'kept')
+        self.assertEqual(self.verdict('PRESENT stopped -', 'UNREADABLE', 0, '""'), 'uncertain')
 
     def test_a_step_in_between_is_given_time(self):
         r = self.sh('''_vm_probe() { if [[ $1 == dst_ssh ]]; then echo "PRESENT stopped migrate"; return; fi
@@ -194,6 +204,23 @@ class CutTests(Shell):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(want, r.stdout) if want else self.assertEqual(r.stdout, '')
 
+    def test_87_needs_a_confirmed_reconciliation(self):
+        for broken in ('NAT_OK=0', 'FS_OK=0', 'DST_STATUS=stopped', 'DST_STATUS='):
+            r = self.sh(f'CUT_PROBLEM="el corte duró 64000 ms"; {broken}\n{END}')
+            self.assertEqual(r.returncode, 88, broken)
+            self.assertIn('64000 ms', r.stderr)
+            self.assertIn('NO está confirmada', r.stderr)
+            self.assertNotIn('al día. NO reintentar ni devolverla', r.stderr)
+        self.assertRegex(TEXT, r'if _firestore_update_servers "\$\{fs_args\[@\]\}"; then\n +_ok "Firestore updated."\n +FS_OK=1\n')
+
+    def test_88_says_whether_the_early_cutover_had_started(self):
+        for touch, want in ((':', 'no'), (': > $T/fs.go', 'si'), ('echo "rarp 12:00" > $T/commit.done', 'si')):
+            r = self.sh(f'_log_to_file() {{ echo "LOG $*"; }}; {touch}; _uncertain x')
+            self.assertEqual(r.returncode, 88)
+            self.assertIn(f'vm=857 corte_iniciado={want}', r.stdout)
+            self.assertIn(f'MIGRATION_UNCERTAIN vm=857 corte_iniciado={want}', r.stderr)
+            self.assertEqual('YA apuntan' in r.stderr, want == 'si')
+
     def test_exit_code_and_position(self):
         self.assertEqual(self.sh(f'CUT_PROBLEM="x"\n{END}').returncode, 87)
         self.assertEqual(self.sh(f'{END}\necho ok').stdout, 'ok\n')
@@ -201,13 +228,121 @@ class CutTests(Shell):
         self.assertLess(TEXT.index('exit "$EXIT_GUEST_REBOOTED"'), TEXT.index('exit "$EXIT_CUT_OVER"'))
 
     def test_batch_does_not_count_it_as_success(self):
-        block = between('    if (( jrc == 0 )); then\n      ok_count', '      {\n        echo\n', BATCH) + '\n    fi'
+        block = 'EXCLUDE_FILE=/dev/null\n' + between('    if (( jrc == 0 )); then\n      ok_count', '      {\n        echo\n', BATCH) + '\n    fi'
         for rc, note in ((0, None), (1, ''), (86, 'guest-rebooted-vm-on-dest'), (87, 'cut-over-ceiling-vm-on-dest'), (88, 'uncertain-do-not-touch')):
             r = subprocess.run(['bash', '-c', f'set -eu\nlog() {{ echo "$*"; }}\nok_count=0 fail_count=0 jrc={rc} jvmid=1 jsrc=a jdst=b jlog=c\n{block}\necho "$ok_count $fail_count"'],
                                capture_output=True, text=True)
             self.assertTrue(r.stdout.endswith('1 0\n' if rc == 0 else '0 1\n'), r.stdout + r.stderr)
             if note:
                 self.assertIn('note=' + note, r.stdout)
+
+
+class AlreadyThereTests(Shell):
+    """state.json says «already on dest»: the real branch, with a fake Firestore."""
+    FAKE = '''import os,sys
+class _D:
+    def __init__(s,n): s.n=n
+    def to_dict(s): return {"nodeId": s.n}
+class _Q:
+    def collection(s,*a): return s
+    def where(s,**k): return s
+    def stream(s): return [_D(x) for x in os.environ["FSNODE"].split()]
+def client(): return _Q()
+def FieldFilter(*a): return a
+'''
+
+    def branch(self, dst, src='ABSENT', fs='0000001-A', fsfail=False):
+        block = between('if (( SRC_EQ_DST == 1 )); then', '\n# Corte medido por Proxmox')
+        return self.sh(f'''mkdir -p $T/py/firebase_admin; export PYTHONPATH=$T/py FSNODE="{fs}"
+cat > $T/py/firebase_admin/__init__.py <<'P'
+def initialize_app(*a): {'raise SystemExit(1)' if fsfail else 'pass'}
+P
+echo 'def Certificate(*a): pass' > $T/py/firebase_admin/credentials.py
+cat > $T/py/firebase_admin/firestore.py <<'P'
+{self.FAKE}P
+echo '{{"0000001-A":"2a01:4f9:1:1::2","0000002-B":"2a01:4f9:2:2::2"}}' > $T/nodes.json
+SRC_EQ_DST=1 NEW_NODE_NUM=2 PVE_NODES_FILE=$T/nodes.json BALLOON_PENDING_DIR=$T/bp
+unset SRC_IPV6 DST_IPV6 CUT_DIR SRC_NODE DST_NODE
+_vm_probe() {{ if [[ $1 == src_ssh ]]; then echo "PROBE $SRC_IPV6" >> $T/did; echo "{src}"; else echo "PROBE $DST_IPV6" >> $T/did; echo "{dst}"; fi; }}
+_firestore_update_servers() {{ echo "FS $*" >> $T/did; }}
+{block}''')
+
+    def test_writes_node_only_with_live_proof(self):
+        run = 'PRESENT running -'
+        for dst, src, fs, rc, writes in (
+                (run, 'ABSENT', '0000001-A', 0, True),
+                (run, 'never', '0000002-B', 0, True),                        # Firestore already right: no other node to look at
+                ('PRESENT stopped -', 'ABSENT', '0000001-A', 0, True),
+                ('UNREADABLE', 'UNREADABLE', '0000001-A', 88, False),       # Codex, 2026-12-14: both ssh dead → used to write and exit 0
+                ('UNREADABLE', 'never', '0000002-B', 88, False),
+                ('ABSENT', run, '0000001-A', 88, False),                     # stale state.json
+                (run, 'UNREADABLE', '0000001-A', 88, False),
+                (run, run, '0000001-A', 88, False),
+                ('PRESENT stopped migrate', 'ABSENT', '0000001-A', 88, False),
+                (run, 'ABSENT', '0000099-X', 0, True)):
+            with self.subTest(dst=dst, src=src, fs=fs):
+                r = self.branch(dst, src, fs)
+                self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+                self.assertEqual('FS --vmid 857 --node-id 0000002-B' in self.did, writes)
+                self.assertEqual('2a01:4f9:2:2::2' in self.did, True)
+
+    def test_unreadable_firestore_writes_nothing(self):
+        for kw in ({'fsfail': True}, {'fs': ''}, {'fs': '0000001-A 0000002-B'}):
+            r = self.branch('PRESENT running -', **kw)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn('FS', self.did)
+            self.assertIn('no escribo nada', r.stdout)
+
+
+class BatchTests(unittest.TestCase):
+    """The real batch with a fake migrator."""
+
+    def batch(self, pairs, rc, cut='no', exclude=None):
+        with tempfile.TemporaryDirectory() as t:
+            T = Path(t)
+            (T / 'nodes.json').write_text('{"0000001-A":"2a01:4f9:1:1::2","0000002-B":"2a01:4f9:2:2::2","0000003-C":"2a01:4f9:3:3::2"}')
+            (T / 'state.json').write_text('{}')
+            (T / 'mig').write_text(f'#!/bin/bash\necho "$1 $2 excl=$(tr "\\n" "," < {t}/excl 2>/dev/null)" >> {t}/runs\n'
+                                   f'if [ "$1" = 857 ]; then echo "❌ MIGRATION_UNCERTAIN vm=857 corte_iniciado={cut}: x" >&2; exit {rc}; fi\n')
+            (T / 'mig').chmod(0o755)
+            (T / 'pairs').write_text(pairs)
+            code = re.sub(r'(?ms)^_resolve_pair\(\) \{.*?^\}', '_resolve_pair() { echo "0000001-A 000000$2-X"; }', BATCH)
+            (T / 'batch.sh').write_text(code)
+            env = {'PATH': '/usr/bin:/bin', 'HOME': t, 'MIGRATE_SCRIPT': f'{t}/mig', 'PVE_NODES_FILE': f'{t}/nodes.json', 'STATE_FILE': f'{t}/state.json',
+                   'SKIP_NODE_APT_UPGRADE': '1', 'EXCLUDE_FILE': exclude or f'{t}/excl'}
+            r = subprocess.run(['bash', f'{t}/batch.sh', '-f', f'{t}/pairs', '-c', '1', '-m', '1', '-l', f'{t}/log'],
+                               capture_output=True, text=True, env=env, timeout=60)
+            read = lambda n: (T / n).read_text() if (T / n).exists() else ''
+            return r, read('runs'), read('excl')
+
+    def test_repeated_vmid_is_rejected_before_anything_starts(self):
+        for rc in (87, 88, 0):
+            r, runs, _ = self.batch('5 2\n857 2\n857 3\n', rc)
+            self.assertEqual((r.returncode, runs), (2, ''), r.stdout + r.stderr)
+            self.assertIn('repetido en la entrada: 857', r.stdout)
+
+    def test_87_and_88_are_excluded_before_the_next_vm(self):
+        for rc in (87, 88):
+            r, runs, excl = self.batch('857 2\n5 2\n', rc)
+            self.assertEqual(excl, '857\n', r.stdout + r.stderr)
+            self.assertEqual(runs, '857 2 excl=\n5 2 excl=857,\n')
+            self.assertEqual(r.returncode, 1)
+
+    def test_other_results_are_not_excluded_here(self):
+        for rc in (0, 1, 86):
+            self.assertEqual(self.batch('857 2\n5 2\n', rc)[2], '')
+
+    def test_note_says_if_the_cutover_had_started(self):
+        for cut, note in (('no', 'note=uncertain-do-not-touch\n'), ('si', 'note=uncertain-do-not-touch-cut-started\n')):
+            self.assertIn(note, self.batch('857 2\n', 88, cut)[0].stdout)
+
+    def test_unwritable_exclusion_is_loud(self):
+        self.assertIn('ALERTA: no se pudo apuntar vmid=857', self.batch('857 2\n', 88, exclude='/no/existe')[0].stdout)
+
+    def test_the_defrag_shares_its_skip_list(self):
+        d = (ROOT / 'run_remotes/neuravps-defrag.py').read_text()
+        self.assertIn('"EXCLUDE_FILE": SKIP_FILE', d)
+        self.assertIn(re.search(r'SKIP_FILE = "([^"]+)"', d)[1], BATCH)
 
 
 class KillJobTests(Shell):

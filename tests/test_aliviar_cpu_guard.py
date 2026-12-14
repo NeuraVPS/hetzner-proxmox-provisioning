@@ -1,7 +1,10 @@
 """nvx-aliviar-nodo.py: guarda de CPU del destino (25/11/2026), igual que cpu_ok del defrag."""
 import importlib.util
 from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("aliviar", ROOT / "run_remotes/nvx-aliviar-nodo.py")
@@ -46,6 +49,25 @@ GENOA = ("AuthenticAMD", "25", "17", "1", "1", "1")
 TURIN = ("AuthenticAMD", "26", "2", "1", "1", "1")
 RAPHAEL = ("AuthenticAMD", "25", "97", "2", "1", "1")
 INTEL = ("GenuineIntel", "6", "183", "1", "0", "1")
+
+
+class CodigoDelMigrador(unittest.TestCase):
+    """14/12/2026: 87 (en destino, corte largo) y 88 (no se sabe dónde corre) salen tal cual."""
+
+    def sale(self, rc):
+        gib, n = 1024 ** 3, []
+        r = mock.Mock(returncode=rc, stdout="", stderr="")
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f, mock.patch.multiple(
+                al, NODES_FILE=f.name, hay_defrag=lambda: False, pool=lambda x: (90.0, 90 * gib, 100 * gib), uso_real=lambda x: {5: 15.0, 6: 10.0},
+                firestore=lambda: None, elige_destino=lambda *a: ("0000002-B", 10.0, 100.0), log=lambda *a: None), \
+                mock.patch.object(al.subprocess, "run", side_effect=lambda *a, **k: n.append(a) or r), \
+                mock.patch.object(sys, "argv", ["x", "0000001-A", "--ejecutar"]):
+            f.write('{"0000001-A": "::1"}'); f.flush()
+            return al.main(), len(n)
+
+    def test_conserva_87_y_88_y_para(self):
+        for rc, sale in ((87, 87), (88, 88), (86, 1), (1, 1), (255, 1)):
+            self.assertEqual(self.sale(rc), (sale, 1), rc)
 
 
 class CpuPermite(unittest.TestCase):
