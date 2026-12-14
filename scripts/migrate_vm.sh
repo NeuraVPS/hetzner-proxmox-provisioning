@@ -2438,7 +2438,8 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
   _cutover_settle
   _bbr_route_disarm
   if [[ "$_dt_result" == cancel* ]]; then
-    _warn "Migración cancelada por el techo de corte (${_dt_result#cancel }). Si Proxmox no pudo limpiar el destino, en ${DST_NODE} puede quedar una copia PARADA de la VM ${VMID}: comprobarlo antes de reintentar."
+    _w="Migración cancelada por el techo de corte (${_dt_result#cancel }). A Proxmox se le puede caer el túnel y dejar en ${DST_NODE} otra copia de la VM ${VMID}, parada y con «lock: migrate». Aquí NO se borra nada."
+    _warn "${_w} Comprobar, antes de reintentar o de quitarla: (1) 'qm status ${VMID}' en ${SRC_NODE}: running, sin lock y con todos sus discos; (2) Firestore la tiene en ${SRC_NODE}; (3) en ${DST_NODE}, 'qm config ${VMID}' y 'zfs list | grep vm-${VMID}-': parada y sin discos, snapshots ni keep ajenos a este intento. Si algo no cuadra, conservar las dos y escalar."
   fi
   [[ "$_migrate_rc" -eq 0 ]] || _die "pvesh remote_migrate failed."
   _ok "remote_migrate command returned."
