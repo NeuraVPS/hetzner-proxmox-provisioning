@@ -838,6 +838,10 @@ while (( ${#pending[@]} > 0 || ${#pid_meta[@]} > 0 )); do
       # never something to retry or roll back.
       jnote=""
       (( jrc == 86 )) && jnote=" note=guest-rebooted-vm-on-dest"
+      # 87 = the cutover was longer than the ceiling (or unmeasured): VM on dest,
+      # fine. 88 = nobody knows where the VM runs: nothing touched, look by hand.
+      (( jrc == 87 )) && jnote=" note=cut-over-ceiling-vm-on-dest"
+      (( jrc == 88 )) && jnote=" note=uncertain-do-not-touch"
       log "FAIL     vmid=$jvmid src=$jsrc dst=$jdst rc=$jrc log=$jlog$jnote"
       {
         echo

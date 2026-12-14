@@ -1816,7 +1816,7 @@ def main():
     record_recent_moves([v for v, *_ in verified])
 
     failed_vmids = []
-    rebooted = []
+    rebooted, long_cut, uncertain = [], [], []
     if fail:
         import glob
         el = sorted(glob.glob(f"{LOG_DIR}/errors-*.log"))
@@ -1830,17 +1830,22 @@ def main():
         # (GUEST_REBOOTED, Windows rebooted after the live move) are COMMITTED
         # on dest with Firestore already pointing there. Either way: skip-list,
         # no retry.
-        rebooted = sorted({int(m) for m in re.findall(
-            r"FAIL\s+vmid=(\d+)\s.*note=guest-rebooted", open(el[-1]).read())}) if el else []
+        rebooted, long_cut, uncertain = (
+            sorted({int(m) for m in re.findall(
+                r"FAIL\s+vmid=(\d+)\s.*note=" + note, open(el[-1]).read())}) if el else []
+            for note in ("guest-rebooted", "cut-over-ceiling", "uncertain"))
         log(f"ESCALACIÓN: {fail} migración(es) FAILED (vmids {failed_vmids}) — "
             f"añadidas a skip-list; la cadena CONTINÚA con el resto (operador "
             f"2026-07-13). Casi siempre siguen en origen (rollback); las "
-            f"MIGRATION_DEGRADED y las rc=86 ya están en destino"
-            + (f" — Windows se REINICIÓ tras migrar en: {rebooted}" if rebooted else ""))
+            f"MIGRATION_DEGRADED y las rc=86/87 ya están en destino"
+            + (f" — Windows se REINICIÓ tras migrar en: {rebooted}" if rebooted else "")
+            + (f" — corte por encima del techo o sin medir en: {long_cut}" if long_cut else "")
+            + (f" — NO SE SABE dónde corren, no tocar: {uncertain}" if uncertain else ""))
     db.collection("defrag_runs").document(run_id).update(
         {"executed": len(verified), "ok": ok, "fail": fail,
          "failedVmids": failed_vmids,
          "guestRebootedVmids": rebooted,
+         "longCutVmids": long_cut, "uncertainVmids": uncertain,
          "status": "done-with-failures" if fail else "done"})
     return 0
 

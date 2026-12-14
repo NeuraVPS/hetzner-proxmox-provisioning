@@ -216,6 +216,9 @@ GUEST_REBOOT_DEADLINE_S="${GUEST_REBOOT_DEADLINE_S:-300}"
 # whole migration (minutes) or more.
 GUEST_REBOOT_TOLERANCE_S="${GUEST_REBOOT_TOLERANCE_S:-120}"
 EXIT_GUEST_REBOOTED=86
+EXIT_CUT_OVER=87    # la VM está BIEN en el destino, pero el corte pasó del techo o no se sabe cuánto duró
+EXIT_UNCERTAIN=88   # no se sabe en qué nodo corre la VM: no se ha tocado ni la ruta, ni Firestore, ni la VM
+VM_PROBE_TRIES="${VM_PROBE_TRIES:-6}"; VM_PROBE_WAIT_S="${VM_PROBE_WAIT_S:-10}"   # lecturas antes de dar un nodo por ilegible
 
 # Controller state uses a non-blocking lock shared with the reconciler.
 # Retry before copying, or after routing has recovered; never in the cutover.
@@ -1428,6 +1431,79 @@ fi
 
 
 
+# ----- ¿Dónde está la VM? ------------------------------------------------------
+# `qm config` falla igual si la VM no existe que si el nodo no contesta, y tomar
+# lo segundo por lo primero manda las rutas y Firestore a una copia residual con
+# el original vivo. Aquí «no está» solo se dice con prueba: el nodo contesta,
+# /etc/pve está montado, no hay config y no hay ningún QEMU con ese número.
+# → «PRESENT <qmpstatus> <lock|->» | «ABSENT» | «ORPHAN» (QEMU sin config) | «UNREADABLE»
+_vm_probe() {   # <src_ssh|dst_ssh>
+  local out
+  out=$("$1" "V='${VMID}'"'
+    c=/etc/pve/qemu-server/$V.conf
+    [ -r /etc/pve/.version ] && [ -d /etc/pve/qemu-server/ ] && command -v pgrep >/dev/null || exit 3
+    if [ -e "$c" ]; then
+      s=$(qm status "$V" --verbose) || exit 4
+      q=$(printf "%s\n" "$s" | sed -n "s/^qmpstatus: //p"); [ -n "$q" ] || q=$(printf "%s\n" "$s" | sed -n "s/^status: //p")
+      l=$(sed -n "/^\[/q; s/^lock: //p" "$c") || exit 5
+      [ -n "$q" ] && echo "NVX PRESENT $q ${l:--}"
+    elif pgrep -f "^[^ ]*kvm -id $V " >/dev/null; then echo "NVX ORPHAN"
+    else echo "NVX ABSENT"; fi' 2>/dev/null | tr -d '\r' | sed -n 's/^NVX //p' | head -n1) || true
+  printf '%s\n' "${out:-UNREADABLE}"
+}
+_vm_probe_sure() {   # <src_ssh|dst_ssh>: insiste antes de rendirse
+  local i r=UNREADABLE
+  for ((i=0; i<VM_PROBE_TRIES; i++)); do
+    (( i > 0 )) && sleep "$VM_PROBE_WAIT_S"
+    r=$(_vm_probe "$1"); [[ "$r" != UNREADABLE ]] && break
+  done
+  printf '%s\n' "$r"
+}
+# Tras remote_migrate. $1 = 1 si la cancelamos nosotros: entonces no basta con
+# que haya una config, la VM tiene que verse EN MARCHA en el nodo que se elija.
+# → «moved …» (solo está en el destino) | «kept …» (sigue en el origen) | «uncertain …»
+_migration_verdict() {
+  local cancelled="$1" s d i v=""
+  for ((i=0; i<12; i++)); do
+    s=$(_vm_probe_sure src_ssh); d=$(_vm_probe_sure dst_ssh)
+    case "$s|$d" in
+      "ABSENT|PRESENT "*)
+        if [[ "$d" == "PRESENT stopped migrate" ]]; then v=uncertain
+        elif [[ "$cancelled" == 1 && "$d" != "PRESENT running "* ]]; then v=uncertain
+        else v=moved; fi ;;
+      "PRESENT "*)
+        # Lock puesto = la tarea puede seguir viva. Y si en el destino hay algo que
+        # no esté parado, el origen ya no es prueba de nada.
+        if [[ "$s" == *" migrate" || ( "$d" == "PRESENT "* && "$d" != "PRESENT stopped "* ) ]]; then v=uncertain
+        elif [[ "$cancelled" == 1 && "$s" != "PRESENT running "* ]]; then v=uncertain
+        else v=kept; fi ;;
+      *) v=uncertain ;;
+    esac
+    # Lo ilegible ya se ha reintentado; lo demás puede ser un paso intermedio.
+    [[ "$v" != uncertain || "$s$d" == *UNREADABLE* ]] && break
+    sleep 5
+  done
+  printf '%s origen %s: %s; destino %s: %s\n' "$v" "$SRC_NODE" "$s" "$DST_NODE" "$d"
+}
+_uncertain() {
+  local cut=""
+  MIGRATION_UNCERTAIN=1
+  [[ -n "$CUT_DIR" && -e "$CUT_DIR/commit.done" ]] \
+    && cut=" OJO: antes de esto la VM se anunció en ${DST_NODE}, y las rutas y Firestore YA apuntan allí ($(cat "$CUT_DIR/commit.done"))."
+  _log_to_file ERROR "MIGRATION_UNCERTAIN vm=${VMID}: $*"
+  printf '❌ %s\n' "MIGRATION_UNCERTAIN vm=${VMID}: $*. No se sabe con certeza dónde corre la VM, así que a partir de aquí NO se toca nada: ni rutas, ni nodeId, ni 'qm start', ni se ha borrado ninguna copia. NO reintentar ni arrancar nada. Mirar 'qm status ${VMID} --verbose' y 'qm config ${VMID}' en ${SRC_NODE} y en ${DST_NODE}, y qué nodeId dice Firestore. Si la VM sigue en el origen puede haberse quedado sin hookscript: qm set ${VMID} --hookscript ${HOOKSCRIPT}.${cut}" >&2
+  exit "$EXIT_UNCERTAIN"
+}
+
+# Corte medido por Proxmox, contra el techo. Vacío = bien; si no, qué pasa.
+_cut_problem() {   # <registro de remote_migrate>
+  local ms
+  ms=$(sed -nE 's/.*average migration speed: .* - downtime ([0-9]+) ms.*/\1/p' "$1" 2>/dev/null | tail -n1)
+  if [[ -z "$ms" ]]; then echo "el registro de Proxmox no dice cuánto duró el corte"
+  elif (( ms > MIGRATE_DOWNTIME * 1000 )); then echo "el corte duró ${ms} ms y el techo era de ${MIGRATE_DOWNTIME} s"
+  fi
+}
+
 _wait_status_dst() {
   local want="$1" timeout="${2:-60}" elapsed=0 cur
   while (( elapsed < timeout )); do
@@ -1845,7 +1921,7 @@ _cutover_arm() {
   VM_MAC=$(src_ssh "qm config '${VMID}'" 2>/dev/null | sed -n 's/^net0:.*=\(\([0-9A-Fa-f]\{2\}:\)\{5\}[0-9A-Fa-f]\{2\}\).*/\1/p' | head -1 | tr -d '\r' || true)
   if [[ -n "$VM_MAC" ]]; then
     dst_ssh "python3 - nvx-resume-watch '${VMID}' '${VM_MAC}' '${CUR_VM_IPV4}' '${RESUME_WATCH_TTL_S}'" \
-      <<<"$_RESUME_WATCH_PY" >"$CUT_DIR/watch.out" 2>&1 &
+      <<<"$_RESUME_WATCH_PY" >"$CUT_DIR/watch.out" 2>&1 9>&- &
     _CUT_WATCH_PID=$!
     local i
     for ((i=0; i<100; i++)); do grep -q '^ARMED' "$CUT_DIR/watch.out" 2>/dev/null && break; sleep 0.1; done
@@ -1858,9 +1934,9 @@ _cutover_arm() {
     _warn "No se pudo leer la MAC de net0 de la VM ${VMID}; sin vigía, el corte se hará al confirmar la migración (respaldo)."
   fi
   _firestore_update_servers --vmid "$VMID" --node-id "$DST_NODE" \
-    --wait-file "$CUT_DIR/fs.go" --wait-timeout "$RESUME_WATCH_TTL_S" >"$CUT_DIR/fs.out" 2>&1 &
+    --wait-file "$CUT_DIR/fs.go" --wait-timeout "$RESUME_WATCH_TTL_S" >"$CUT_DIR/fs.out" 2>&1 9>&- &
   _CUT_FS_PID=$!
-  _cutover_loop &
+  _cutover_loop 9>&- &
   _CUT_LOOP_PID=$!
 }
 
@@ -1873,7 +1949,7 @@ _cutover_settle() {
     # Deja terminar los anuncios (1,6 s) si ya reanudó; si no, lo para.
     local i; for ((i=0; i<30; i++)); do kill -0 "$_CUT_WATCH_PID" 2>/dev/null || break; sleep 0.1; done
     dst_ssh "pkill -f 'nvx-resume-watc[h] ${VMID} '" >/dev/null 2>&1 || true
-    kill "$_CUT_WATCH_PID" 2>/dev/null || true; wait "$_CUT_WATCH_PID" 2>/dev/null || true
+    _kill_job "$_CUT_WATCH_PID"
     _CUT_WATCH_PID=""
   fi
   local line
@@ -1889,9 +1965,27 @@ _cutover_settle() {
 # vivo lo que estuviera ejecutando, con el descriptor del cerrojo heredado: tras
 # una migración fallida, el escritor de Firestore lo retenía 4 h y cualquier
 # reintento moría con «Another migration is already running» (14/12/2026).
+# Alcanza a todos los descendientes (p. ej. dentro de una tubería) y los para
+# antes de contarlos, para que no nazca otro entre la cuenta y la señal. Además,
+# los trabajos en segundo plano se lanzan con el cerrojo cerrado (9>&-).
+_descendants() {
+  local p
+  for p in $(pgrep -P "$1" 2>/dev/null || true); do echo "$p"; _descendants "$p"; done
+}
 _kill_job() {
-  # shellcheck disable=SC2046  # varios PID, o ninguno
-  kill "$1" $(pgrep -P "$1" 2>/dev/null || true) 2>/dev/null || true
+  local i all="$1" now
+  kill -STOP "$1" 2>/dev/null || true
+  for ((i=0; i<20; i++)); do
+    now="$1 $(_descendants "$1" | tr '\n' ' ')"
+    [[ "$now" == "$all" ]] && break
+    all="$now"
+    # shellcheck disable=SC2086  # varios PID
+    kill -STOP $all 2>/dev/null || true
+  done
+  # shellcheck disable=SC2086
+  kill -TERM $all 2>/dev/null || true
+  # shellcheck disable=SC2086
+  kill -CONT $all 2>/dev/null || true
   wait "$1" 2>/dev/null || true
 }
 
@@ -1914,11 +2008,11 @@ _cutover_fs_reap() {
 # Para la vuelta atrás y la salida: que no quede nada colgando.
 _cutover_cleanup() {
   set +e
-  [[ -n "$_CUT_LOOP_PID" ]] && { kill "$_CUT_LOOP_PID" 2>/dev/null; wait "$_CUT_LOOP_PID" 2>/dev/null; }
+  [[ -n "$_CUT_LOOP_PID" ]] && _kill_job "$_CUT_LOOP_PID"
   [[ -n "$_CUT_FS_PID" && ! -e "${CUT_DIR}/fs.go" ]] && _kill_job "$_CUT_FS_PID"
   if [[ -n "$_CUT_WATCH_PID" ]]; then
     dst_ssh "pkill -f 'nvx-resume-watc[h] ${VMID} '" >/dev/null 2>&1
-    kill "$_CUT_WATCH_PID" 2>/dev/null; wait "$_CUT_WATCH_PID" 2>/dev/null
+    _kill_job "$_CUT_WATCH_PID"
   fi
   _CUT_LOOP_PID=""; _CUT_WATCH_PID=""
 }
@@ -1941,6 +2035,8 @@ WAS_STOPPED=0  # 1 if the source VM was stopped pre-migration (we started it tem
 # unreachable with every layer reporting success.
 MIGRATION_DEGRADED=0
 DEGRADED_REASON=""
+MIGRATION_UNCERTAIN=0   # 1 = no se sabe dónde corre la VM (ver _uncertain): la salida no toca nada suyo
+CUT_PROBLEM=""          # corte por encima del techo o sin medir: rc EXIT_CUT_OVER al final
 PRE_GUEST_BOOT=""   # Windows boot epoch read before a live move ("" = unknown)
 RESUMED_AT=""       # $SECONDS when the dest VM was seen running after it
 RESUMED_EPOCH=""    # same instant, epoch (BASE clock)
@@ -1955,6 +2051,12 @@ _rollback() {
   # hecha y algo posterior falla (antes el token se quedaba en ese caso).
   _bbr_route_disarm
   if (( MIGRATION_DONE == 1 )); then
+    _token_cleanup
+    _ssh_close
+    return
+  fi
+  if (( MIGRATION_UNCERTAIN == 1 )); then
+    # Ni hookscript, ni NAT, ni rutas: solo el token temporal, que es nuestro.
     _token_cleanup
     _ssh_close
     return
@@ -2004,16 +2106,22 @@ dst_ssh 'command -v qm && command -v pveum && command -v openssl' >/dev/null \
   || _die "Dest ${DST_NODE} (${DST_IPV6}) unreachable or missing qm/pveum/openssl"
 
 # ----- Idempotency: detect where the VM currently lives ------------------------
-# `qm config <vmid>` exits 0 iff VMID exists locally on that node.
+# «No está en el origen» tiene que estar PROBADO: es lo que autoriza a saltarse
+# la migración y apuntar Firestore y las rutas al destino.
+_pre_src=$(_vm_probe_sure src_ssh); _pre_dst=$(_vm_probe_sure dst_ssh)
+case "|${_pre_src}|${_pre_dst}|" in
+  *"|UNREADABLE|"*|*"|ORPHAN|"*) _uncertain "antes de empezar, origen ${SRC_NODE}: ${_pre_src}; destino ${DST_NODE}: ${_pre_dst}" ;;
+  "|ABSENT|PRESENT stopped migrate|") _uncertain "la única copia está en ${DST_NODE}, parada y con «lock: migrate»" ;;
+esac
 _vm_on_src=0; _vm_on_dst=0
-src_ssh "qm config '${VMID}' >/dev/null 2>&1" && _vm_on_src=1 || _vm_on_src=0
-dst_ssh "qm config '${VMID}' >/dev/null 2>&1" && _vm_on_dst=1 || _vm_on_dst=0
+[[ "$_pre_src" == PRESENT* ]] && _vm_on_src=1
+[[ "$_pre_dst" == PRESENT* ]] && _vm_on_dst=1
 
 if (( _vm_on_src == 0 && _vm_on_dst == 0 )); then
   _die "VM ${VMID} not found on source (${SRC_NODE}) or dest (${DST_NODE})."
 fi
 if (( _vm_on_src == 1 && _vm_on_dst == 1 )); then
-  _die "VM ${VMID} exists on BOTH source and dest. Manual triage required."
+  _uncertain "existe en los DOS nodos (exists on BOTH). Origen ${SRC_NODE}: ${_pre_src}; destino ${DST_NODE}: ${_pre_dst}"
 fi
 
 # ----- Migration phase (skipped if VM already on dest from a prior run) --------
@@ -2320,7 +2428,8 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
   _downtime_guard() {
     set +e   # parent runs -euo pipefail; in here a failed poll must never kill the loop
     local out status live last="" since=0 now start poll why warned=0 st
-    local ceil_ms=$(( MIGRATE_DOWNTIME * 1000 )) init_ms=$(( MIGRATE_DOWNTIME_INITIAL * 1000 )) ram=0
+    local ceil_ms=$(( MIGRATE_DOWNTIME * 1000 )) init_ms ram=0
+    init_ms=$(LC_ALL=C awk -v s="$MIGRATE_DOWNTIME_INITIAL" 'BEGIN{printf "%d", s*1000}')   # admite decimales (0.1)
     poll="$DOWNTIME_GUARD_POLL_S"
     start=$(date +%s)
     # Tope propio de 12 h por si muere el padre, que es quien lo para.
@@ -2409,7 +2518,7 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
   _DT_PID=""; _DT_STATE=""
   if [[ -n "$ONLINE_FLAG" && "${_DT_STAGED:-0}" == "1" ]]; then
     _DT_STATE=$(mktemp /tmp/migrate-downtime.XXXXXX)
-    _downtime_guard &
+    _downtime_guard 9>&- &
     _DT_PID=$!
     _info "downtime-guard armed (pid ${_DT_PID}): start ${MIGRATE_DOWNTIME_INITIAL}s, ceiling ${MIGRATE_DOWNTIME}s (cancels before exceeding it)."
   fi
@@ -2419,14 +2528,16 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     *) (( SRC_EXTERNAL == 1 || DST_EXTERNAL == 1 )) && _bbr_route_arm ;;
   esac
   _cutover_arm
-  _migrate_rc=0
+  _migrate_log="$SSH_CTL_DIR/remote_migrate.log"
+  set +e   # el código que vale es el de pvesh, no el de tee
   src_ssh "pvesh create '/nodes/${SRC_NODE}/qemu/${VMID}/remote_migrate' \
             --target-bridge=1 \
             --target-endpoint='apitoken=PVEAPIToken=root@pam!${TOKEN_NAME}=${TOKEN_SECRET},host=${TARGET_HOST},fingerprint=${FINGERPRINT}' \
             --target-storage='${TARGET_STORAGE}' \
             ${ONLINE_FLAG} \
-            --delete" \
-    || _migrate_rc=$?
+            --delete" | tee "$_migrate_log"
+  _migrate_rc=${PIPESTATUS[0]}
+  set -e
   _dt_result=""
   if [[ -n "$_DT_PID" ]]; then
     _kill_job "$_DT_PID"
@@ -2441,22 +2552,29 @@ PYEOF" || _die "Memory mismatch auto-fix failed — align manually: config memor
     _w="Migración cancelada por el techo de corte (${_dt_result#cancel }). A Proxmox se le puede caer el túnel y dejar en ${DST_NODE} otra copia de la VM ${VMID}, parada y con «lock: migrate». Aquí NO se borra nada."
     _warn "${_w} Comprobar, antes de reintentar o de quitarla: (1) 'qm status ${VMID}' en ${SRC_NODE}: running, sin lock y con todos sus discos; (2) Firestore la tiene en ${SRC_NODE}; (3) en ${DST_NODE}, 'qm config ${VMID}' y 'zfs list | grep vm-${VMID}-': parada y sin discos, snapshots ni keep ajenos a este intento. Si algo no cuadra, conservar las dos y escalar."
   fi
-  [[ "$_migrate_rc" -eq 0 ]] || _die "pvesh remote_migrate failed."
-  _ok "remote_migrate command returned."
 
   # 6) Verify the migration ACTUALLY landed. `pvesh remote_migrate` exits 0 even
   # when the task ends in "migration finished with problems" (the CLI returns
   # the worker UPID, not the task result), so exit code is not trustworthy.
   # Check ground truth instead: with --delete a successful migration leaves the
-  # VM present on dest and gone from source. If that does not hold, the VM was
-  # kept on source — _die here (BEFORE MIGRATION_DONE=1) so the existing
-  # _rollback re-attaches the hookscript on source and leaves Firestore routing
-  # (nodeId/ipv6) untouched.
-  _post_on_dst=0; _post_on_src=0
-  dst_ssh "qm config '${VMID}' >/dev/null 2>&1" && _post_on_dst=1 || _post_on_dst=0
-  src_ssh "qm config '${VMID}' >/dev/null 2>&1" && _post_on_src=1 || _post_on_src=0
-  if (( _post_on_dst == 0 || _post_on_src == 1 )); then
-    _die "remote_migrate did not complete (on_dst=${_post_on_dst} on_src=${_post_on_src}) — VM ${VMID} was kept on source ${SRC_NODE}. See the migration log above for the underlying error. Rolling back transient changes; Firestore routing left unchanged."
+  # VM present on dest and gone from source. If it is still on source — _die here
+  # (BEFORE MIGRATION_DONE=1) so the existing _rollback re-attaches the
+  # hookscript on source and leaves Firestore routing (nodeId/ipv6) untouched.
+  # And if it cannot be PROVEN (a node that does not answer is not a node without
+  # the VM), nothing else is touched: rc 88.
+  _cancelled=0; [[ "$_dt_result" == cancel* ]] && _cancelled=1
+  _verdict=$(_migration_verdict "$_cancelled")
+  case "$_verdict" in
+    "moved "*)
+      [[ "$_migrate_rc" -eq 0 ]] || _warn "pvesh remote_migrate devolvió ${_migrate_rc}, pero la VM ${VMID} está solo en el destino (${_verdict#moved }): se completa el traslado." ;;
+    "kept "*)
+      [[ "$_migrate_rc" -eq 0 ]] || _die "pvesh remote_migrate failed."
+      _die "remote_migrate did not complete (${_verdict#kept }) — VM ${VMID} was kept on source ${SRC_NODE}. See the migration log above for the underlying error. Rolling back transient changes; Firestore routing left unchanged." ;;
+    *) _uncertain "tras remote_migrate (rc=${_migrate_rc}, cancelada=${_cancelled}), ${_verdict#uncertain }" ;;
+  esac
+  _ok "remote_migrate command returned."
+  if [[ -n "$ONLINE_FLAG" && "${MIGRATE_DOWNTIME:-0}" != "0" ]]; then
+    CUT_PROBLEM=$(_cut_problem "$_migrate_log")     # se avisa al FINAL, con la VM ya conciliada
   fi
   # GROUND TRUTH above proved the VM is on dest and GONE from source: the
   # migration is committed and IRREVERSIBLE (remote_migrate --delete removed the
@@ -2826,6 +2944,13 @@ if (( GUEST_REBOOTED == 1 )); then
   _report_guest_rebooted
   printf '❌ %s\n' "GUEST_REBOOTED vm=${VMID}: la VM ya está en el destino ${DST_NODE} (rutas y Firestore apuntan allí), pero Windows se reinició tras la migración en caliente — ${GUEST_REBOOT_DETAIL}. NO reintentar ni devolverla: la migración está hecha. Revisar el registro System del invitado (BugCheck / Kernel-Power 41) y avisar al cliente si perdió trabajo." >&2
   exit "$EXIT_GUEST_REBOOTED"
+fi
+
+if [[ -n "$CUT_PROBLEM" ]]; then
+  # Como el 86: el traslado está HECHO y no se reintenta, pero no es un éxito limpio.
+  _log_to_file ERROR "CUT_OVER_CEILING vm=${VMID} ${SRC_NODE} → ${DST_NODE}: ${CUT_PROBLEM}; exit ${EXIT_CUT_OVER}"
+  printf '❌ %s\n' "CUT_OVER_CEILING vm=${VMID}: ${CUT_PROBLEM}. La VM ya está en el destino ${DST_NODE}, en marcha, con rutas y Firestore al día. NO reintentar ni devolverla. Comprobar si al cliente se le cortó algo (RDP, bróker)." >&2
+  exit "$EXIT_CUT_OVER"
 fi
 
 _ok "Migration complete: VMID=${VMID}  ${SRC_NODE} → ${DST_NODE}  ipv6=${EXPECTED_VM_IPV6}"

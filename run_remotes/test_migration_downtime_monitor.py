@@ -15,6 +15,7 @@ def func(name):
     return re.search(r'(?ms)^( *)%s\(\) \{[^\n]*\n.*?^\1\}' % name, TEXT).group()
 
 
+KILL = func('_descendants') + '\n' + func('_kill_job')
 HELPER = '\n'.join(map(func, ('_hmp', '_migrate_status', '_downtime_guard')))
 
 
@@ -135,6 +136,11 @@ _downtime_guard
         _, cancels, _, _ = self.run_guard([[0, new('active')], [200, new('completed')]], [[0, 20000]], initial=20)
         self.assertEqual(cancels, [])
 
+    def test_initial_limit_below_one_second_keeps_the_guard_alive(self):
+        _, cancels, result, _ = self.run_guard([[0, new('active')]], [[0, 100], [30, 8000]], initial=0.1, ceiling=10)
+        self.assertEqual(len(cancels), 1)
+        self.assertIn('no converge con 8000 ms', result)
+
     def test_never_cancels_once_the_guest_is_stopped_for_the_cutover(self):
         out, cancels, result, _ = self.run_guard([[0, new('active')], [215, new('completed')]], DOUBLING,
                                                  vm='paused (finish-migrate)')
@@ -157,7 +163,7 @@ _downtime_guard
             with self.subTest(state=state, rc=rc), tempfile.TemporaryDirectory() as temp:
                 f = Path(temp) / 's'
                 f.write_text(state)
-                r = subprocess.run(['bash', '-c', f'set -euo pipefail\n{func("_kill_job")}\n_warn() {{ echo "$*"; }}\nsleep 60 & _DT_PID=$!\n'
+                r = subprocess.run(['bash', '-c', f'set -euo pipefail\n{KILL}\n_warn() {{ echo "$*"; }}\nsleep 60 & _DT_PID=$!\n'
                                     f'_DT_STATE={f}\n_migrate_rc={rc}\n{block}'], capture_output=True, text=True, timeout=10)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertEqual('no llegó a ver la fase de RAM' in r.stdout, warns)
@@ -168,7 +174,7 @@ _downtime_guard
         with tempfile.TemporaryDirectory() as temp:
             lock = shlex.quote(temp + '/lock')
             r = subprocess.run(['bash', '-c', f'''set -euo pipefail
-{func("_kill_job")}
+{KILL}
 {func("_cutover_cleanup")}
 exec 9>{lock}; flock -n 9
 writer() {{ python3 - <<'PY'
