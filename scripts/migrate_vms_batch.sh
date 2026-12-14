@@ -81,14 +81,14 @@ LOG_DIR="${LOG_DIR:-/var/log/migrate_vm}"
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 MIGRATE_SCRIPT="${MIGRATE_SCRIPT:-$SCRIPT_DIR/migrate_vm.sh}"
 # Online-migration cutover downtime (s) handed to every child migrate_vm.sh.
-# Default 90: empirically below the dest-QEMU-exit blackout threshold (~108 s
-# survived, ~175 s killed the dest) while still forcing real pre-copy so large
-# VMs don't go straight to one giant blackout. See migrate_vm.sh header for the
-# full two-failure-mode rationale. Defined and exported here so a batch run
-# always applies it identically across all parallel children regardless of
-# inherited env. Override by setting MIGRATE_DOWNTIME before launching (env
-# wins; MIGRATE_DOWNTIME=0 leaves the VM default).
-export MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-90}"
+# Default 30 (90 until 2026-12-14): a VM that does not converge within it is
+# cancelled and stays running on source. Use 90 only for an evacuation that
+# cannot wait; never more (~108 s survived, ~175 s killed the dest QEMU). See
+# migrate_vm.sh header for the full two-failure-mode rationale. Defined and
+# exported here so a batch run always applies it identically across all
+# parallel children. Override by setting MIGRATE_DOWNTIME before launching (env
+# wins; MIGRATE_DOWNTIME=0 leaves the VM default and disables the guard).
+export MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-30}"
 PVE_NODES_FILE="${PVE_NODES_FILE:-/var/lib/base-nat/pve_nodes.json}"
 STATE_FILE="${STATE_FILE:-/var/lib/base-nat/state.json}"
 

@@ -44,9 +44,10 @@
 #       dest-exit / tunnel-timeout threshold somewhere in (108 s, 175 s].
 # NOTE: this is NOT a kernel-skew issue (dest nodes 57 and 13 ran the identical
 # kernel with opposite outcomes) and NOT a removable bwlimit (there is none) —
-# it is purely blackout duration vs. that dest-exit threshold. 90 keeps the
-# worst-case blackout safely under the threshold while still forcing real
-# pre-copy. It is a one-time HOT freeze at switchover, never a reboot/offline.
+# it is purely blackout duration vs. that dest-exit threshold. The ceiling was
+# 90 (just under it) until 2026-12-14 and is 30 since, for the sake of the
+# guest: see MIGRATE_DOWNTIME below. It is a one-time HOT freeze at switchover,
+# never a reboot/offline.
 # Very large / fast-dirtying guests that can't converge under the ceiling are
 # cancelled by the guard (or fail (a)); either way the VM is kept on source.
 # MIGRATE_DOWNTIME=0 leaves the VM default and disables the guard.
@@ -184,7 +185,7 @@ SYNC_BASE_NAT="${SYNC_BASE_NAT:-/usr/local/sbin/sync-base-nat.py}"
 # script performs as its final step.
 TARGET_STORAGE="${TARGET_STORAGE:-local-zfs}"
 RDP_BASE_PORT="${RDP_BASE_PORT:-20000}"
-MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-90}"  # CEILING cutover freeze (s) for ONLINE migrations. Empirically derived: a ~108s blackout survived (19GiB-state VM) but a ~175s one killed the dest QEMU on resume (31GiB-state VM) — there is a hard dest-exit/tunnel-timeout threshold in (108,175]. 90 keeps the worst-case blackout safely under it AND forces real pre-copy so large VMs don't go straight to one giant blackout. Too-high (e.g. 300) makes Proxmox skip pre-copy → multi-min blackout → dest dies; too-low → never converges → efidisk0 reap (now a SAFE rollback via the verification gate). Enforced by _downtime_guard: since Proxmox only ever DOUBLES the limit, the longest one really granted is the last 1·2ⁿ ≤ ceiling (90 → 64 s, 30 → 16 s). 0 = leave VM default AND disable the guard.
+MIGRATE_DOWNTIME="${MIGRATE_DOWNTIME:-30}"  # CEILING cutover freeze (s) for ONLINE migrations. 90 → 30 on 2026-12-14: with the 1 s start, only 2 of the defrag moves logged since 2026-10-02 ever needed more than 16 s of budget, and they froze the guest 31 and 61 s; better not to move those VMs. Set 90 by hand for an evacuation that cannot wait. Origin of the 90: Empirically derived: a ~108s blackout survived (19GiB-state VM) but a ~175s one killed the dest QEMU on resume (31GiB-state VM) — there is a hard dest-exit/tunnel-timeout threshold in (108,175]. 90 keeps the worst-case blackout safely under it AND forces real pre-copy so large VMs don't go straight to one giant blackout. Too-high (e.g. 300) makes Proxmox skip pre-copy → multi-min blackout → dest dies; too-low → never converges → efidisk0 reap (now a SAFE rollback via the verification gate). Enforced by _downtime_guard: since Proxmox only ever DOUBLES the limit, the longest one really granted is the last 1·2ⁿ ≤ ceiling (90 → 64 s, 30 → 16 s). 0 = leave VM default AND disable the guard.
 MIGRATE_DOWNTIME_INITIAL="${MIGRATE_DOWNTIME_INITIAL:-1}"  # STARTING cutover budget (s). 15 → 1 on 2026-10-01: measured on a lab VM, the guest froze 14.9 / 11.6 / 13.2 s with 15 and 0.73 s with 1 — QEMU does not freeze "the minimum", it cuts over as soon as what is left fits the budget, so 15 s × ~110 MiB/s froze any VM with ≥1.6 GB of RAM ~15 s, enough to kill MetaTrader's broker sessions (memory/neuravps-migracion-corta-sesiones-2026-10-01.md). Original rationale, still valid: QEMU cuts over as soon as remaining_dirty/bandwidth <= budget, so a 90s budget doesn't just ALLOW a 90s freeze — it CAUSES one: QEMU stops the guest with up to 90s of data still to copy instead of pre-copying it hot. Measured on 25 defrag migrations 2026-07-31: every single cutover froze the guest 12-90s (median ~38s) under the flat 90. Starting at 15s makes a converging guest freeze <=15s (typically 2-5s: it pre-copies until ~15s of data remain); guests whose dirty rate outruns the link get a bigger budget from Proxmox's own doubling, bounded by _downtime_guard. 0 = no staging and no guard (set the ceiling up front, old behaviour).
 DOWNTIME_GUARD_POLL_S="${DOWNTIME_GUARD_POLL_S:-10}"  # guard cadence (s) while the disks are still mirroring.
 DOWNTIME_GUARD_RAM_POLL_S="${DOWNTIME_GUARD_RAM_POLL_S:-2}"  # guard cadence (s) once the RAM phase is running.
