@@ -145,6 +145,11 @@ if ($ZipVariant) {
 $ZipUnc  = Join-Path -Path $UncRoot -ChildPath $ZipName
 $SmbUser = 'u560363-sub1'
 
+# Machine-wide component MetaTrader 5 downloads by itself when missing. See Install-MtMlComponent.
+$MlZipUnc = Join-Path -Path $UncRoot -ChildPath 'MetaTrader5-ML.zip'
+$MlRoot   = Join-Path -Path $env:ProgramData -ChildPath 'MetaQuotes\ML'
+$MlRequiredFiles = @('goose.exe', 'onnxruntime.dll')
+
 function Connect-StorageBoxUnc {
     <#
     .NOTES
@@ -287,6 +292,10 @@ function Disable-MtAssistantMcp {
       left alone; distinct Endpoint ports -> each terminal binds its own and none error, which
       is the one-line alternative if the assistant is ever actually wanted here.
 
+      Since 2026-12-26 both zips carry the file with Enable=0 and no ApiKey: each terminal
+      writes its own key on first start (10 instances, 10 different keys). This function stays
+      for older zips.
+
       The ApiKey and Endpoint are preserved so a customer can turn it back on from the GUI.
     #>
     param([Parameter(Mandatory)][string]$InstancePath)
@@ -298,6 +307,72 @@ function Disable-MtAssistantMcp {
     # BOM-less UTF-8: how MetaTrader writes this file itself.
     [System.IO.File]::WriteAllText($ini, $text, (New-Object System.Text.UTF8Encoding($false)))
     return $true
+}
+
+function Install-MtMlComponent {
+    <#
+    .SYNOPSIS
+      Pre-install MetaTrader 5's machine-wide ML component in %ProgramData%\MetaQuotes\ML.
+    .DESCRIPTION
+      Since build 6410 the first terminal started on a machine without that folder downloads it
+      through LiveUpdate ("mt5onnx64") and leaves a "Welcome to LiveUpdate" prompt on the
+      desktop about a minute later. The folder is per machine, not per instance, so it cannot
+      travel inside MetaTrader5*.zip; it is a separate zip on the same share.
+
+      Optional by design: whatever goes wrong here (zip not published yet, truncated file, disk
+      full) only brings that prompt back, so it warns and returns instead of failing the
+      install. An existing folder is never touched: it belongs to MetaTrader, which keeps it
+      up to date itself. Extracted next to its final place and renamed at the end, so a half
+      extracted folder can never pass for an installed component, and the ACL is the one
+      inherited from %ProgramData%, the same MetaTrader gets when it creates the folder.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][string]$Destination
+    )
+    $stage = $null
+    try {
+        if (Test-Path -LiteralPath $Destination) {
+            Write-Output "MetaTrader ML component: $Destination already exists, left as is."
+            return
+        }
+        if (-not (Test-Path -LiteralPath $ZipPath)) {
+            Write-Warning "MetaTrader ML component skipped: $ZipPath not found."
+            return
+        }
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $parent = Split-Path -Path $Destination -Parent
+        if (-not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop | Out-Null
+        }
+        $stage = Join-Path -Path $parent -ChildPath ('ML.neuravps-' + [guid]::NewGuid().ToString('N'))
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $stage)
+        foreach ($name in $MlRequiredFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path -Path $stage -ChildPath $name))) {
+                throw "$name missing from $ZipPath"
+            }
+        }
+        # .NET Framework extracts without checking the CRC, so a damaged zip goes unnoticed. The
+        # Authenticode hash catches it. Only these two states are fatal: the others depend on
+        # the machine's root store or network, not on the file.
+        foreach ($bin in @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })) {
+            $status = [string](Get-AuthenticodeSignature -LiteralPath $bin.FullName).Status
+            if ($status -in @('HashMismatch', 'NotSigned')) { throw "$($bin.Name) in $ZipPath is damaged ($status)" }
+        }
+        if (Test-Path -LiteralPath $Destination) {
+            Write-Output "MetaTrader ML component: $Destination appeared meanwhile, left as is."
+            return
+        }
+        [System.IO.Directory]::Move($stage, $Destination)
+        Write-Output ("MetaTrader ML component installed in {0} ({1:N1} s)." -f $Destination, $clock.Elapsed.TotalSeconds)
+    } catch {
+        Write-Warning "MetaTrader ML component skipped: $($_.Exception.Message)"
+    } finally {
+        if ($stage -and (Test-Path -LiteralPath $stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Get-MtInstanceFolderName {
@@ -536,7 +611,8 @@ try {
     if ($InstanceCount -gt 1) {
         # Also before the clone loop. Not gated behind a switch: a fixed loopback port simply
         # cannot be shared by N terminals, whatever image ships the file, and it is a no-op
-        # when there is no assistant.ini (the stock zip has none). See Disable-MtAssistantMcp.
+        # when there is no assistant.ini or it is already off (our zips ship it off since
+        # 2026-12-26). See Disable-MtAssistantMcp.
         if (Disable-MtAssistantMcp -InstancePath $firstPath) {
             Write-Output "Disabled the AI-assistant MCP server (its fixed port cannot be shared by $InstanceCount terminals)."
         }
@@ -551,6 +627,10 @@ try {
     }
 
     Install-MtLaunchHook -InstallRoot $firstPath
+
+    if ($MetaTraderVersion -eq 5) {
+        Install-MtMlComponent -ZipPath $MlZipUnc -Destination $MlRoot
+    }
 
     if ($NoDesktopShortcuts) {
         # Remove any pre-existing desktop shortcuts for this MT version (Public + user desktops).
