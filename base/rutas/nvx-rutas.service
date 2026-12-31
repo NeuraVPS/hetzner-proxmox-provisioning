@@ -1,0 +1,9 @@
+[Unit]
+Description=NeuraVPS: vigilancia de rutas de salida (solo mide)
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/nvx-rutas.py
+TimeoutStartSec=290
+Nice=10
+MemoryMax=200M
