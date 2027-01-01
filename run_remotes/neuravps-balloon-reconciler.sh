@@ -122,6 +122,20 @@
 #     physical check. Kill switch: ENTITLE_ENABLED=0 in
 #     /etc/default/neuravps-balloon-reconciler (also read by
 #     neuravps-ram-guard.py for welcome-boost/boot guard).
+#
+#     v13 (2027-01-01) — A COMPUTING GUEST IS NOT IDLE. "Calm" only ever meant
+#     few page faults, so a guest running SQX flat out INSIDE its RAM earned
+#     idle credit like a sleeping one. vm 1329 (vps-c, 6 of 8 cores busy for
+#     days) was walked 28672->15872 MB in the night of 30-31/12 with a 24 GB
+#     heap live; Windows ran out of commit for 36 h. Two changes:
+#       * CPU counts: at >= BUSY_CPU_PCT % of its cores a run never lowers, and
+#         it costs BUSY_CPU_COST credits (capped first at IDLE_RUNS_TO_LOWER,
+#         so credit hoarded on holiday cannot fire in a gap between tasks).
+#         Unknown CPU (first run, new pid) neither earns nor lowers.
+#         Kill switch: BUSY_CPU_PCT=0.
+#       * The entitlement raise was all-or-nothing against the absolute cap:
+#         the node was 2.8 GB short of the full step, so the guest got NOTHING
+#         with 50-68 GB free. It now gets what fits under the cap.
 # Original floors persist in /var/lib/neuravps-balloon/floors.json. A VM that
 # arrives already-bumped (migrated in) with no record: original is estimated as
 # min(current_floor, 30% of max) — observed plan floors are ~30% of max.
@@ -168,6 +182,8 @@ IDLE_RUNS_TO_LOWER=${IDLE_RUNS_TO_LOWER:-1440}  # idle CREDIT (leaky) before the
 # DAYS (the back-from-vacation guest), so 24h costs almost none of the prize
 # and moves the probe clear of a working pause. Total decay of a fully idle
 # guest is still ~1 day thanks to the 1h step pacing below.
+BUSY_CPU_PCT=${BUSY_CPU_PCT:-20}      # v13: >= this % of the guest's cores = computing, not idle (0 = off)
+BUSY_CPU_COST=${BUSY_CPU_COST:-10}    # v13: idle credits a computing run costs
 LOWER_COOLDOWN_RUNS=${LOWER_COOLDOWN_RUNS:-60}  # calm runs to re-earn between -4G steps (1h)
 # v9: seeding an original floor for a guest we never raised is now allowed on
 # OVER-COMMITTED nodes too, where 70 guests / ~700 GB were stranded forever.
@@ -243,6 +259,11 @@ FLOORS="$STATE_DIR/floors.json"; [ -f "$FLOORS" ] || echo '{}' > "$FLOORS"
 # (columns 6-8 are v7's bounce memory; a v6 file reads fine, they default 0)
 SAMPLES="$STATE_DIR/samples.tsv"
 touch "$SAMPLES"
+# v13: vmid<TAB>qemu pid<TAB>cpu ticks<TAB>epoch. Own file: samples.tsv keeps its
+# 8 columns, which ram-guard's migration state transfer also writes.
+CPUST="$STATE_DIR/cpu.tsv"
+touch "$CPUST"
+CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 
 # v7: walk-back target for a VM — the plan's measured young-settle floor
 # (pricingPlans ram_min_observed, the same number placement reserves), mapped
@@ -351,7 +372,7 @@ write_status() {  # $1 = blocked-entries JSON fragment ("" when none)
 # that case. Silent since forever on the empty SQX nodes — 8 of them were
 # crashing every minute and never wrote a status file (found 2026-08-27
 # while rolling v9; the fault predates it).
-declare -A CUR_FLOOR=() CUR_MAX=() LOCKED_VMS=()
+declare -A CUR_FLOOR=() CUR_MAX=() LOCKED_VMS=() CUR_CORES=() CUR_PID=()
 committed=0; floors_sum=0
 for pf in /var/run/qemu-server/*.pid; do
   [ -e "$pf" ] || continue
@@ -374,6 +395,8 @@ for pf in /var/run/qemu-server/*.pid; do
   # NB: fl==mx stays managed (a VM we raised to max must lower again later);
   # deliberately-fixed VMs are protected by the floors.json-only LOWER rule.
   CUR_FLOOR[$v]=$fl; CUR_MAX[$v]=$mx
+  CUR_CORES[$v]=$(awk -F': ' '/^\[/{exit} /^cores:/{c=$2} /^sockets:/{s=$2} END{print (c?c:1)*(s?s:1)}' "$conf")
+  CUR_PID[$v]=$(cat "$pf" 2>/dev/null)
 done
 budget_mb=$(( ram_mb * FLOOR_BUDGET_PCT / 100 ))
 if [ "${#CUR_FLOOR[@]}" -eq 0 ]; then
@@ -403,6 +426,12 @@ while IFS=$'\t' read -r v f t i b ll bo bu; do
   P_F[$v]=$f; P_T[$v]=$t; P_IDLE[$v]=${i:-0}; P_BLOCKED[$v]=${b:-0}
   P_LLOW[$v]=${ll:-0}; P_BNC[$v]=${bo:-0}; P_BLKU[$v]=${bu:-0}
 done < "$SAMPLES"
+declare -A P_CPID=() P_CTICK=() P_CT=()
+while IFS=$'\t' read -r v p c t; do
+  [ -n "${v:-}" ] || continue
+  P_CPID[$v]=$p; P_CTICK[$v]=$c; P_CT[$v]=$t
+done < "$CPUST"
+tmp_cpu=$(mktemp "$STATE_DIR/.cpu.XXXXXX")
 # temps in the SAME dir as their target: mv is then an atomic rename (a /tmp
 # mktemp crosses filesystems -> copy+rm -> readers can catch a half/empty file)
 tmp_samples=$(mktemp "$STATE_DIR/.samples.XXXXXX")
@@ -433,6 +462,16 @@ for v in "${!CUR_FLOOR[@]}"; do
   conservative_avail=$(( avail_mb - granted_mb ))
   [ "$current_avail" -lt "$conservative_avail" ] && conservative_avail=$current_avail
   conservative_avail=$(( conservative_avail - pending_mb ))
+  # v13: % of the guest's cores used since the previous run (-1 = unknown).
+  cpu_pct=-1
+  ticks=$(sed 's/.*) //' "/proc/${CUR_PID[$v]:-0}/stat" 2>/dev/null | awk '{print $12+$13}')
+  if [ -n "$ticks" ]; then
+    if [ "${P_CPID[$v]:-}" = "${CUR_PID[$v]}" ] && [ "$now" -gt "${P_CT[$v]:-$now}" ] \
+       && [ $(( now - P_CT[$v] )) -le 180 ] && [ "$ticks" -ge "${P_CTICK[$v]}" ]; then
+      cpu_pct=$(( (ticks - P_CTICK[$v]) * 100 / CLK_TCK / (now - P_CT[$v]) / ${CUR_CORES[$v]:-1} ))
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$v" "${CUR_PID[$v]}" "$ticks" "$now" >> "$tmp_cpu"
+  fi
   rate=-1
   if [ -n "${P_F[$v]:-}" ] && [ -n "${P_T[$v]:-}" ] && [ "$now" -gt "${P_T[$v]}" ] \
      && [ $(( now - P_T[$v] )) -le 180 ] && [ "$f1" -ge "${P_F[$v]}" ]; then
@@ -470,6 +509,9 @@ for v in "${!CUR_FLOOR[@]}"; do
       if [ "$new" -gt "$fl" ] && [ "$ENTITLE_ENABLED" = 1 ] \
          && [ $(( floors_sum + new - fl )) -gt "$budget_mb" ]; then
         ent=$(entitle_mb "$mx")
+        # v13: partial grant when the whole step does not fit under the cap
+        room=$(( fl + ram_mb - HOST_FREE_MIN_MB - floors_sum ))
+        [ "$ent" -gt "$room" ] && [ "$room" -ge $(( fl + 1024 )) ] && ent=$room
         # absolute cap: guaranteed minimums never exceed RAM - HOST_FREE_MIN
         if [ "$fl" -lt "$ent" ] && [ "$conservative_avail" -ge "$ENTITLE_AVAIL_MIN_MB" ] \
            && [ "$conservative_avail" -ge $(( HOST_FREE_MIN_MB + ent - fl )) ] \
@@ -555,6 +597,14 @@ PY
       else
         blocked=0   # floor already at max: nothing placement can add (entitlement case)
       fi
+    elif [ "$BUSY_CPU_PCT" -gt 0 ] && [ "$cpu_pct" -ge "$BUSY_CPU_PCT" ]; then
+      # v13: few faults but computing. Not idle: costs credit, never lowers.
+      [ "$idle" -gt "$IDLE_RUNS_TO_LOWER" ] && idle=$IDLE_RUNS_TO_LOWER
+      idle=$(( idle - BUSY_CPU_COST )); [ "$idle" -lt 0 ] && idle=0
+      [ "$blocked" -gt 0 ] && blocked=$(( blocked - 1 ))
+    elif [ "$BUSY_CPU_PCT" -gt 0 ] && [ "$cpu_pct" -lt 0 ] && [ "$rate" -lt "$IDLE_FAULTS_PS" ]; then
+      # v13: CPU unknown (first run after deploy/boot): no evidence of idleness.
+      [ "$blocked" -gt 0 ] && blocked=$(( blocked - 1 ))
     elif [ "$rate" -lt "$IDLE_FAULTS_PS" ]; then
       [ "$blocked" -gt 0 ] && blocked=$(( blocked - 1 ))   # decay, not reset (oscillators)
       idle=$(( idle + 1 ))
@@ -689,6 +739,7 @@ PY
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$f1" "$now" "$idle" "$blocked" "$last_lower" "$bounces" "$block_until" >> "$tmp_samples"
 done
 mv "$tmp_samples" "$SAMPLES"
+mv "$tmp_cpu" "$CPUST"
 mv "$tmp_rates" "$RUN_RATES"
 write_status "$blocked_json"
 exit 0

@@ -155,6 +155,9 @@ class Capacity(unittest.TestCase):
     def test_entitlement_absolute_cap_ram_minus_reserve(self):
         # MemTotal 257000: floors 250000 + (16384-9932) > 257000 - 12288
         self.assertEqual(self.run_boost(available=60000, floors=250000, entitle=1)[0]['status'],'blocked')
+        # v13: 2712 MB of room under the cap -> partial grant instead of nothing
+        result,calls,_=self.run_boost(available=60000, floors=242000, entitle=1)
+        self.assertEqual((result['status'],result['target'],calls),('boosted',9932+2712,1))
 
     def test_entitlement_config_parsing_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -289,8 +292,19 @@ class MigrationHistory(unittest.TestCase):
                 guard.transfer_state(99,'node',base64.b64encode(json.dumps(data).encode()).decode())
 
 
-class ReconcilerTelemetry(unittest.TestCase):
-    def run_sample(self, stale):
+class CpuFixture:
+    @staticmethod
+    def write_cpu(root, now, pct):
+        # 1 core, 60 s since the previous run -> pct % = pct * 60 ticks at 100 Hz
+        (root/'proc/1').mkdir(parents=True, exist_ok=True)
+        ticks = 1000 + (pct or 0) * 60 * os.sysconf('SC_CLK_TCK') // 100
+        (root/'proc/1/stat').write_text(f'1 (kvm a) S {" ".join(["0"]*10)} {ticks} 0 0 0\n')
+        if pct is not None:  # None = no previous CPU sample
+            (root/'var/lib/neuravps-balloon/cpu.tsv').write_text(f'99\t1\t1000\t{now-60}\n98\t1\t1000\t{now-60}\n')
+
+
+class ReconcilerTelemetry(CpuFixture, unittest.TestCase):
+    def run_sample(self, stale, cpu=0):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             script=Path(__file__).with_name('neuravps-balloon-reconciler.sh').read_text()
@@ -305,6 +319,7 @@ class ReconcilerTelemetry(unittest.TestCase):
             (root/'etc/pve/qemu-server/99.conf').write_text('memory: 19456\nballoon: 19456\n')
             (root/'var/run/qemu-server/99.pid').write_text('1')
             (root/'var/lib/neuravps-balloon/floors.json').write_text('{"99":9932}')
+            self.write_cpu(root, now, cpu)
             sample=f'99\t100\t{now-60}\t2000\t0\t0\t0\t0\n'
             (root/'var/lib/neuravps-balloon/samples.tsv').write_text(sample)
             qm=root/'bin/qm'
@@ -327,14 +342,23 @@ fi
     def test_fresh_idle_guest_keeps_the_existing_decay_behavior(self):
         self.assertTrue(self.run_sample(False))
 
+    def test_computing_guest_is_never_lowered(self):
+        # vm 1329, 30/12/2026: 76 % CPU for days, few faults, 2000+ credits
+        self.assertFalse(self.run_sample(False, cpu=76))
+        self.assertFalse(self.run_sample(False, cpu=20))
+        self.assertTrue(self.run_sample(False, cpu=19))
 
-class ReconcilerEntitlement(unittest.TestCase):
+    def test_unknown_cpu_does_not_lower(self):
+        self.assertFalse(self.run_sample(False, cpu=None))
+
+
+class ReconcilerEntitlement(CpuFixture, unittest.TestCase):
     """v11 (2026-11-27): below memory - 3 GB a raise blocked ONLY by the paper
     budget goes straight to the entitlement when the host really has the RAM;
     and an entitled floor can still decay on an over-budget node."""
 
     def run_node(self, entitle, avail_mb, floor=4915, faults_ps=200, idle=0, actual=7000, big=True,
-                 n98_floor=230000, mem99=16384):
+                 n98_floor=230000, mem99=16384, cpu=0, env_extra=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = Path(__file__).with_name('neuravps-balloon-reconciler.sh').read_text()
@@ -356,6 +380,7 @@ class ReconcilerEntitlement(unittest.TestCase):
             (root/'var/lib/neuravps-balloon/floors.json').write_text('{"99":4915,"98":230000}')
             (root/'var/lib/neuravps-balloon/samples.tsv').write_text(
                 f'99\t100\t{now-60}\t{idle}\t0\t0\t0\t0\n98\t100\t{now-60}\t0\t0\t0\t0\t0\n')
+            self.write_cpu(root, now, cpu)
             f99 = 100 + faults_ps * 60
             qm = root/'bin/qm'
             qm.write_text(f"""#!/bin/sh
@@ -371,12 +396,14 @@ fi
             qm.chmod(0o755)
             logger = root/'bin/logger'; logger.write_text(f'#!/bin/sh\necho "$*" >> {root}/log\n'); logger.chmod(0o755)
             run = root/'reconcile.sh'; run.write_text(script)
-            env = {**os.environ, 'PATH': str(root/'bin')+':'+os.environ['PATH']}
+            env = {**os.environ, 'PATH': str(root/'bin')+':'+os.environ['PATH'], **(env_extra or {})}
             if entitle is not None:
                 env['ENTITLE_ENABLED'] = str(entitle)
             subprocess.run(['bash', str(run)], env=env, capture_output=True, text=True, check=True)
             writes = (root/'qm-writes').read_text() if (root/'qm-writes').exists() else ''
             status = json.loads((root/'var/run/neuravps-balloon-status.json').read_text())
+            self.idle99 = next(int(r.split('\t')[3]) for r in
+                (root/'var/lib/neuravps-balloon/samples.tsv').read_text().splitlines() if r.startswith('99\t'))
             pend = root/'var/lib/neuravps-balloon/pending-boosts.json'
             self.pending = json.loads(pend.read_text()) if pend.exists() else {}
             log = (root/'log').read_text() if (root/'log').exists() else ''
@@ -410,12 +437,30 @@ fi
 
     def test_entitlement_absolute_cap(self):
         # RAM 262144 -> cap 249856. 236000+4915+8397 = 249312 fits;
-        # 239000+4915+8397 = 252312 does not (and still logs NO BUDGET).
+        # 239000 leaves 5941 MB of room: partial grant (v13), never over the cap;
+        # 244500 leaves 441 MB: nothing worth a change, NO BUDGET.
         writes, _, _ = self.run_node(1, 60000, n98_floor=236000)
         self.assertEqual(writes.strip(), 'set 99 --balloon 13312')
-        writes, _, log = self.run_node(1, 60000, n98_floor=239000)
+        writes, _, _ = self.run_node(1, 60000, n98_floor=239000)
+        self.assertEqual(writes.strip(), f'set 99 --balloon {249856 - 239000}')
+        writes, _, log = self.run_node(1, 60000, n98_floor=244500)
         self.assertEqual(writes, '')
         self.assertIn('NO BUDGET', log)
+
+    def test_computing_guest_loses_credit_and_keeps_its_floor(self):
+        args = dict(floor=13312, faults_ps=0, idle=5000, actual=16384)
+        writes, _, _ = self.run_node(1, 40000, cpu=76, **args)
+        self.assertEqual(writes, '')
+        self.assertEqual(self.idle99, 1430)   # capped at 1440, then -10
+        writes, _, _ = self.run_node(1, 40000, cpu=None, **args)
+        self.assertEqual((writes, self.idle99), ('', 5000))
+        # kill switch restores v12
+        writes, _, _ = self.run_node(1, 40000, cpu=76, env_extra={'BUSY_CPU_PCT': '0'}, **args)
+        self.assertEqual(writes.strip(), 'set 99 --balloon 9216')
+
+    def test_computing_guest_that_thrashes_is_still_raised(self):
+        writes, _, _ = self.run_node(1, 40000, cpu=90)
+        self.assertEqual(writes.strip(), 'set 99 --balloon 13312')
 
     def test_no_push_when_guest_already_above_new_floor(self):
         writes, _, _ = self.run_node(1, 40000, actual=15000)
