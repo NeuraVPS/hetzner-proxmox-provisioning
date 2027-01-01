@@ -199,6 +199,11 @@ def boost(vmid, expected_node, boot_token=None):
             # walks the floor back down afterwards.
             cfg = entitle_cfg() if has_reconciler else ENTITLE_DEFAULTS
             ent = entitle_mb(maximum)
+            # Partial grant when the whole band does not fit under the absolute
+            # cap (vm 1329, 2027-01-01: 2.8 GB short -> nothing for 30 min).
+            room = floor + info['MemTotal'] - RESERVE_MB - floor_total()
+            if ent > room >= floor + 1024:
+                ent = room
             if cfg['ENTITLE_ENABLED'] == 1 and ent <= floor:
                 # Already at its entitlement: nothing more is allowed over the
                 # paper budget. 'full' (not 'blocked') so welcome-boost marks
